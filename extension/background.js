@@ -2709,8 +2709,16 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
       if (policy.mode !== 'off') {
         // Bounded by the caller's timeout; a timeout or cancellation rejects,
         // so an unchecked destination is never reported as loaded.
-        const finalTab = await navigateTabAndWait(tab.id, url, signal, true, timeoutMs)
-        requireTabDomainAccess(policy, finalTab)
+        let finalTab
+        try {
+          finalTab = await navigateTabAndWait(tab.id, url, signal, true, timeoutMs)
+          requireTabDomainAccess(policy, finalTab)
+        } catch (error) {
+          // A tab whose destination is denied or was never checked must not be
+          // left open on a page the agent cannot see.
+          await chrome.tabs.remove(tab.id).catch(() => {})
+          throw error
+        }
         return { tabId: tab.id, url: finalTab.url ?? url, title: finalTab.title ?? '', loaded: true }
       }
       if (!waitForLoad) {

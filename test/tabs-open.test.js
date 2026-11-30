@@ -154,6 +154,7 @@ async function browserWorkerSource() {
 async function tabsOpenWorker(filter) {
   const listeners = { updated: new Set(), removed: new Set() }
   const created = []
+  const removed = []
   let tab
   const context = createContext({
     SENSITIVE_QUERY_KEY, AbortController, AbortSignal, URL, performance, setTimeout, clearTimeout,
@@ -170,6 +171,7 @@ async function tabsOpenWorker(filter) {
           return { ...tab }
         },
         async get() { return { ...tab } },
+        async remove(id) { removed.push(id) },
         onUpdated: { addListener(l) { listeners.updated.add(l) }, removeListener(l) { listeners.updated.delete(l) } },
         onRemoved: { addListener(l) { listeners.removed.add(l) }, removeListener(l) { listeners.removed.delete(l) } },
       },
@@ -183,6 +185,7 @@ async function tabsOpenWorker(filter) {
       for (const listener of [...listeners.updated]) listener(42, { status: 'complete' }, { ...tab })
     },
     get created() { return created },
+    get removed() { return removed },
     listenerCount: () => listeners.updated.size + listeners.removed.size,
   }
 }
@@ -206,6 +209,7 @@ describe('extension tabs.open with Site access', () => {
     await tick()
     worker.land('https://login.other.test/', 'Other sign in')
     await assert.rejects(pending, /Blocked by the browser domain filter/u)
+    assert.deepEqual(worker.removed, [42], 'the tab on the denied page is closed')
   })
 
   it('honors a short caller timeout and never reports the tab as loaded', async () => {
@@ -213,6 +217,7 @@ describe('extension tabs.open with Site access', () => {
     const started = Date.now()
     await assert.rejects(worker.open({ url: 'https://shop.test/slow', timeoutMs: 30 }), /did not finish before timeout/u)
     assert.ok(Date.now() - started < 5_000)
+    assert.deepEqual(worker.removed, [42], 'the unchecked tab is closed')
     assert.equal(worker.listenerCount(), 0)
   })
 
