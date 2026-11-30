@@ -127,6 +127,45 @@ export function elideDataUrl(dataUrl) {
   return 'data:' + mime + (isBase64 ? ';base64,' : ',') + '…[' + String(text.length) + ' chars elided]'
 }
 
+// Longest link URL a snapshot returns. Matches the href cap dsh_browser_find
+// and network capture use.
+export const MAX_LINK_URL_CHARS = 2_048
+
+/**
+ * Bound one already-masked link URL for a snapshot. A data: URL longer than
+ * the evaluation threshold is elided like an evaluation string (MIME type and
+ * length only); any other URL longer than MAX_LINK_URL_CHARS is cut. A changed
+ * URL carries `urlElided` or `urlTruncated` and the original `urlChars`, so the
+ * agent knows to inspect that anchor again before using its destination.
+ *
+ * @param {unknown} url
+ * @returns {{ url: string, urlElided?: true, urlTruncated?: true, urlChars?: number }}
+ */
+export function boundLinkUrl(url) {
+  const text = String(url ?? '')
+  if (/^data:/iu.test(text) && text.length > DATA_URL_MIN_CHARS) {
+    return { url: elideDataUrl(text), urlElided: true, urlChars: text.length }
+  }
+  if (text.length > MAX_LINK_URL_CHARS) {
+    return { url: text.slice(0, MAX_LINK_URL_CHARS), urlTruncated: true, urlChars: text.length }
+  }
+  return { url: text }
+}
+
+/**
+ * Bound every link URL in a snapshot payload, leaving the other fields,
+ * including totalLinks and linksTruncated, unchanged.
+ */
+export function boundSnapshotLinks(payload) {
+  if (payload === null || typeof payload !== 'object' || !Array.isArray(payload.links)) return payload
+  return {
+    ...payload,
+    links: payload.links.map(link => (link !== null && typeof link === 'object'
+      ? { ...link, ...boundLinkUrl(link.url) }
+      : link)),
+  }
+}
+
 function maskTokens(text, counts) {
   for (const [source, flags] of TOKEN_MASK_RULES) {
     text = text.replace(new RegExp(source, flags), (match, prefix, value) => {
