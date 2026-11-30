@@ -153,16 +153,26 @@ export function boundLinkUrl(url) {
 }
 
 /**
- * Bound every link URL in a snapshot payload, leaving the other fields,
- * including totalLinks and linksTruncated, unchanged.
+ * Bound every link URL and the page URL in a snapshot payload, leaving the
+ * other fields, including totalLinks and linksTruncated, unchanged.
  */
 export function boundSnapshotLinks(payload) {
-  if (payload === null || typeof payload !== 'object' || !Array.isArray(payload.links)) return payload
+  if (payload === null || typeof payload !== 'object') return payload
+  const page = typeof payload.url === 'string' ? boundLinkUrl(payload.url) : undefined
   return {
     ...payload,
-    links: payload.links.map(link => (link !== null && typeof link === 'object'
-      ? { ...link, ...boundLinkUrl(link.url) }
-      : link)),
+    // The page's own URL (a data: document, or a very long one) is bounded the
+    // same way, flagged as pageUrlElided or pageUrlTruncated.
+    ...(page === undefined ? {} : {
+      url: page.url,
+      ...(page.urlElided ? { pageUrlElided: true, pageUrlChars: page.urlChars } : {}),
+      ...(page.urlTruncated ? { pageUrlTruncated: true, pageUrlChars: page.urlChars } : {}),
+    }),
+    ...(Array.isArray(payload.links) ? {
+      links: payload.links.map(link => (link !== null && typeof link === 'object'
+        ? { ...link, ...boundLinkUrl(link.url) }
+        : link)),
+    } : {}),
   }
 }
 

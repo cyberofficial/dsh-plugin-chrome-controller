@@ -165,6 +165,17 @@ describe('boundLinkUrl', () => {
     assert.deepEqual(boundLinkUrl(DATA_URL), { url: elideDataUrl(DATA_URL), urlElided: true, urlChars: DATA_URL.length })
   })
 
+  it('bounds the page URL itself and flags it', () => {
+    const bounded = boundSnapshotLinks({ url: DATA_URL, links: [] })
+    assert.equal(bounded.url, elideDataUrl(DATA_URL))
+    assert.equal(bounded.pageUrlElided, true)
+    assert.equal(bounded.pageUrlChars, DATA_URL.length)
+    const long = boundSnapshotLinks({ url: LONG_URL, links: [] })
+    assert.equal(long.url.length, MAX_LINK_URL_CHARS)
+    assert.equal(long.pageUrlTruncated, true)
+    assert.deepEqual(boundSnapshotLinks({ url: NORMAL_URL, links: [] }), { url: NORMAL_URL, links: [] })
+  })
+
   it('leaves the link counts and a missing link list untouched', () => {
     const payload = { links: [], totalLinks: 9, linksTruncated: true }
     assert.deepEqual(boundSnapshotLinks(payload), payload)
