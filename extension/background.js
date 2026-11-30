@@ -15,7 +15,8 @@ import { DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, NOTE_CONTEXT_MATCHING_KEY, compi
 import { clampPoiPoint, normalizePoiArea, normalizePoiText, selectPoiPoint } from './poi.js'
 import { normalizeText, selectElementTarget, validateTargetDeclaration } from './element-target.js'
 import {
-  SENSITIVE_QUERY_KEY, TOKEN_MASK_REPLACEMENT, TOKEN_MASK_RULES, elideDataUrl, sanitizeEvaluationValue,
+  SENSITIVE_QUERY_KEY, TOKEN_MASK_REPLACEMENT, TOKEN_MASK_RULES, boundSnapshotLinks, elideDataUrl,
+  sanitizeEvaluationValue,
 } from './evaluation-sanitize.js'
 import { PAGE_ERROR_PREFIX } from './page-content.js'
 import { readSkipSaveDialogEnabled } from './download-settings.js'
@@ -3456,7 +3457,7 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
           tabId,
           frameId,
           ...(isRecord(payload)
-            ? payload
+            ? boundSnapshotLinks(payload)
             : { title: '', url: '', text: '', links: [], totalLinks: 0, linksTruncated: false, grid: { cellCount: 0, cells: [], canvasCount: 0, gridRoleCount: 0 } }),
         }
       }
@@ -3488,7 +3489,9 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
           awaitPromise: true,
         })
         if (response.exceptionDetails !== undefined) throw new Error('The page snapshot could not be read')
-        return response.result?.value ?? { title: '', url: '', text: '', links: [], totalLinks: 0, linksTruncated: false }
+        // The page masks tokens; URL length bounds are applied after masking.
+        return boundSnapshotLinks(response.result?.value)
+          ?? { title: '', url: '', text: '', links: [], totalLinks: 0, linksTruncated: false }
       })
     }
     case 'page.find': {

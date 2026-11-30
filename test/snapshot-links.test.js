@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { afterEach, beforeEach, describe, it } from 'node:test'
-import { TOKEN_MASK_REPLACEMENT, TOKEN_MASK_RULES } from '../extension/evaluation-sanitize.js'
+import { createContext, runInContext } from 'node:vm'
+import {
+  MAX_LINK_URL_CHARS, SENSITIVE_QUERY_KEY, TOKEN_MASK_REPLACEMENT, TOKEN_MASK_RULES, boundLinkUrl,
+  boundSnapshotLinks, elideDataUrl,
+} from '../extension/evaluation-sanitize.js'
+import { DOMAIN_FILTER_KEY, compileDomainFilter } from '../extension/origin.js'
 import { apply } from '../lib/index.js'
 import { call, fakePluginContext, pairAndAnswer } from './helpers/plugin-harness.js'
 
@@ -137,3 +142,103 @@ describe('dsh_browser_snapshot link bounds', () => {
     await assert.rejects(tool.execute({ tabId: 7, includeLinks: 'yes' }, exec()), /Invalid browser argument: includeLinks/u)
   })
 })
+
+
+const NORMAL_URL = 'https://shop.test/invoices/42?page=2'
+const LONG_URL = 'https://shop.test/report?q=' + 'a'.repeat(5_000)
+const DATA_URL = 'data:application/pdf;base64,' + 'A'.repeat(40_000)
+
+describe('boundLinkUrl', () => {
+  it('keeps a normal URL and a short data: URL unchanged', () => {
+    assert.deepEqual(boundLinkUrl(NORMAL_URL), { url: NORMAL_URL })
+    assert.deepEqual(boundLinkUrl('data:text/plain,hi'), { url: 'data:text/plain,hi' })
+  })
+
+  it('cuts a long URL and reports its original length', () => {
+    const bounded = boundLinkUrl(LONG_URL)
+    assert.equal(bounded.url, LONG_URL.slice(0, MAX_LINK_URL_CHARS))
+    assert.equal(bounded.urlTruncated, true)
+    assert.equal(bounded.urlChars, LONG_URL.length)
+  })
+
+  it('elides a data: URL with the shared evaluation rule', () => {
+    assert.deepEqual(boundLinkUrl(DATA_URL), { url: elideDataUrl(DATA_URL), urlElided: true, urlChars: DATA_URL.length })
+  })
+
+  it('leaves the link counts and a missing link list untouched', () => {
+    const payload = { links: [], totalLinks: 9, linksTruncated: true }
+    assert.deepEqual(boundSnapshotLinks(payload), payload)
+    assert.equal(boundSnapshotLinks(undefined), undefined)
+  })
+})
+
+async function browserWorkerSource() {
+  const worker = await readFile(new URL('../extension/background.js', import.meta.url), 'utf8')
+  return worker.slice(0, worker.indexOf('chrome.runtime.onInstalled.addListener'))
+    .replace(/^import\s[\s\S]*?from\s+'[^']+'\r?\n/gmu, '')
+}
+
+// Runs page.snapshot through the service worker with a fake page. The main
+// document path evaluates the worker's expression in the page context; the
+// frame path injects frameSnapshotPayload the way chrome.scripting does.
+async function snapshotWorker(anchors) {
+  const page = createContext({ document: fakeFrame({ anchors }).document, location: { href: 'https://shop.test/account' } })
+  const context = createContext({
+    SENSITIVE_QUERY_KEY, TOKEN_MASK_RULES, TOKEN_MASK_REPLACEMENT, boundSnapshotLinks, elideDataUrl,
+    AbortController, AbortSignal, URL, performance, setTimeout, clearTimeout, DOMAIN_FILTER_KEY, compileDomainFilter,
+    chrome: {
+      storage: { onChanged: { addListener() {} }, local: { async setAccessLevel() {}, async get() { return {} } } },
+      tabs: { async get() { return { id: 42, url: 'https://shop.test/account' } } },
+      scripting: {
+        async executeScript({ func, args }) {
+          const frame = fakeFrame({ anchors })
+          const injected = new Function('document', 'location', 'window', 'return (' + func.toString() + ')')(
+            frame.document, frame.location, frame.window)
+          return [{ result: injected(...args) }]
+        },
+      },
+      debugger: {
+        async sendCommand(_target, method, params) {
+          if (method === 'Runtime.evaluate') return { result: { value: runInContext(params.expression, page) } }
+          throw new Error('Unexpected debugger command ' + method)
+        },
+      },
+    },
+  })
+  const run = runInContext(await browserWorkerSource()
+    + '\nactiveDebuggerTargets.set(42, { tabId: 42 })\n;executeBrowserOperation', context)
+  return async params => JSON.parse(JSON.stringify(await run('page.snapshot', { tabId: 42, ...params })))
+}
+
+for (const [path, extra] of [['main document', {}], ['frame', { frameId: 3 }]]) {
+  describe('page.snapshot link URL bounds (' + path + ')', () => {
+    const anchors = [link('normal', NORMAL_URL), link('long', LONG_URL), link('file', DATA_URL)]
+
+    it('keeps a normal link usable and bounds long and data: URLs', async () => {
+      const snapshot = await (await snapshotWorker(anchors))(extra)
+      const [normal, long, file] = snapshot.links
+      assert.deepEqual(normal, { text: 'normal', url: NORMAL_URL })
+      assert.equal(long.url.length, MAX_LINK_URL_CHARS)
+      assert.equal(long.urlTruncated, true)
+      assert.equal(long.urlChars, LONG_URL.length)
+      assert.equal(file.url, 'data:application/pdf;base64,…[' + String(DATA_URL.length) + ' chars elided]')
+      assert.equal(file.urlElided, true)
+      assert.ok(JSON.stringify(snapshot).length < 10_000)
+      assert.equal(snapshot.totalLinks, 3)
+      assert.equal(snapshot.linksTruncated, false)
+    })
+
+    it('bounds a data: link even when maxLinks is 1', async () => {
+      const snapshot = await (await snapshotWorker([link('file', DATA_URL)]))({ ...extra, maxLinks: 1 })
+      assert.equal(snapshot.links[0].urlElided, true)
+      assert.ok(JSON.stringify(snapshot).length < 1_000)
+    })
+
+    it('still reports the total with includeLinks false', async () => {
+      const snapshot = await (await snapshotWorker(anchors))({ ...extra, includeLinks: false })
+      assert.deepEqual(snapshot.links, [])
+      assert.equal(snapshot.totalLinks, 3)
+      assert.equal(snapshot.linksTruncated, true)
+    })
+  })
+}
