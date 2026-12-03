@@ -193,7 +193,7 @@ Use `dsh_browser_sequence` for 1 to 32 known steps on one tab. Pass `tabId`, an 
 - Pointer and scroll actions are `click`, `mouse_move`, `drag`, and `scroll`. The `click`, `mouse_move`, and `scroll` steps accept `xpath` or visible `text` with an optional `index`, like the standalone tools.
 - Text and field actions are `type_human`, `type_fast`, `fill`, `paste`, `keypress`, `focus`, `blur`, and `select`. The same typing rule applies inside a sequence: `type_fast` is never the default step, and is only for a large body of text or after a failed paste. The `select` step accepts `value`, `label`, or `index`, with optional `search` for a custom-dropdown `label` selection. Use the standalone select tool for `values`.
 - Navigation and waiting actions are `navigate`, `back`, `forward`, `reload`, `wait`, and `wait_for_element`.
-- Inspection actions are `snapshot`, `get_html`, `get_source`, `evaluate`, and `extract`. Use standalone tools for a frame-specific snapshot, HTML read, or evaluation. Within a sequence, `frameId` is accepted by `scroll`.
+- Inspection actions are `snapshot`, `get_html`, `get_source`, `evaluate`, and `extract`. A `snapshot` step takes the same `maxChars`, `maxLinks` (1 to 100), `includeLinks`, and `frameId` as the standalone tool. Use standalone tools for a frame-specific HTML read or evaluation. Within a sequence, `frameId` is accepted by `scroll` and `snapshot`.
 
 The tool returns `ok`, `completedSteps`, and `results`. A step error stops the rest of the sequence and can include `failedStep`, `failedAction`, and `error`. Completed actions may already have taken effect. Check each relevant result and verify the page before resuming. Keep approval, form submission, and steps that depend on a visual check outside a fill sequence.
 

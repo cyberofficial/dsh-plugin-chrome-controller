@@ -2003,7 +2003,7 @@ function normalizeSequenceCommand(params, defaultDelayMs = DEFAULT_BEHAVIOR_SETT
     wait: { method: 'page.wait', required: ['durationMs'], allowed: ['durationMs'] },
     wait_for_element: { method: 'page.waitForElement', required: ['selector'], allowed: ['selector', 'state', 'timeoutMs', 'pollIntervalMs'] },
     evaluate: { method: 'page.evaluate', required: ['expression'], allowed: ['expression', 'timeoutMs', 'maxChars'] },
-    snapshot: { method: 'page.snapshot', required: [], allowed: ['maxChars'] },
+    snapshot: { method: 'page.snapshot', required: [], allowed: ['maxChars', 'maxLinks', 'includeLinks', 'frameId'] },
     get_html: { method: 'page.html', required: [], allowed: ['selector', 'maxChars'] },
     get_source: { method: 'page.source', required: [], allowed: ['maxChars'] },
     extract: { method: 'page.extract', required: ['kind'], allowed: ['kind', 'selector', 'maxItems', 'maxChars'] },
@@ -2040,8 +2040,9 @@ function normalizeSequenceCommand(params, defaultDelayMs = DEFAULT_BEHAVIOR_SETT
       const value = stepParams[key]
       if (value === undefined) continue
       const expected = ['x', 'y', 'fromX', 'fromY', 'toX', 'toY', 'deltaX', 'deltaY'].includes(key) ? 'number'
-        : ['delayMs', 'timeoutMs', 'maxChars', 'maxItems', 'durationMs', 'pollIntervalMs', 'index', 'frameId'].includes(key) ? 'integer'
-            : 'string'
+        : ['delayMs', 'timeoutMs', 'maxChars', 'maxLinks', 'maxItems', 'durationMs', 'pollIntervalMs', 'index', 'frameId'].includes(key) ? 'integer'
+            : key === 'includeLinks' ? 'boolean'
+              : 'string'
       const valid = expected === 'integer' ? Number.isSafeInteger(value)
         : expected === 'number' ? Number.isFinite(value)
           : typeof value === expected
