@@ -397,7 +397,9 @@ it('takes explicit prompt text from the user and leaves ambiguous answers open',
 async function browserWorkerSource() {
   const source = await readFile(new URL('../extension/background.js', import.meta.url), 'utf8')
   return source.slice(0, source.indexOf('chrome.runtime.onInstalled.addListener'))
-    .replace(/^import .*\r?$/gmu, '')
+    // Strip single- and multi-line import statements; the worker is evaluated
+    // in a vm context that supplies the imported bindings it needs.
+    .replace(/^import\s[\s\S]*?from\s+'[^']+'\r?\n/gmu, '')
 }
 
 describe('extension site access rules', () => {
@@ -594,6 +596,49 @@ it('routes custom dropdown search through the regular select and sequence tools'
   await plugin.respond(sequence, { ok: true })
   assert.deepEqual(await pending, { ok: true })
   await assert.rejects(plugin.run('select', { ...input, search: 'Can\n' }), /single-line/u)
+})
+
+it('forwards the snapshot link options and frame on a snapshot step', { timeout: 2_000 }, async t => {
+  const plugin = await mountBrowserTools(t)
+  const pending = plugin.run('sequence', {
+    tabId: 42,
+    steps: [{ action: 'snapshot', maxLinks: 20, includeLinks: false, frameId: 3 }],
+  })
+  const sequence = await plugin.receive('page.sequence')
+  assert.deepEqual(sequence.params.steps, [{
+    action: 'snapshot',
+    method: 'page.snapshot',
+    params: { tabId: 42, maxLinks: 20, includeLinks: false, frameId: 3 },
+  }])
+  await plugin.respond(sequence, { ok: true })
+  assert.deepEqual(await pending, { ok: true })
+})
+
+it('accepts the snapshot link options on a worker sequence step', { timeout: 2_000 }, async () => {
+  const worker = await browserWorkerSource()
+  const context = createContext({
+    SENSITIVE_QUERY_KEY, DOMAIN_FILTER_KEY, compileDomainFilter,
+    AbortController, AbortSignal, URL, crypto, performance, setTimeout, clearTimeout,
+    chrome: {
+      storage: {
+        onChanged: { addListener() {} },
+        local: { async setAccessLevel() {}, async get() { return {} } },
+        sync: { async get() { return {} } },
+      },
+    },
+  })
+  const [run] = runInContext(worker + '\n;[executeBrowserOperation]', context)
+  const snapshotStep = params => ({ action: 'snapshot', method: 'page.snapshot', params: { tabId: 42, ...params } })
+  // Validation reaches step 2, so step 1 and its link options were accepted.
+  await assert.rejects(
+    run('page.sequence', {
+      tabId: 42,
+      steps: [snapshotStep({ maxLinks: 20, includeLinks: false, frameId: 3 }), snapshotStep({ bogus: 1 })],
+    }),
+    /Sequence step 2 does not accept bogus/u,
+  )
+  await assert.rejects(run('page.sequence', { tabId: 42, steps: [snapshotStep({ includeLinks: 'no' })] }), /Sequence step 1 has invalid includeLinks/u)
+  await assert.rejects(run('page.sequence', { tabId: 42, steps: [snapshotStep({ maxLinks: 1.5 })] }), /Sequence step 1 has invalid maxLinks/u)
 })
 
 /** Minimal page and debugger for exercising real injected functions and pointer input. */

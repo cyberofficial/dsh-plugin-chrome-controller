@@ -2,7 +2,10 @@ import { CAPTURE_MIME_POLICY, matchesAccept, requireAcceptList, selectDownloadCa
 import { DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, NOTE_CONTEXT_MATCHING_KEY, compileDomainFilter, normalizeDshOrigin } from './origin.js'
 import { clampPoiPoint, normalizePoiArea, normalizePoiText, selectPoiPoint } from './poi.js'
 import { normalizeText, selectElementTarget, validateTargetDeclaration } from './element-target.js'
-import { SENSITIVE_QUERY_KEY, elideDataUrl, sanitizeEvaluationValue } from './evaluation-sanitize.js'
+import {
+  SENSITIVE_QUERY_KEY, TOKEN_MASK_REPLACEMENT, TOKEN_MASK_RULES, boundSnapshotLinks, elideDataUrl,
+  sanitizeEvaluationValue,
+} from './evaluation-sanitize.js'
 import { PAGE_ERROR_PREFIX } from './page-content.js'
 
 const AUTHORIZE_PATH = '/dsh-browser-extension/authorize'
@@ -2000,7 +2003,7 @@ function normalizeSequenceCommand(params, defaultDelayMs = DEFAULT_BEHAVIOR_SETT
     wait: { method: 'page.wait', required: ['durationMs'], allowed: ['durationMs'] },
     wait_for_element: { method: 'page.waitForElement', required: ['selector'], allowed: ['selector', 'state', 'timeoutMs', 'pollIntervalMs'] },
     evaluate: { method: 'page.evaluate', required: ['expression'], allowed: ['expression', 'timeoutMs', 'maxChars'] },
-    snapshot: { method: 'page.snapshot', required: [], allowed: ['maxChars'] },
+    snapshot: { method: 'page.snapshot', required: [], allowed: ['maxChars', 'maxLinks', 'includeLinks', 'frameId'] },
     get_html: { method: 'page.html', required: [], allowed: ['selector', 'maxChars'] },
     get_source: { method: 'page.source', required: [], allowed: ['maxChars'] },
     extract: { method: 'page.extract', required: ['kind'], allowed: ['kind', 'selector', 'maxItems', 'maxChars'] },
@@ -2037,8 +2040,9 @@ function normalizeSequenceCommand(params, defaultDelayMs = DEFAULT_BEHAVIOR_SETT
       const value = stepParams[key]
       if (value === undefined) continue
       const expected = ['x', 'y', 'fromX', 'fromY', 'toX', 'toY', 'deltaX', 'deltaY'].includes(key) ? 'number'
-        : ['delayMs', 'timeoutMs', 'maxChars', 'maxItems', 'durationMs', 'pollIntervalMs', 'index', 'frameId'].includes(key) ? 'integer'
-            : 'string'
+        : ['delayMs', 'timeoutMs', 'maxChars', 'maxLinks', 'maxItems', 'durationMs', 'pollIntervalMs', 'index', 'frameId'].includes(key) ? 'integer'
+            : key === 'includeLinks' ? 'boolean'
+              : 'string'
       const valid = expected === 'integer' ? Number.isSafeInteger(value)
         : expected === 'number' ? Number.isFinite(value)
           : typeof value === expected
@@ -3234,20 +3238,44 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
       const maxChars = Number.isInteger(params.maxChars)
         ? Math.max(1, Math.min(MAX_SNAPSHOT_CHARS, params.maxChars))
         : 20_000
+      const maxLinks = Number.isInteger(params.maxLinks)
+        ? Math.max(1, Math.min(100, params.maxLinks))
+        : 100
+      const includeLinks = params.includeLinks !== false
       if (params.frameId !== undefined) {
         const frameId = requireFrameId(params.frameId)
-        const payload = await runInFrame(tabId, frameId, frameSnapshotPayload, [maxChars])
+        const payload = await runInFrame(tabId, frameId, frameSnapshotPayload, [
+          maxChars, maxLinks, includeLinks, TOKEN_MASK_RULES, TOKEN_MASK_REPLACEMENT,
+        ])
         return {
           tabId,
           frameId,
           ...(isRecord(payload)
-            ? payload
-            : { title: '', url: '', text: '', links: [], grid: { cellCount: 0, cells: [], canvasCount: 0, gridRoleCount: 0 } }),
+            ? boundSnapshotLinks(payload)
+            : { title: '', url: '', text: '', links: [], totalLinks: 0, linksTruncated: false, grid: { cellCount: 0, cells: [], canvasCount: 0, gridRoleCount: 0 } }),
         }
       }
-      const expression = "(() => ({title: document.title, url: location.href, text: (document.body?.innerText ?? '').slice(0, "
-        + String(maxChars)
-        + "), links: Array.from(document.querySelectorAll('a[href]')).slice(0, 100).map(link => ({text: (link.innerText || link.getAttribute('aria-label') || '').trim().slice(0, 240), url: link.href}))}))()"
+      const expression = `(() => {
+        const maskRules = ${JSON.stringify(TOKEN_MASK_RULES)}
+        const maskReplacement = ${JSON.stringify(TOKEN_MASK_REPLACEMENT)}
+        const redact = value => maskRules.reduce(
+          (text, [source, flags]) => text.replace(new RegExp(source, flags), maskReplacement),
+          String(value),
+        )
+        const anchors = Array.from(document.querySelectorAll('a[href]'))
+        const links = ${includeLinks} ? anchors.slice(0, ${maxLinks}).map(link => ({
+          text: redact(link.innerText || link.getAttribute('aria-label') || '').trim().slice(0, 120),
+          url: redact(link.href),
+        })) : []
+        return {
+          title: document.title,
+          url: redact(location.href),
+          text: (document.body?.innerText ?? '').slice(0, ${maxChars}),
+          links,
+          totalLinks: anchors.length,
+          linksTruncated: anchors.length > links.length,
+        }
+      })()`
       return withDebugger(tabId, async target => {
         const response = await debuggerCommand(target, 'Runtime.evaluate', {
           expression,
@@ -3255,7 +3283,9 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
           awaitPromise: true,
         })
         if (response.exceptionDetails !== undefined) throw new Error('The page snapshot could not be read')
-        return response.result?.value ?? { title: '', url: '', text: '', links: [] }
+        // The page masks tokens; URL length bounds are applied after masking.
+        return boundSnapshotLinks(response.result?.value)
+          ?? { title: '', url: '', text: '', links: [], totalLinks: 0, linksTruncated: false }
       })
     }
     case 'page.find': {
@@ -6909,15 +6939,20 @@ function startElementNoteView({
 }
 
 /** Runs inside the target frame: snapshot payload plus a best-effort grid-cell dump. */
-function frameSnapshotPayload(maxChars) {
-  // Mask common token patterns in returned strings; other secret formats can remain.
-  const redact = value => String(value)
-    .replace(/(access_token(?:=|%3D))[^&"'\s]+/gi, '$1<redacted>')
-    .replace(/(["']access_token["']\s*:\s*["'])[^"']+/gi, '$1<redacted>')
-    .replace(/(authorization["']?\s*[:=]\s*["']?bearer\s+)[^"'\s]+/gi, '$1<redacted>')
+function frameSnapshotPayload(maxChars, maxLinks, includeLinks, maskRules, maskReplacement) {
+  // Injected functions cannot import, so the caller passes the same token mask
+  // rules dsh_browser_evaluate uses.
+  const rules = Array.isArray(maskRules) ? maskRules : []
+  const replacement = typeof maskReplacement === 'string' ? maskReplacement : '$1<redacted>'
+  const redact = value => rules.reduce(
+    (text, [source, flags]) => text.replace(new RegExp(source, flags), replacement),
+    String(value),
+  )
   const text = redact(document.body?.innerText ?? '').slice(0, maxChars)
-  const links = Array.from(document.querySelectorAll('a[href]')).slice(0, 100).map(link => ({
-    text: redact(link.innerText || link.getAttribute('aria-label') || '').trim().slice(0, 240),
+  const limit = Number.isSafeInteger(maxLinks) ? Math.max(1, Math.min(100, maxLinks)) : 100
+  const anchors = Array.from(document.querySelectorAll('a[href]'))
+  const links = includeLinks === false ? [] : anchors.slice(0, limit).map(link => ({
+    text: redact(link.innerText || link.getAttribute('aria-label') || '').trim().slice(0, 120),
     url: redact(link.href),
   }))
   const cells = Array.from(document.querySelectorAll('[role="gridcell"],[role="rowheader"],[role="columnheader"],[aria-rowindex]'))
@@ -6970,6 +7005,8 @@ function frameSnapshotPayload(maxChars) {
     url: redact(location.href),
     text,
     links,
+    totalLinks: anchors.length,
+    linksTruncated: anchors.length > links.length,
     inputs,
     usedRange,
     rects,
