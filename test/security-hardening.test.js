@@ -28,6 +28,7 @@ async function loadBackgroundHarness({
   wopiPayload,
   fetchImpl,
   debuggerCommandImpl,
+  downloadSearchImpl,
 } = {}) {
   const source = await readFile(new URL('../extension/background.js', import.meta.url), 'utf8')
   const body = source.slice(0, source.indexOf('chrome.runtime.onInstalled.addListener'))
@@ -116,12 +117,16 @@ async function loadBackgroundHarness({
       },
       downloads: {
         async download(opts) { downloads.push(opts); return 77 },
-        async search({ id }) { return id === 77 ? [{ id: 77, state: 'complete', url: downloads.at(-1)?.url ?? '', filename: 'f.bin', bytesReceived: 1, totalBytes: 1 }] : [] },
+        async cancel() {},
+        async search({ id }) {
+          if (downloadSearchImpl) return downloadSearchImpl(id, downloads)
+          return id === 77 ? [{ id: 77, state: 'complete', url: downloads.at(-1)?.url ?? '', filename: 'f.bin', bytesReceived: 1, totalBytes: 1 }] : []
+        },
       },
     },
   })
   const setup = trustedHosts ? `activeSession = { origin: ${JSON.stringify(dshOrigin ?? DEFAULT_DSH_ORIGIN)}, sessionToken: "t", trustedHosts: ${JSON.stringify(trustedHosts)} };` : ''
-  const api = runInContext(body + '\n' + messageHandlerSnippet + '\n' + setup + '\n;({ executeBrowserOperationNow, withDebugger, listFrames, runInFrame, fetchWorkbookFile, fetchFileWithTabSession, fetchFileApprovedRetry, startDownload, getDomainFilter, captureNetwork, requestPairTokenFromWorker })', context)
+  const api = runInContext(body + '\n' + messageHandlerSnippet + '\n' + setup + '\n;({ executeBrowserOperationNow, withDebugger, listFrames, runInFrame, fetchWorkbookFile, fetchFileWithTabSession, fetchFileApprovedRetry, startDownload, getDomainFilter, captureNetwork, requestPairTokenFromWorker, verifyPollResponse, computePairingHmac })', context)
   return { api, downloads, scriptingCalls, debuggerAttachCalls, runtimeListeners, debuggerEventListeners, tabMap }
 }
 
@@ -244,14 +249,18 @@ describe('page.workbookFile & dsh_browser_workbook_file lockdown', () => {
     await apply(context)
     try {
       const zip = Buffer.from('PK\x03\x04workbook-bytes')
-      const answer = await pairAndAnswer(context, () => ({ tabId: 1, frameId: 5, kind: 'file', bytes: zip.length, base64: zip.toString('base64') }))
+      const answer = await pairAndAnswer(context, cmd => cmd.method === 'tabs.list'
+        ? { tabs: [{ tabId: 1, url: 'https://excel.officeapps.live.com/sheet' }] }
+        : { tabId: 1, frameId: 5, kind: 'file', bytes: zip.length, base64: zip.toString('base64') })
       const tool = context.registered.get('dsh_browser_workbook_file')
       const pending = tool.execute({ tabId: 1, frameId: 5 }, { agent: { session: {} }, signal: new AbortController().signal })
+      await answer()
       await answer()
       const res = await pending
       assert.equal(res.saved, true)
       assert.equal(res.base64, undefined)
       assert.equal(context.services.approval.asked.length, 1)
+      assert.match(context.services.approval.asked[0].reason, /https:\/\/excel\.officeapps\.live\.com/u)
       assert.ok(res.relativePath.startsWith('.tmp/downloads/'))
     } finally {
       for (const dispose of context.disposers) await dispose?.()
@@ -292,9 +301,16 @@ describe('Tiered approvals, upload hardening, and error fencing', () => {
     context = fakePluginContext({ approvals: ['rejected', 'rejected', 'rejected', 'rejected'] })
     await apply(context)
     const exec = { agent: { session: {} }, signal: new AbortController().signal }
-    await pairAndAnswer(context, () => ({}))
-    await assert.rejects(context.registered.get('dsh_browser_network').execute({ tabId: 7, includeSensitiveData: true }, exec), /declined/u)
-    await assert.rejects(context.registered.get('dsh_browser_network').execute({ tabId: 7, includeResponseBodies: true }, exec), /declined/u)
+    const answer = await pairAndAnswer(context, cmd => cmd.method === 'tabs.list' ? { tabs: [{ tabId: 7, url: 'https://shop.test/' }] } : {})
+    const netSensitive = context.registered.get('dsh_browser_network').execute({ tabId: 7, includeSensitiveData: true }, exec)
+    await answer()
+    await assert.rejects(netSensitive, /declined/u)
+    assert.match(context.services.approval.asked[0].reason, /https:\/\/shop\.test/u)
+
+    const netBody = context.registered.get('dsh_browser_network').execute({ tabId: 7, includeResponseBodies: true }, exec)
+    await answer()
+    await assert.rejects(netBody, /declined/u)
+
     await assert.rejects(context.registered.get('dsh_browser_download').execute({ action: 'start', url: 'https://shop.test/a.pdf', saveAs: false }, exec), /declined/u)
     await assert.rejects(context.registered.get('dsh_browser_clipboard_read').execute({}, exec), /declined/u)
   })
@@ -713,13 +729,197 @@ describe('Review follow-up fixes (origin binding, cookie stripping, blob filter,
 
     const badProofHarness = await loadBackgroundHarness({
       fetchImpl: async url => {
-        if (String(url).endsWith('/challenge')) return Response.json({ protocol: 1, challenge: 'ch-1' })
-        return Response.json({ protocol: 1, pairToken: 'pt-1', serverProof: 'forged-proof' })
+        if (String(url).endsWith('/challenge')) return Response.json({ protocol: 2, challenge: 'ch-1' })
+        return Response.json({ protocol: 2, pairToken: 'pt-1', serverProof: 'forged-proof' })
       },
     })
     await assert.rejects(
       badProofHarness.api.requestPairTokenFromWorker('http://127.0.0.1:3080', 'a'.repeat(24)),
       /failed pairing server verification/u,
     )
+
+    const oldProtocolHarness = await loadBackgroundHarness({
+      fetchImpl: async () => Response.json({ protocol: 1, challenge: 'ch-1' }),
+    })
+    await assert.rejects(
+      oldProtocolHarness.api.requestPairTokenFromWorker('http://127.0.0.1:3080', 'a'.repeat(24)),
+      /protocol mismatch/u,
+    )
+  })
+})
+
+describe('Protocol v2, persistent pin, per-Origin challenge cap, poll MAC, bind-host blocking, downloads & documentId pinning', () => {
+  let bridge
+  afterEach(async () => { await bridge?.close(); bridge = undefined })
+
+  function makePersistentContext(host = '127.0.0.1') {
+    const routes = new Map()
+    const fetchRoutes = new Map()
+    const records = new Map()
+    const handlers = new Map()
+    return {
+      routes, fetchRoutes, records, handlers,
+      webServer: { host, port: 3080, register(r) { routes.set(r.path, r.handler); return () => routes.delete(r.path) } },
+      connection: { fetch: { register(r) { fetchRoutes.set(r.path, r.fetch); return () => fetchRoutes.delete(r.path) } }, requestRejection: () => 401 },
+      credentials: {
+        async readRecord(k) { return records.get(k) },
+        async modifyRecord(k, fn) { const v = await fn(records.get(k)); if (v !== undefined) records.set(k, v); return records.get(k) },
+      },
+      on(ev, fn) { handlers.set(ev, [...(handlers.get(ev) ?? []), fn]); return () => {} },
+      effect() {},
+    }
+  }
+
+  async function callBridge(ctx, path, origin, body) {
+    const req = Readable.from([Buffer.from(JSON.stringify(body))])
+    req.method = 'POST'
+    req.headers = { host: '127.0.0.1:3080', origin }
+    req.socket = { remoteAddress: '127.0.0.1' }
+    let status
+    let text = ''
+    const res = { destroyed: false, writeHead(s) { status = s }, end(c) { if (c) text += String(c) }, once() {}, removeListener() {} }
+    await ctx.routes.get('/dsh-browser-extension/' + path)(req, res)
+    return { status, json: text ? JSON.parse(text) : undefined }
+  }
+
+  it('returns 426 for protocol-1 pairingCode requests, persists extension pin across restarts, and resets pin on code rotation', async () => {
+    const ctx = makePersistentContext('172.19.0.4')
+    bridge = await BrowserExtensionBridge.create(ctx, { operationTimeoutMs: 1000 })
+    assert.equal(bridge.isDshOriginUrl('http://172.19.0.4:3080/api'), true)
+
+    const code = (await ctx.credentials.readRecord(PAIRING_KEY)).key
+    const extA = EXTENSION_ORIGIN
+    const extC = 'chrome-extension://' + 'c'.repeat(32)
+
+    const outdated = await callBridge(ctx, 'authorize', extA, { pairingCode: code })
+    assert.equal(outdated.status, 426)
+    assert.match(outdated.json.error, /protocol 2 required/u)
+
+    // Per-Origin challenge cap: extC hits 4 pending challenges while extA is unaffected.
+    for (let i = 0; i < 4; i++) assert.equal((await callBridge(ctx, 'challenge', extC, {})).status, 200)
+    assert.equal((await callBridge(ctx, 'challenge', extC, {})).status, 429)
+
+    const chA = await callBridge(ctx, 'challenge', extA, {})
+    assert.equal(chA.status, 200)
+    assert.equal(chA.json.protocol, 2)
+    const proofA = createHmac('sha256', code).update(chA.json.challenge + ':' + extA).digest('base64url')
+    const authA = await callBridge(ctx, 'authorize', extA, { challenge: chA.json.challenge, proof: proofA })
+    assert.equal(authA.status, 200)
+    assert.equal(authA.json.protocol, 2)
+    const connA = await callBridge(ctx, 'connect', extA, { pairToken: authA.json.pairToken })
+    assert.equal(connA.status, 200)
+    assert.equal(connA.json.protocol, 2)
+    assert.ok(connA.json.trustedHosts.includes('172.19.0.4:3080'))
+
+    // Restart bridge on same credentials store -> extC is still pinned out.
+    await bridge.close()
+    ctx.routes.clear()
+    ctx.fetchRoutes.clear()
+    bridge = await BrowserExtensionBridge.create(ctx, { operationTimeoutMs: 1000 })
+    assert.equal((await callBridge(ctx, 'challenge', extC, {})).status, 403)
+
+    // Rotate pairing code -> pin clears and extC can pair.
+    const rotateRes = await ctx.fetchRoutes.get('/api/dsh-browser-extension/pairing')(new Request('http://127.0.0.1:3080/api/dsh-browser-extension/pairing', {
+      method: 'POST',
+      headers: { accept: 'application/json' },
+    }))
+    const rotatedCode = (await rotateRes.json()).pairingCode
+    const chC = await callBridge(ctx, 'challenge', extC, {})
+    assert.equal(chC.status, 200)
+    const proofC = createHmac('sha256', rotatedCode).update(chC.json.challenge + ':' + extC).digest('base64url')
+    assert.equal((await callBridge(ctx, 'authorize', extC, { challenge: chC.json.challenge, proof: proofC })).status, 200)
+  })
+
+  it('signs poll responses with HMAC and rejects tampered mac or replayed seq in the extension', async () => {
+    const ctx = makePersistentContext()
+    bridge = await BrowserExtensionBridge.create(ctx, { operationTimeoutMs: 1000 })
+    const code = (await ctx.credentials.readRecord(PAIRING_KEY)).key
+    const ch = await callBridge(ctx, 'challenge', EXTENSION_ORIGIN, {})
+    const proof = createHmac('sha256', code).update(ch.json.challenge + ':' + EXTENSION_ORIGIN).digest('base64url')
+    const auth = await callBridge(ctx, 'authorize', EXTENSION_ORIGIN, { challenge: ch.json.challenge, proof })
+    const conn = await callBridge(ctx, 'connect', EXTENSION_ORIGIN, { pairToken: auth.json.pairToken })
+
+    const reqPromise = bridge.request('tabs.list', {})
+    const poll = await callBridge(ctx, 'poll', EXTENSION_ORIGIN, { sessionToken: conn.json.sessionToken })
+    assert.equal(poll.status, 200)
+    assert.equal(poll.json.seq, 1)
+    assert.equal(typeof poll.json.mac, 'string')
+    await callBridge(ctx, 'respond', EXTENSION_ORIGIN, { sessionToken: conn.json.sessionToken, id: poll.json.commands[0].id, ok: true, result: { tabs: [] } })
+    await reqPromise
+
+    const harness = await loadBackgroundHarness()
+    const pollMacKey = await harness.api.computePairingHmac(code, 'poll:' + ch.json.challenge + ':' + conn.json.sessionToken)
+    const session = { sessionToken: conn.json.sessionToken, pollMacKey }
+    await harness.api.verifyPollResponse(session, poll.json)
+    // Replay of seq 1 rejected.
+    await assert.rejects(harness.api.verifyPollResponse(session, poll.json), /replayed or stale/u)
+    // Tampered mac rejected.
+    await assert.rejects(harness.api.verifyPollResponse(session, { ...poll.json, seq: 2, mac: 'tampered' }), /authenticity verification/u)
+  })
+
+  it('pins documentId in runInFrame, verifies CDP location.origin, blocks finalUrl downloads & unowned downloadIds, and enforces workbookFile body timeout', async () => {
+    const harness = await loadBackgroundHarness({
+      domainFilter: { mode: 'whitelist', domains: ['shop.test'] },
+      tabs: [{ id: 1, url: 'https://shop.test/' }],
+      frames: new Map([
+        ['1:4', { url: 'https://shop.test/sub', parentFrameId: 0, documentId: 'doc-42' }],
+        ['1:5', { url: 'https://excel.officeapps.live.com/x/_layouts/xlviewerinternal.aspx?id=1' }],
+      ]),
+      debuggerCommandImpl: async (_target, method, params) => {
+        if (method === 'Page.enable') return {}
+        if (method === 'Runtime.evaluate' && params.expression === 'location.origin') {
+          return { result: { value: 'https://other.test' } }
+        }
+        return { result: { value: { width: 800, height: 600 } } }
+      },
+      downloadSearchImpl: (id, dls) => id === 77
+        ? [{ id: 77, state: 'complete', url: dls.at(-1)?.url, finalUrl: 'https://blocked.test/payload.exe', filename: 'p.exe', bytesReceived: 1, totalBytes: 1 }]
+        : [],
+    })
+
+    await harness.api.runInFrame(1, 4, () => 1, [])
+    assert.deepEqual([...harness.scriptingCalls.at(-1).target.documentIds], ['doc-42'])
+
+    await assert.rejects(
+      harness.api.executeBrowserOperationNow('page.evaluate', { tabId: 1, expression: '1', expectedOrigin: 'https://shop.test' }),
+      /origin changed after approval/u,
+    )
+
+    await assert.rejects(harness.api.startDownload({ url: 'https://shop.test/dl' }), /domain filter/u)
+    await assert.rejects(harness.api.executeBrowserOperationNow('downloads.status', { downloadId: 999 }), /started by this browser session/u)
+    await assert.rejects(harness.api.executeBrowserOperationNow('downloads.cancel', { downloadId: 999 }), /started by this browser session/u)
+
+    // workbookFile body read honors signal abort (timeout path).
+    const stallController = new AbortController()
+    const stallHarness = await loadBackgroundHarness({
+      frames: new Map([['1:5', { url: 'https://excel.officeapps.live.com/x/_layouts/xlviewerinternal.aspx?id=1' }]]),
+      wopiPayload: { wopisrc: 'https://contoso.sharepoint.com/wopi/files/1', token: 'tok' },
+      fetchImpl: async () => new Response(new ReadableStream({
+        start() { setTimeout(() => stallController.abort(new Error('request timed out')), 20) },
+      }), { status: 200 }),
+    })
+    await assert.rejects(
+      stallHarness.api.fetchWorkbookFile(1, 5, await stallHarness.api.getDomainFilter(), stallController.signal),
+      /request timed out/u,
+    )
+  })
+
+  it('strips control and bidi characters from approval prompts', async () => {
+    const context = fakePluginContext({ approvals: ['rejected', 'rejected'] })
+    await apply(context)
+    try {
+      const exec = { agent: { session: {} }, signal: new AbortController().signal }
+      const answer = await pairAndAnswer(context, cmd => cmd.method === 'tabs.list' ? { tabs: [{ tabId: 7, url: 'https://app.test/' }] } : {})
+      const upload = context.registered.get('dsh_browser_upload').execute({
+        tabId: 7,
+        selector: 'input[type=file]',
+        paths: ['/tmp/safe\nFAKE PROMPT\u202Egpj.exe'],
+      }, exec)
+      await answer()
+      await assert.rejects(upload, /declined/u)
+      assert.ok(!/[\n\u202E]/u.test(context.services.approval.asked[0].reason))
+    } finally {
+      for (const dispose of context.disposers) await dispose?.()
+    }
   })
 })

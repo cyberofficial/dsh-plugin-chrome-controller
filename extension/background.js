@@ -17,6 +17,7 @@ import { normalizeText, selectElementTarget, validateTargetDeclaration } from '.
 import { SENSITIVE_EXACT_QUERY_KEY, SENSITIVE_QUERY_KEY, elideDataUrl, redactSensitiveText, sanitizeEvaluationValue } from './evaluation-sanitize.js'
 import { PAGE_ERROR_PREFIX } from './page-content.js'
 
+const PROTOCOL_VERSION = 2
 const CHALLENGE_PATH = '/dsh-browser-extension/challenge'
 const AUTHORIZE_PATH = '/dsh-browser-extension/authorize'
 const CONNECT_PATH = '/dsh-browser-extension/connect'
@@ -162,6 +163,8 @@ const MAX_FETCH_RETRY_TOKENS = 20
 const SENSITIVE_QUERY_KEY_PATTERN = new RegExp('(?:' + SENSITIVE_QUERY_KEY + ')', 'iu')
 const SENSITIVE_HEADER_PATTERN = new RegExp('(?:' + SENSITIVE_QUERY_KEY + '|proxy-auth)', 'iu')
 const fetchRetryTokens = new Map()
+const ownedDownloadIds = new Set()
+const seenPollSeqsBySession = new Map()
 
 let activeSession
 let pollController
@@ -1571,31 +1574,42 @@ async function computePairingHmac(pairingCode, message) {
 /** Exchange the saved pairing code via HMAC challenge-response without sending the code. */
 async function requestPairTokenFromWorker(origin, pairingCode) {
   const challengeResult = await postJson(origin, CHALLENGE_PATH, {})
-  if (!isRecord(challengeResult) || challengeResult.protocol !== 1 || typeof challengeResult.challenge !== 'string') {
+  if (!isRecord(challengeResult) || typeof challengeResult.challenge !== 'string') {
     throw new Error('DSH Web returned an invalid pairing challenge')
+  }
+  if (challengeResult.protocol !== PROTOCOL_VERSION) {
+    throw new Error('DSH Web and Chrome extension protocol mismatch (expected protocol ' + String(PROTOCOL_VERSION) + '). Update both together.')
   }
   const proof = await computePairingHmac(pairingCode, challengeResult.challenge + ':' + self.location.origin)
   const result = await postJson(origin, AUTHORIZE_PATH, { challenge: challengeResult.challenge, proof })
-  if (!isRecord(result) || result.protocol !== 1 || typeof result.pairToken !== 'string' || typeof result.serverProof !== 'string') {
+  if (!isRecord(result) || typeof result.pairToken !== 'string' || typeof result.serverProof !== 'string') {
     throw new Error('DSH Web returned an invalid pairing response')
+  }
+  if (result.protocol !== PROTOCOL_VERSION) {
+    throw new Error('DSH Web and Chrome extension protocol mismatch (expected protocol ' + String(PROTOCOL_VERSION) + '). Update both together.')
   }
   const expectedServerProof = await computePairingHmac(pairingCode, 'server:' + challengeResult.challenge + ':' + result.pairToken)
   if (result.serverProof !== expectedServerProof) {
     throw new Error('DSH Web failed pairing server verification')
   }
-  return result.pairToken
+  return { pairToken: result.pairToken, challenge: challengeResult.challenge }
 }
 
 async function pairWithDsh(origin, pairingCode) {
   await disconnect()
-  const pairToken = await requestPairTokenFromWorker(origin, pairingCode)
+  const { pairToken, challenge } = await requestPairTokenFromWorker(origin, pairingCode)
   const result = await postJson(origin, CONNECT_PATH, { pairToken })
-  if (!isRecord(result) || result.protocol !== 1 || typeof result.sessionToken !== 'string') {
+  if (!isRecord(result) || typeof result.sessionToken !== 'string') {
     throw new Error('DSH Web returned an invalid browser session')
   }
+  if (result.protocol !== PROTOCOL_VERSION) {
+    throw new Error('DSH Web and Chrome extension protocol mismatch (expected protocol ' + String(PROTOCOL_VERSION) + '). Update both together.')
+  }
+  const pollMacKey = await computePairingHmac(pairingCode, 'poll:' + challenge + ':' + result.sessionToken)
   activeSession = {
     origin,
     sessionToken: result.sessionToken,
+    pollMacKey,
     ...(Array.isArray(result.trustedHosts) ? { trustedHosts: result.trustedHosts } : {}),
   }
   await chrome.storage.session.set({ [SESSION_KEY]: activeSession })
@@ -1677,6 +1691,37 @@ async function pollLoop(session, signal) {
   await Promise.allSettled(workers)
 }
 
+async function verifyPollResponse(session, value) {
+  if (typeof session?.pollMacKey !== 'string' || session.pollMacKey === '') {
+    throw Object.assign(new Error('DSH session is missing poll authentication key'), { status: 401 })
+  }
+  if (!isRecord(value) || !Number.isSafeInteger(value.seq) || value.seq < 1 || typeof value.mac !== 'string') {
+    throw Object.assign(new Error('DSH poll response is missing authenticity fields'), { status: 401 })
+  }
+  let state = seenPollSeqsBySession.get(session.sessionToken)
+  if (state === undefined) {
+    while (seenPollSeqsBySession.size >= 16) {
+      seenPollSeqsBySession.delete(seenPollSeqsBySession.keys().next().value)
+    }
+    state = { maxSeq: 0, seen: new Set() }
+    seenPollSeqsBySession.set(session.sessionToken, state)
+  }
+  if (state.seen.has(value.seq) || value.seq <= state.maxSeq - 256) {
+    throw Object.assign(new Error('DSH poll response sequence number is replayed or stale'), { status: 401 })
+  }
+  const commands = Array.isArray(value.commands) ? value.commands : []
+  const cancelled = Array.isArray(value.cancelled) ? value.cancelled : []
+  const expectedMac = await computePairingHmac(session.pollMacKey, JSON.stringify({ seq: value.seq, commands, cancelled }))
+  if (value.mac !== expectedMac) {
+    throw Object.assign(new Error('DSH poll response failed authenticity verification'), { status: 401 })
+  }
+  state.seen.add(value.seq)
+  if (value.seq > state.maxSeq) state.maxSeq = value.seq
+  for (const existing of state.seen) {
+    if (existing <= state.maxSeq - 256) state.seen.delete(existing)
+  }
+}
+
 async function pollWorker(session, signal) {
   let failures = 0
   while (!signal.aborted && activeSession?.sessionToken === session.sessionToken) {
@@ -1688,6 +1733,7 @@ async function pollWorker(session, signal) {
         signal,
         POLL_TIMEOUT_MS,
       )
+      await verifyPollResponse(session, value)
       failures = 0
       for (const id of Array.isArray(value?.cancelled) ? value.cancelled : []) {
         if (typeof id !== 'string') continue
@@ -2606,8 +2652,11 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
     case 'downloads.start':
       return startDownload(params, policy)
     case 'downloads.status':
-      return getDownloadStatus(params.downloadId)
+      return getDownloadStatus(params.downloadId, policy)
     case 'downloads.cancel':
+      if (!ownedDownloadIds.has(params.downloadId)) {
+        throw new Error('Only downloads started by this browser session can be inspected or cancelled.')
+      }
       await chrome.downloads.cancel(params.downloadId)
       return { downloadId: params.downloadId, cancelled: true }
     case 'tabs.list':
@@ -2829,11 +2878,15 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
       const url = httpUrl(params.url)
       requireDomainAccess(policy, url)
       const currentTab = await chrome.tabs.get(tabId)
-      if (!isBlankTabUrl(currentTab?.url)) {
+      const wasBlank = isBlankTabUrl(currentTab?.url)
+      if (!wasBlank) {
         await enableTabDialogEvents(tabId, signal)
       }
       const tab = await navigateTabAndWait(tabId, url, signal)
       requireTabDomainAccess(policy, tab)
+      if (wasBlank) {
+        await enableTabDialogEvents(tabId, signal)
+      }
       return { tabId, url: tab.url ?? url, title: tab.title ?? '', loaded: true }
     }
     case 'page.back':
@@ -3254,6 +3307,15 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
       return withDebugger(tabId, async target => {
         const currentTab = await chrome.tabs.get(tabId)
         requireExpectedOrigin(params.expectedOrigin, currentTab?.url)
+        if (params.expectedOrigin !== undefined) {
+          const originCheck = await debuggerCommand(target, 'Runtime.evaluate', {
+            expression: 'location.origin',
+            returnByValue: true,
+          })
+          if (typeof originCheck?.result?.value === 'string') {
+            requireExpectedOrigin(params.expectedOrigin, originCheck.result.value)
+          }
+        }
         const response = await debuggerCommand(target, 'Runtime.evaluate', {
           expression: params.expression,
           returnByValue: true,
@@ -3732,18 +3794,23 @@ function validateWopiEndpointUrl(value, policy) {
   return url.href
 }
 
-async function readResponseBytesCapped(response, maxBytes) {
+async function readResponseBytesCapped(response, maxBytes, signal) {
+  signal?.throwIfAborted?.()
   const declared = Number(response.headers.get('content-length'))
   if (Number.isFinite(declared) && declared > maxBytes) {
     throw new Error('The workbook file is larger than the ' + String(maxBytes) + '-byte limit')
   }
   if (typeof response.body?.getReader === 'function') {
     const reader = response.body.getReader()
+    const onAbort = () => { void reader.cancel().catch(() => {}) }
+    signal?.addEventListener('abort', onAbort, { once: true })
     const chunks = []
     let total = 0
     try {
       while (true) {
+        signal?.throwIfAborted?.()
         const { done, value } = await reader.read()
+        signal?.throwIfAborted?.()
         if (done) break
         total += value.byteLength
         if (total > maxBytes) {
@@ -3753,6 +3820,7 @@ async function readResponseBytesCapped(response, maxBytes) {
         chunks.push(value)
       }
     } finally {
+      signal?.removeEventListener('abort', onAbort)
       reader.releaseLock?.()
     }
     const bytes = new Uint8Array(total)
@@ -3819,36 +3887,39 @@ async function fetchWorkbookFile(tabId, frameId, policy, signal) {
     const onAbort = () => controller.abort(signal.reason)
     signal?.addEventListener('abort', onAbort, { once: true })
     const timer = setTimeout(() => controller.abort(new Error('request timed out')), 8_000)
-    let response
     try {
-      response = await fetch(attempt.url, {
-        headers: attempt.headers,
-        cache: 'no-store',
-        credentials: 'include',
-        redirect: 'manual',
-        signal: controller.signal,
-      })
-    } catch {
-      response = undefined
+      let response
+      try {
+        response = await fetch(attempt.url, {
+          headers: attempt.headers,
+          cache: 'no-store',
+          credentials: 'include',
+          redirect: 'manual',
+          signal: controller.signal,
+        })
+      } catch (error) {
+        if (controller.signal.aborted) throw error
+        response = undefined
+      }
+      if (response === undefined) continue
+      if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+        throw new Error('WOPI/ExcelRest request was redirected, which is refused')
+      }
+      lastStatus = response.status
+      if (!response.ok) continue
+      const bytes = await readResponseBytesCapped(response, MAX_FETCH_FILE_BYTES, controller.signal)
+      if (attempt.kind === 'text') {
+        return { tabId, frameId, kind: 'text', text: new TextDecoder().decode(bytes) }
+      }
+      let binary = ''
+      for (let index = 0; index < bytes.length; index += 0x8000) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(index, index + 0x8000))
+      }
+      return { tabId, frameId, kind: 'file', bytes: bytes.length, base64: btoa(binary) }
     } finally {
       clearTimeout(timer)
       signal?.removeEventListener('abort', onAbort)
     }
-    if (response === undefined) continue
-    if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
-      throw new Error('WOPI/ExcelRest request was redirected, which is refused')
-    }
-    lastStatus = response.status
-    if (!response.ok) continue
-    const bytes = await readResponseBytesCapped(response, MAX_FETCH_FILE_BYTES)
-    if (attempt.kind === 'text') {
-      return { tabId, frameId, kind: 'text', text: new TextDecoder().decode(bytes) }
-    }
-    let binary = ''
-    for (let index = 0; index < bytes.length; index += 0x8000) {
-      binary += String.fromCharCode.apply(null, bytes.subarray(index, index + 0x8000))
-    }
-    return { tabId, frameId, kind: 'file', bytes: bytes.length, base64: btoa(binary) }
   }
   throw new Error('WOPI/ExcelRest request failed with status ' + String(lastStatus))
 }
@@ -4416,6 +4487,7 @@ async function listFrames(tabId, policy) {
 /** Run one self-contained function inside a single frame, including cross-origin frames. */
 async function runInFrame(tabId, frameId, func, args, world = 'ISOLATED') {
   const policy = await getDomainFilter()
+  let target = { tabId, frameIds: [frameId] }
   if (frameId !== 0) {
     const frame = await chrome.webNavigation?.getFrame?.({ tabId, frameId })
     if (isBlankFrameUrl(frame?.url)) {
@@ -4424,9 +4496,12 @@ async function runInFrame(tabId, frameId, func, args, world = 'ISOLATED') {
     } else {
       requireDomainAccess(policy, frame?.url)
     }
+    if (typeof frame?.documentId === 'string' && frame.documentId !== '') {
+      target = { tabId, documentIds: [frame.documentId] }
+    }
   }
   const results = await chrome.scripting.executeScript({
-    target: { tabId, frameIds: [frameId] },
+    target,
     world,
     func,
     args,
@@ -9133,14 +9208,26 @@ async function startDownload(params, policy) {
     options.filename = params.filename
   }
   const downloadId = await chrome.downloads.download(options)
-  return getDownloadStatus(downloadId)
+  if (ownedDownloadIds.size >= 500) ownedDownloadIds.delete(ownedDownloadIds.values().next().value)
+  ownedDownloadIds.add(downloadId)
+  return getDownloadStatus(downloadId, activePolicy)
 }
 
-async function getDownloadStatus(downloadId) {
+async function getDownloadStatus(downloadId, policy) {
   if (!Number.isSafeInteger(downloadId) || downloadId < 0) throw new Error('downloadId must be a non-negative integer')
+  if (!ownedDownloadIds.has(downloadId)) {
+    throw new Error('Only downloads started by this browser session can be inspected or cancelled.')
+  }
   const matches = await chrome.downloads.search({ id: downloadId })
   const item = matches[0]
   if (!item) throw new Error('No Chrome download matches that id')
+  const activePolicy = policy ?? await getDomainFilter()
+  const finalTarget = typeof item.finalUrl === 'string' && item.finalUrl !== '' ? item.finalUrl : item.url
+  if (typeof finalTarget === 'string' && finalTarget !== '' && !isAllowedExtensionUrl(activePolicy, finalTarget)) {
+    ownedDownloadIds.delete(downloadId)
+    await chrome.downloads.cancel(downloadId).catch(() => {})
+    requireDomainAccess(activePolicy, finalTarget)
+  }
   let filename = String(item.filename ?? '').split(/[\\/]/u).pop() ?? ''
   try { filename = decodeURIComponent(filename) } catch {}
   let origin = ''
