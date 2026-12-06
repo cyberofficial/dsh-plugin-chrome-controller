@@ -7,8 +7,8 @@ import { createContext, runInContext } from 'node:vm'
 import { SENSITIVE_EXACT_QUERY_KEY, SENSITIVE_QUERY_KEY, redactSensitiveText } from '../extension/evaluation-sanitize.js'
 import {
   DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, NOTE_CONTEXT_MATCHING_KEY, compileDomainFilter,
-  createDshOriginBlocker, isAllowedExtensionUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl,
-  normalizeDshOrigin, parseDomainFilterEntries,
+  createDshHostBlocker, createDshOriginBlocker, isAllowedExtensionUrl, isBlankFrameUrl, isBlankTabUrl,
+  isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, isLoopbackHostname, normalizeDshOrigin, parseDomainFilterEntries,
 } from '../extension/origin.js'
 import { BrowserExtensionBridge } from '../lib/bridge.js'
 import { apply } from '../lib/index.js'
@@ -493,8 +493,8 @@ it('enforces saved URL rules on tab access and same-document navigation', { time
   const context = createContext({
     SENSITIVE_QUERY_KEY, SENSITIVE_EXACT_QUERY_KEY, redactSensitiveText,
     AbortController, AbortSignal, URL,
-    DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshOriginBlocker,
-    isAllowedExtensionUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, normalizeDshOrigin,
+    DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshHostBlocker, createDshOriginBlocker,
+    isAllowedExtensionUrl, isBlankFrameUrl, isBlankTabUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, isLoopbackHostname, normalizeDshOrigin,
     chrome: {
       storage: {
         onChanged: { addListener() {} },
@@ -537,8 +537,8 @@ it('unblocks a suspended Chrome command without running the rest of its sequence
   const context = createContext({
     SENSITIVE_QUERY_KEY, SENSITIVE_EXACT_QUERY_KEY, redactSensitiveText,
     AbortController, AbortSignal, URL, crypto, performance, setTimeout, clearTimeout,
-    DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshOriginBlocker,
-    isAllowedExtensionUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, normalizeDshOrigin,
+    DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshHostBlocker, createDshOriginBlocker,
+    isAllowedExtensionUrl, isBlankFrameUrl, isBlankTabUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, isLoopbackHostname, normalizeDshOrigin,
     chrome: {
       storage: {
         onChanged: { addListener() {} },
@@ -697,8 +697,8 @@ async function dropdownFixture({ searchable = false, replaceOnHover = false, com
     document, window: { innerWidth: 800, innerHeight: 600 },
     HTMLInputElement: Input, HTMLSelectElement: Select, HTMLTextAreaElement: class {},
     ShadowRoot: class {}, getComputedStyle: () => ({ pointerEvents: 'auto' }),
-    DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshOriginBlocker,
-    isAllowedExtensionUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, normalizeDshOrigin,
+    DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshHostBlocker, createDshOriginBlocker,
+    isAllowedExtensionUrl, isBlankFrameUrl, isBlankTabUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, isLoopbackHostname, normalizeDshOrigin,
     chrome: {
       storage: { onChanged: { addListener() {} }, local: { async setAccessLevel() {}, async get() { return {} } } },
       tabs: { async get() { return { id: 42, url: 'https://example.test/' } } },
@@ -900,8 +900,8 @@ async function paginationFixture(pages, { links = false, stall = false, replaceN
     window: { innerWidth: 800, innerHeight: 600 },
     HTMLTableElement: Table, HTMLElement: Element, HTMLButtonElement: Button, HTMLInputElement: class {}, ShadowRoot: class {},
     getComputedStyle: () => ({ pointerEvents: 'auto' }),
-    DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshOriginBlocker,
-    isAllowedExtensionUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, normalizeDshOrigin,
+    DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshHostBlocker, createDshOriginBlocker,
+    isAllowedExtensionUrl, isBlankFrameUrl, isBlankTabUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, isLoopbackHostname, normalizeDshOrigin,
     chrome: {
       storage: { onChanged: { addListener() {} }, local: { async setAccessLevel() {}, async get() { return {} } } },
       tabs: { async get() { return { url: currentUrl() } } },
@@ -1081,8 +1081,8 @@ async function noteContextFixture(url = 'https://notes.example/settings') {
     document, window, location: { href: url },
     XPathResult: { FIRST_ORDERED_NODE_TYPE: 9 }, Node: { DOCUMENT_POSITION_FOLLOWING: 4 },
     URL, TextEncoder, crypto, setTimeout, clearTimeout, performance, NOTE_CONTEXT_MATCHING_KEY,
-    DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshOriginBlocker,
-    isAllowedExtensionUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, normalizeDshOrigin,
+    DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshHostBlocker, createDshOriginBlocker,
+    isAllowedExtensionUrl, isBlankFrameUrl, isBlankTabUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, isLoopbackHostname, normalizeDshOrigin,
     chrome: {
       runtime: { id: 'fixture', getURL: name => extensionOrigin + '/' + name },
       windows: { async create() {} },

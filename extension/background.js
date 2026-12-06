@@ -3,8 +3,11 @@ import {
   DOMAIN_FILTER_KEY,
   NOTE_CONTEXT_MATCHING_KEY,
   compileDomainFilter,
+  createDshHostBlocker,
   createDshOriginBlocker,
   isAllowedExtensionUrl,
+  isBlankFrameUrl,
+  isBlankTabUrl,
   isHttpOrBlobHttpUrl,
   isHttpOrHttpsUrl,
   normalizeDshOrigin,
@@ -2466,7 +2469,11 @@ async function executeBrowserOperationNow(method, params, signal) {
     return dispatchBrowserOperation(method, params, signal, policy)
   }
   return withDomainTabAccess(params.tabId, policy, signal, guardedSignal =>
-    dispatchBrowserOperation(method, params, guardedSignal, policy), method === 'tabs.close')
+    dispatchBrowserOperation(method, params, guardedSignal, policy), {
+    closesTab: method === 'tabs.close',
+    allowBlankBefore: method === 'page.navigate' || method === 'tabs.close' || method === 'tabs.activate',
+    allowBlankAfter: method === 'tabs.close' || method === 'tabs.activate',
+  })
 }
 
 async function dispatchBrowserOperation(method, params, signal, policy) {
@@ -2572,11 +2579,13 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
       const paths = params.paths
       if (!Array.isArray(paths) || paths.length < 1 || paths.length > 10
         || paths.some(path => typeof path !== 'string' || path.length > 4_096
-          || /^\\\\/u.test(path)
+          || /^(?:\\\\|\/\/|\/\\|\\\/)/u.test(path)
           || !(/^[A-Za-z]:[\\/]/u.test(path) || /^\//u.test(path)))) {
         throw new Error('paths must contain 1 to 10 non-UNC absolute file paths')
       }
       return withDebugger(tabId, async target => {
+        const currentTab = await chrome.tabs.get(tabId)
+        requireExpectedOrigin(params.expectedOrigin, currentTab?.url)
         const nodeId = await querySelectorNode(target, selector)
         const metadata = await callNodeFunction(target, nodeId, 'function () { return { tag: this.tagName, type: this.type, multiple: this.multiple === true } }')
         if (metadata?.tag !== 'INPUT' || metadata.type !== 'file') {
@@ -2614,7 +2623,7 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
     case 'tabs.activate': {
       const tabId = requireTabId(params.tabId)
       const tab = await chrome.tabs.update(tabId, { active: true })
-      requireTabDomainAccess(policy, tab)
+      if (!tabAllowedInList(policy, tab)) requireTabDomainAccess(policy, tab)
       return { tabId, active: tab.active === true, url: tab.url ?? '' }
     }
     case 'tabs.close': {
@@ -2819,7 +2828,10 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
       const tabId = requireTabId(params.tabId)
       const url = httpUrl(params.url)
       requireDomainAccess(policy, url)
-      await enableTabDialogEvents(tabId, signal)
+      const currentTab = await chrome.tabs.get(tabId)
+      if (!isBlankTabUrl(currentTab?.url)) {
+        await enableTabDialogEvents(tabId, signal)
+      }
       const tab = await navigateTabAndWait(tabId, url, signal)
       requireTabDomainAccess(policy, tab)
       return { tabId, url: tab.url ?? url, title: tab.title ?? '', loaded: true }
@@ -3232,10 +3244,16 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         : DEFAULT_EVALUATION_RESULT_CHARS
       if (params.frameId !== undefined) {
         const frameId = requireFrameId(params.frameId)
+        if (params.expectedOrigin !== undefined) {
+          const effectiveUrl = await resolveEffectiveFrameUrl(tabId, frameId)
+          requireExpectedOrigin(params.expectedOrigin, effectiveUrl)
+        }
         const payload = await evaluateInFrame(tabId, frameId, params.expression, maxChars)
         return { tabId, frameId, ...payload }
       }
       return withDebugger(tabId, async target => {
+        const currentTab = await chrome.tabs.get(tabId)
+        requireExpectedOrigin(params.expectedOrigin, currentTab?.url)
         const response = await debuggerCommand(target, 'Runtime.evaluate', {
           expression: params.expression,
           returnByValue: true,
@@ -3835,6 +3853,28 @@ async function fetchWorkbookFile(tabId, frameId, policy, signal) {
   throw new Error('WOPI/ExcelRest request failed with status ' + String(lastStatus))
 }
 
+function requireExpectedOrigin(expectedOrigin, actualUrl) {
+  if (expectedOrigin === undefined) return
+  let actualOrigin = ''
+  try { actualOrigin = new URL(actualUrl).origin } catch {}
+  if (actualOrigin !== expectedOrigin) {
+    throw new Error('The tab or frame origin changed after approval. Re-run the action after verifying the page.')
+  }
+}
+
+async function resolveEffectiveFrameUrl(tabId, frameId) {
+  let currentId = frameId
+  const seen = new Set()
+  while (Number.isInteger(currentId) && currentId !== 0 && !seen.has(currentId)) {
+    seen.add(currentId)
+    const frame = await chrome.webNavigation?.getFrame?.({ tabId, frameId: currentId })
+    if (!frame) return undefined
+    if (!isBlankFrameUrl(frame.url)) return frame.url
+    currentId = frame.parentFrameId
+  }
+  return (await chrome.tabs.get(tabId))?.url
+}
+
 async function getDomainFilter() {
   await ensureTrustedLocalStorage()
   const stored = await chrome.storage.local.get([DOMAIN_FILTER_KEY, CONNECTION_SETTINGS_KEY])
@@ -3844,9 +3884,11 @@ async function getDomainFilter() {
     ?? DEFAULT_DSH_ORIGIN
   const trustedHosts = activeSession?.trustedHosts ?? []
   const isDshOrigin = createDshOriginBlocker(dshOrigin, trustedHosts)
+  const isDshHost = createDshHostBlocker(dshOrigin, trustedHosts)
   return {
     mode: compiled.mode,
     isDshOrigin,
+    isDshHost,
     allows(url, options) {
       return isAllowedExtensionUrl({ mode: compiled.mode, allows: compiled.allows, isDshOrigin }, url, options)
     },
@@ -3862,7 +3904,7 @@ function requireDomainAccess(policy, url, options) {
   if (policy?.isDshOrigin?.(url) === true) {
     throw new Error('Blocked access to the DSH Web origin. DSH Web cannot be controlled through browser tools.')
   }
-  if (policy?.mode !== 'off' && !policy.allows(url)) throw domainFilterError(policy)
+  if (policy?.mode !== 'off' && !policy.allows(url, options)) throw domainFilterError(policy)
 }
 
 function domainFilterError(policy) {
@@ -3873,12 +3915,20 @@ function tabDomainAllows(policy, tab) {
   return isAllowedExtensionUrl(policy, tab?.url) && (!tab?.pendingUrl || isAllowedExtensionUrl(policy, tab.pendingUrl))
 }
 
+function tabAllowedInList(policy, tab) {
+  if (isBlankTabUrl(tab?.url)) {
+    return !tab?.pendingUrl || isBlankTabUrl(tab.pendingUrl) || isAllowedExtensionUrl(policy, tab.pendingUrl)
+  }
+  return tabDomainAllows(policy, tab)
+}
+
 function requireTabDomainAccess(policy, tab) {
   requireDomainAccess(policy, tab?.url)
   if (tab?.pendingUrl) requireDomainAccess(policy, tab.pendingUrl)
 }
 
-async function withDomainTabAccess(tabId, policy, signal, operation, closesTab = false) {
+async function withDomainTabAccess(tabId, policy, signal, operation, options = {}) {
+  const opts = typeof options === 'boolean' ? { closesTab: options } : options
   const controller = new AbortController()
   const guardedSignal = signal === undefined ? controller.signal : AbortSignal.any([signal, controller.signal])
   const onNavigation = ({ tabId: changedTabId, frameId, url, documentLifecycle }) => {
@@ -3893,10 +3943,18 @@ async function withDomainTabAccess(tabId, policy, signal, operation, closesTab =
   const navigationEvents = [onCommitted, onHistoryStateUpdated, onReferenceFragmentUpdated]
   for (const event of navigationEvents) event.addListener(onNavigation)
   try {
-    requireTabDomainAccess(policy, await chrome.tabs.get(tabId))
+    const beforeTab = await chrome.tabs.get(tabId)
+    if (!(opts.allowBlankBefore && isBlankTabUrl(beforeTab?.url) && (!beforeTab?.pendingUrl || isBlankTabUrl(beforeTab.pendingUrl)))) {
+      requireTabDomainAccess(policy, beforeTab)
+    }
     guardedSignal.throwIfAborted()
     const result = await operation(guardedSignal)
-    if (!closesTab) requireTabDomainAccess(policy, await chrome.tabs.get(tabId))
+    if (!opts.closesTab) {
+      const afterTab = await chrome.tabs.get(tabId)
+      if (!(opts.allowBlankAfter && isBlankTabUrl(afterTab?.url) && (!afterTab?.pendingUrl || isBlankTabUrl(afterTab.pendingUrl)))) {
+        requireTabDomainAccess(policy, afterTab)
+      }
+    }
     guardedSignal.throwIfAborted()
     return result
   } catch (error) {
@@ -3910,7 +3968,7 @@ async function withDomainTabAccess(tabId, policy, signal, operation, closesTab =
 async function getTabs(policy) {
   const tabs = await chrome.tabs.query({})
   return tabs
-    .filter(tab => Number.isInteger(tab.id) && tabDomainAllows(policy, tab))
+    .filter(tab => Number.isInteger(tab.id) && tabAllowedInList(policy, tab))
     .map(tab => ({
       tabId: tab.id,
       windowId: tab.windowId,
@@ -4351,7 +4409,7 @@ async function listFrames(tabId, policy) {
       origin: typeof result.result?.origin === 'string' ? result.result.origin : '',
       title: typeof result.result?.title === 'string' ? result.result.title : '',
     }))
-    .filter(frame => isAllowedExtensionUrl(activePolicy, frame.url))
+    .filter(frame => isAllowedExtensionUrl(activePolicy, frame.url) || isBlankFrameUrl(frame.url))
   return { tabId, frames }
 }
 
@@ -4360,7 +4418,12 @@ async function runInFrame(tabId, frameId, func, args, world = 'ISOLATED') {
   const policy = await getDomainFilter()
   if (frameId !== 0) {
     const frame = await chrome.webNavigation?.getFrame?.({ tabId, frameId })
-    requireDomainAccess(policy, frame?.url)
+    if (isBlankFrameUrl(frame?.url)) {
+      const effectiveUrl = await resolveEffectiveFrameUrl(tabId, frameId)
+      requireDomainAccess(policy, effectiveUrl)
+    } else {
+      requireDomainAccess(policy, frame?.url)
+    }
   }
   const results = await chrome.scripting.executeScript({
     target: { tabId, frameIds: [frameId] },
@@ -8133,7 +8196,7 @@ async function captureNetwork(params, signal, policy) {
         request.startedAt = Number.isFinite(eventParams.wallTime)
           ? new Date(eventParams.wallTime * 1_000).toISOString()
           : undefined
-        request.requestHeaders = redactNetworkHeaders(eventParams.request.headers, includeSensitiveData, request.url)
+        request.requestHeaders = redactNetworkHeaders(eventParams.request.headers, includeSensitiveData, request.url, activePolicy.isDshHost)
         request.hasPostData = eventParams.request.hasPostData === true
         if (includeSensitiveData && typeof eventParams.request.postData === 'string') {
           if (requestBodiesIncluded < MAX_NETWORK_RESPONSE_BODIES) {
@@ -8146,7 +8209,7 @@ async function captureNetwork(params, signal, policy) {
         }
       } else if (method === 'Network.requestWillBeSentExtraInfo') {
         const request = requests.get(eventParams.requestId)
-        if (request) request.requestHeaders = redactNetworkHeaders(eventParams.headers, includeSensitiveData, request.url)
+        if (request) request.requestHeaders = redactNetworkHeaders(eventParams.headers, includeSensitiveData, request.url, activePolicy.isDshHost)
       } else if (method === 'Network.responseReceived') {
         const request = requests.get(eventParams.requestId)
         if (!request) return
@@ -8160,7 +8223,7 @@ async function captureNetwork(params, signal, policy) {
           timing: isRecord(response.timing) ? response.timing : undefined,
           fromCache: response.fromDiskCache === true || response.fromPrefetchCache === true,
           fromServiceWorker: response.fromServiceWorker === true,
-          headers: redactNetworkHeaders(response.headers, includeSensitiveData, response.url),
+          headers: redactNetworkHeaders(response.headers, includeSensitiveData, response.url, activePolicy.isDshHost),
         }
         if (request.pendingResponseExtraHeaders !== undefined) {
           request.response.extraHeaders = request.pendingResponseExtraHeaders
@@ -8169,7 +8232,7 @@ async function captureNetwork(params, signal, policy) {
       } else if (method === 'Network.responseReceivedExtraInfo') {
         const request = requests.get(eventParams.requestId)
         if (request) {
-          const extraHeaders = redactNetworkHeaders(eventParams.headers, includeSensitiveData, request.response?.url ?? request.url)
+          const extraHeaders = redactNetworkHeaders(eventParams.headers, includeSensitiveData, request.response?.url ?? request.url, activePolicy.isDshHost)
           if (request.response) request.response.extraHeaders = extraHeaders
           else request.pendingResponseExtraHeaders = extraHeaders
           if (request.response && eventParams.blockedCookies?.length) {
@@ -8259,14 +8322,14 @@ async function captureNetwork(params, signal, policy) {
       let cookieCount
       if (includeSensitiveData) {
         const cookieUrls = [...new Set([...requests.values()].map(item => item.url)
-          .filter(url => isAllowedExtensionUrl(activePolicy, url)))].slice(0, 50)
+          .filter(url => isAllowedExtensionUrl(activePolicy, url) && activePolicy.isDshHost?.(url) !== true))].slice(0, 50)
         if (cookieUrls.length > 0) {
           try {
             const cookieResult = await debuggerCommand(target, 'Network.getCookies', { urls: cookieUrls })
             const rawCookies = Array.isArray(cookieResult.cookies) ? cookieResult.cookies : []
             const allCookies = rawCookies.filter(cookie => {
               const host = String(cookie?.domain ?? '').replace(/^\./u, '')
-              if (host === '') return false
+              if (host === '' || activePolicy.isDshHost?.(host) === true) return false
               const path = typeof cookie?.path === 'string' && cookie.path.startsWith('/') ? cookie.path : '/'
               return isAllowedExtensionUrl(activePolicy, 'https://' + host + path)
                 || isAllowedExtensionUrl(activePolicy, 'http://' + host + path)
@@ -8372,14 +8435,16 @@ function redactNetworkLocation(value, baseUrl) {
   }
 }
 
-function redactNetworkHeaders(headers, includeSensitiveData = false, baseUrl = undefined) {
+function redactNetworkHeaders(headers, includeSensitiveData = false, baseUrl = undefined, isDshHost = undefined) {
   if (!isRecord(headers)) return {}
   return Object.fromEntries(Object.entries(headers).slice(0, 100).map(([name, value]) => {
     const normalizedName = String(name).toLowerCase()
     const text = String(value)
     let safeValue
     if (/^data:/iu.test(text)) safeValue = redactNetworkUrl(text)
-    else if (includeSensitiveData) safeValue = text.slice(0, 1_000)
+    else if ((normalizedName === 'cookie' || normalizedName === 'set-cookie') && baseUrl !== undefined && isDshHost?.(baseUrl) === true) {
+      safeValue = '[REDACTED]'
+    } else if (includeSensitiveData) safeValue = text.slice(0, 1_000)
     else if (normalizedName === ':path') safeValue = redactNetworkPath(value, baseUrl)
     else if (normalizedName === 'location') safeValue = redactNetworkLocation(text, baseUrl)
     else if (SENSITIVE_HEADER_PATTERN.test(normalizedName)) {

@@ -1,7 +1,21 @@
 export const DEFAULT_DSH_ORIGIN = 'http://127.0.0.1:3080'
 export const DOMAIN_FILTER_KEY = 'dshBrowserDomainFilter'
 export const NOTE_CONTEXT_MATCHING_KEY = 'dshNoteContextMatching'
-const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]'])
+const LOOPBACK_IPV4 = /^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/u
+
+export function isLoopbackHostname(hostname) {
+  if (typeof hostname !== 'string') return false
+  const lower = hostname.toLowerCase()
+  return lower === 'localhost' || lower === '[::1]' || LOOPBACK_IPV4.test(lower)
+}
+
+export function isBlankTabUrl(value) {
+  return value === '' || value === 'about:blank' || value === 'chrome://newtab' || value === 'chrome://newtab/'
+}
+
+export function isBlankFrameUrl(value) {
+  return value === 'about:blank' || value === 'about:srcdoc'
+}
 
 export function isHttpOrHttpsUrl(value) {
   if (typeof value !== 'string') return false
@@ -51,7 +65,7 @@ export function createDshOriginBlocker(dshOrigin, trustedHosts = []) {
   const dshUrl = new URL(normalized)
   const dshHostname = dshUrl.hostname.toLowerCase()
   const dshPort = effectivePort(dshUrl)
-  const dshIsLoopback = LOOPBACK_HOSTNAMES.has(dshHostname)
+  const dshIsLoopback = isLoopbackHostname(dshHostname)
   const trusted = (Array.isArray(trustedHosts) ? trustedHosts : [])
     .map(parseTrustedHostAuthority)
     .filter(Boolean)
@@ -69,8 +83,39 @@ export function createDshOriginBlocker(dshOrigin, trustedHosts = []) {
     const hostname = url.hostname.toLowerCase()
     const port = effectivePort(url)
     if (hostname === dshHostname && port === dshPort) return true
-    if (dshIsLoopback && LOOPBACK_HOSTNAMES.has(hostname) && port === dshPort) return true
+    if (dshIsLoopback && isLoopbackHostname(hostname) && port === dshPort) return true
     return trusted.some(item => hostname === item.hostname && (item.port === '' || port === item.port))
+  }
+}
+
+/**
+ * Host-only DSH blocker (ignoring port) for host-scoped artifacts such as browser cookies.
+ */
+export function createDshHostBlocker(dshOrigin, trustedHosts = []) {
+  const normalized = normalizeDshOrigin(dshOrigin) ?? DEFAULT_DSH_ORIGIN
+  const dshHostname = new URL(normalized).hostname.toLowerCase()
+  const dshIsLoopback = isLoopbackHostname(dshHostname)
+  const trusted = (Array.isArray(trustedHosts) ? trustedHosts : [])
+    .map(parseTrustedHostAuthority)
+    .filter(Boolean)
+
+  return candidate => {
+    if (typeof candidate !== 'string' || candidate.trim() === '') return false
+    let hostname
+    if (/^[a-z][a-z0-9+.-]*:/iu.test(candidate)) {
+      try {
+        let url = new URL(candidate)
+        if (url.protocol === 'blob:') url = new URL(url.origin)
+        hostname = url.hostname.toLowerCase()
+      } catch {
+        return false
+      }
+    } else {
+      hostname = candidate.trim().replace(/^\./u, '').toLowerCase()
+    }
+    if (hostname === dshHostname) return true
+    if (dshIsLoopback && isLoopbackHostname(hostname)) return true
+    return trusted.some(item => hostname === item.hostname)
   }
 }
 
@@ -86,8 +131,7 @@ export function normalizeDshOrigin(value) {
   try {
     const url = new URL(value.trim())
     if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined
-    const loopback = url.hostname === '127.0.0.1' || url.hostname === 'localhost' || url.hostname === '[::1]'
-    if (!loopback && url.protocol !== 'https:') return undefined
+    if (!isLoopbackHostname(url.hostname) && url.protocol !== 'https:') return undefined
     return url.origin
   } catch {
     return undefined

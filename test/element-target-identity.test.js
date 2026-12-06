@@ -5,8 +5,8 @@ import { createContext, runInContext } from 'node:vm'
 import { normalizeText, selectElementTarget, validateTargetDeclaration } from '../extension/element-target.js'
 import { SENSITIVE_QUERY_KEY } from '../extension/evaluation-sanitize.js'
 import {
-  DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshOriginBlocker,
-  isAllowedExtensionUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, normalizeDshOrigin,
+  DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshHostBlocker, createDshOriginBlocker,
+  isAllowedExtensionUrl, isBlankFrameUrl, isBlankTabUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, isLoopbackHostname, normalizeDshOrigin,
 } from '../extension/origin.js'
 
 // Click, hover, and scroll by XPath or text must act on the element that was
@@ -215,8 +215,8 @@ async function workerFor(page, options = {}) {
   const context = createContext({
     SENSITIVE_QUERY_KEY, normalizeText, selectElementTarget, validateTargetDeclaration,
     AbortController, AbortSignal, URL, performance, setTimeout, clearTimeout,
-    DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshOriginBlocker,
-    isAllowedExtensionUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, normalizeDshOrigin,
+    DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshHostBlocker, createDshOriginBlocker,
+    isAllowedExtensionUrl, isBlankFrameUrl, isBlankTabUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, isLoopbackHostname, normalizeDshOrigin,
     Date: options.clockSkewMs ? class extends Date { static now() { return base + (skew += options.clockSkewMs) } } : Date,
     chrome: {
       storage: { onChanged: { addListener() {} }, local: { async setAccessLevel() {}, async get() { return {} } } },

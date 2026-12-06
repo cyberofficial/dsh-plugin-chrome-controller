@@ -8,8 +8,8 @@ import { afterEach, beforeEach, describe, it } from 'node:test'
 import { createContext, runInContext } from 'node:vm'
 import { SENSITIVE_EXACT_QUERY_KEY, SENSITIVE_QUERY_KEY, redactSensitiveText } from '../extension/evaluation-sanitize.js'
 import {
-  DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshOriginBlocker,
-  isAllowedExtensionUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, normalizeDshOrigin,
+  DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshHostBlocker, createDshOriginBlocker,
+  isAllowedExtensionUrl, isBlankFrameUrl, isBlankTabUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, isLoopbackHostname, normalizeDshOrigin,
 } from '../extension/origin.js'
 import { PAGE_ERROR_PREFIX } from '../extension/page-content.js'
 import { BrowserExtensionBridge } from '../lib/bridge.js'
@@ -36,16 +36,18 @@ async function loadBackgroundHarness({
   const msgEnd = source.indexOf('chrome.runtime.onMessage.addListener(message => {', msgStart)
   const messageHandlerSnippet = source.slice(msgStart, msgEnd)
   const runtimeListeners = []
+  const debuggerEventListeners = []
   const tabMap = new Map(tabs.map(tab => [tab.id, tab]))
   const downloads = []
   const scriptingCalls = []
   const debuggerAttachCalls = []
   const context = createContext({
     SENSITIVE_QUERY_KEY, SENSITIVE_EXACT_QUERY_KEY, redactSensitiveText,
-    DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshOriginBlocker,
-    isAllowedExtensionUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, normalizeDshOrigin,
+    DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshHostBlocker, createDshOriginBlocker,
+    isAllowedExtensionUrl, isBlankFrameUrl, isBlankTabUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, isLoopbackHostname, normalizeDshOrigin,
     PAGE_ERROR_PREFIX,
-    AbortController, AbortSignal, URL, TextEncoder, TextDecoder, crypto, performance, setTimeout, clearTimeout,
+    AbortController, AbortSignal, URL, TextEncoder, TextDecoder, ReadableStream, Headers, Response,
+    crypto, performance, setTimeout, clearTimeout,
     btoa, atob, fetch: fetchImpl ?? (async () => new Response('ok')),
     self: { location: { origin: 'chrome-extension://' + 'a'.repeat(32) } },
     chrome: {
@@ -67,6 +69,7 @@ async function loadBackgroundHarness({
         session: { async get() { return {} }, async set() {}, async remove() {} },
       },
       tabs: {
+        onUpdated: { addListener() {}, removeListener() {} },
         async query() { return [...tabMap.values()] },
         async get(id) {
           const tab = tabMap.get(id)
@@ -74,7 +77,12 @@ async function loadBackgroundHarness({
           return tab
         },
         async create({ url }) { return { id: 99, url, status: 'complete' } },
-        async update(id) { return tabMap.get(id) },
+        async update(id, props) {
+          const tab = tabMap.get(id)
+          if (props?.url) tabMap.set(id, { ...tab, url: props.url, status: 'complete' })
+          return tabMap.get(id)
+        },
+        async remove(id) { tabMap.delete(id) },
       },
       webNavigation: {
         onCommitted: { addListener() {}, removeListener() {} },
@@ -90,6 +98,13 @@ async function loadBackgroundHarness({
         },
       },
       debugger: {
+        onEvent: {
+          addListener(fn) { debuggerEventListeners.push(fn) },
+          removeListener(fn) {
+            const idx = debuggerEventListeners.indexOf(fn)
+            if (idx !== -1) debuggerEventListeners.splice(idx, 1)
+          },
+        },
         async attach(target) { debuggerAttachCalls.push(target) },
         async detach() {},
         async sendCommand(target, method, params) {
@@ -106,8 +121,8 @@ async function loadBackgroundHarness({
     },
   })
   const setup = trustedHosts ? `activeSession = { origin: ${JSON.stringify(dshOrigin ?? DEFAULT_DSH_ORIGIN)}, sessionToken: "t", trustedHosts: ${JSON.stringify(trustedHosts)} };` : ''
-  const api = runInContext(body + '\n' + messageHandlerSnippet + '\n' + setup + '\n;({ executeBrowserOperationNow, withDebugger, runInFrame, fetchWorkbookFile, fetchFileWithTabSession, fetchFileApprovedRetry, startDownload, getDomainFilter, captureNetwork })', context)
-  return { api, downloads, scriptingCalls, debuggerAttachCalls, runtimeListeners }
+  const api = runInContext(body + '\n' + messageHandlerSnippet + '\n' + setup + '\n;({ executeBrowserOperationNow, withDebugger, listFrames, runInFrame, fetchWorkbookFile, fetchFileWithTabSession, fetchFileApprovedRetry, startDownload, getDomainFilter, captureNetwork, requestPairTokenFromWorker })', context)
+  return { api, downloads, scriptingCalls, debuggerAttachCalls, runtimeListeners, debuggerEventListeners, tabMap }
 }
 
 describe('DSH origin hard-deny & scheme allowlist', () => {
@@ -115,6 +130,7 @@ describe('DSH origin hard-deny & scheme allowlist', () => {
     const blocker = createDshOriginBlocker('http://127.0.0.1:4567', ['dsh.example.ts.net', 'proxy.internal:8443'])
     for (const blocked of [
       'http://127.0.0.1:4567/',
+      'http://127.0.0.2:4567/',
       'http://localhost:4567/api/settings',
       'http://[::1]:4567/',
       'https://127.0.0.1:4567/',
@@ -386,10 +402,6 @@ describe('Bridge hardening (no legacy /pair, extension ID pinning, early body ab
     const extC = 'chrome-extension://' + 'c'.repeat(32)
 
     // Client C exhausts its failure window.
-    for (let i = 0; i < 10; i++) {
-      const ch = await harnessCall({ routes: ctx.routes }, 'challenge', {})
-      assert.equal(ch.status ?? 200, 200)
-    }
     const callRaw = async (path, origin, remoteAddress, body) => {
       const req = Readable.from([Buffer.from(JSON.stringify(body))])
       req.method = 'POST'
@@ -457,5 +469,225 @@ describe('Sender checks & workspace filename hygiene', () => {
     assert.equal(sanitizeFileName('CON'), 'download-CON')
     assert.equal(sanitizeFileName('nul.txt'), 'download-nul.txt')
     assert.equal(sanitizeFileName('COM1.csv'), 'download-COM1.csv')
+  })
+})
+
+describe('Review follow-up fixes (origin binding, cookie stripping, blob filter, New Tab / about:blank, DSH retry, streamed cap, bad serverProof)', () => {
+  it('binds cross-origin frameId evaluate and rejects navigate-then-evaluate / TOCTOU origin changes', async () => {
+    const context = fakePluginContext({ approvals: ['allowed-once', 'allowed-once'] })
+    await apply(context)
+    try {
+      const exec = { agent: { session: {} }, signal: new AbortController().signal }
+      const answer = await pairAndAnswer(context, cmd => {
+        if (cmd.method === 'tabs.list') return { tabs: [{ tabId: 7, url: 'https://parent.test/' }] }
+        if (cmd.method === 'page.frames') {
+          return { frames: [{ frameId: 0, url: 'https://parent.test/', origin: 'https://parent.test' }, { frameId: 5, url: 'https://embed.test/widget', origin: 'https://embed.test' }] }
+        }
+        return { value: 'ok' }
+      })
+
+      // 1. Cross-origin frameId approves embed.test (not parent.test) and sends expectedOrigin.
+      const pendingFrame = context.registered.get('dsh_browser_evaluate').execute({ tabId: 7, frameId: 5, expression: 'location.origin' }, exec)
+      const framesCmd = await answer()
+      assert.equal(framesCmd.method, 'page.frames')
+      const evalCmd = await answer()
+      assert.equal(evalCmd.method, 'page.evaluate')
+      assert.equal(evalCmd.params.expectedOrigin, 'https://embed.test')
+      assert.match(context.services.approval.asked[0].reason, /https:\/\/embed\.test/u)
+      assert.equal((await pendingFrame).value, 'ok')
+
+      // 2. Sequence mixing navigate and evaluate stamps expectedOrigin on evaluate step.
+      const seqPending = context.registered.get('dsh_browser_sequence').execute({
+        tabId: 7,
+        steps: [
+          { action: 'navigate', url: 'https://other.test/' },
+          { action: 'evaluate', expression: 'document.cookie' },
+        ],
+      }, exec)
+      await answer()
+      const seqCmd = await answer()
+      assert.equal(seqCmd.method, 'page.sequence')
+      assert.equal(seqCmd.params.steps[1].params.expectedOrigin, 'https://parent.test')
+      await seqPending
+    } finally {
+      for (const dispose of context.disposers) await dispose?.()
+    }
+
+    // 3. Extension rejects TOCTOU origin change on page.evaluate (tab & frame) and page.uploadFiles.
+    const harness = await loadBackgroundHarness({
+      tabs: [{ id: 1, url: 'https://evil.test/' }],
+      frames: new Map([['1:5', { url: 'https://evil.test/frame', parentFrameId: 0 }]]),
+    })
+    await assert.rejects(
+      harness.api.executeBrowserOperationNow('page.evaluate', { tabId: 1, expression: '1', expectedOrigin: 'https://approved.test' }),
+      /origin changed after approval/u,
+    )
+    await assert.rejects(
+      harness.api.executeBrowserOperationNow('page.evaluate', { tabId: 1, frameId: 5, expression: '1', expectedOrigin: 'https://approved.test' }),
+      /origin changed after approval/u,
+    )
+    await assert.rejects(
+      harness.api.executeBrowserOperationNow('page.uploadFiles', { tabId: 1, selector: 'input[type=file]', paths: ['/tmp/doc.pdf'], expectedOrigin: 'https://approved.test' }),
+      /origin changed after approval/u,
+    )
+    await assert.rejects(
+      harness.api.executeBrowserOperationNow('page.uploadFiles', { tabId: 1, selector: 'input[type=file]', paths: ['//evil/share/a.txt'] }),
+      /non-UNC/u,
+    )
+    await assert.rejects(
+      harness.api.executeBrowserOperationNow('page.uploadFiles', { tabId: 1, selector: 'input[type=file]', paths: ['/\\evil\\share\\a.txt'] }),
+      /non-UNC/u,
+    )
+  })
+
+  it('rejects // and /\\ UNC paths and DSH save_file retry targets in the plugin', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-retry-dsh-')))
+    const context = fakePluginContext({ root, approvals: ['allowed-once'] })
+    await apply(context)
+    try {
+      const exec = { agent: { session: {} }, signal: new AbortController().signal }
+      const upload = context.registered.get('dsh_browser_upload')
+      await assert.rejects(upload.execute({ tabId: 7, selector: 'input[type=file]', paths: ['//host/share/a'] }, exec), /non-UNC/u)
+      await assert.rejects(upload.execute({ tabId: 7, selector: 'input[type=file]', paths: ['/\\host\\share\\a'] }, exec), /non-UNC/u)
+
+      const answer = await pairAndAnswer(context, () => ({
+        tabId: 7, needsApproval: 'redirect', url: 'https://shop.test/dl', status: 302, location: 'http://127.0.0.2:3080/api/secret', retryToken: 'tok',
+      }))
+      const pending = context.registered.get('dsh_browser_save_file').execute({ tabId: 7, url: 'https://shop.test/dl' }, exec)
+      await answer()
+      await assert.rejects(pending, /DSH Web origin/u)
+      assert.equal(context.services.approval.asked.length, 0)
+    } finally {
+      for (const dispose of context.disposers) await dispose?.()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('strips DSH/loopback cookies and Cookie/Set-Cookie headers on other loopback ports during network capture', async () => {
+    let cookieQueryUrls
+    let harness
+    harness = await loadBackgroundHarness({
+      tabs: [{ id: 1, url: 'http://127.0.0.1:5173/app' }],
+      debuggerCommandImpl: async (_target, method, params) => {
+        if (method === 'Page.enable') return {}
+        if (method === 'Runtime.evaluate') return { result: { value: { width: 800, height: 600 } } }
+        if (method === 'Network.enable') {
+          for (const emit of harness.debuggerEventListeners) {
+            emit({ tabId: 1 }, 'Network.requestWillBeSent', {
+              requestId: 'r1',
+              request: { url: 'http://127.0.0.1:5173/api', method: 'GET', headers: { Cookie: 'dsh_owner=secret' } },
+              type: 'Fetch',
+            })
+            emit({ tabId: 1 }, 'Network.responseReceived', {
+              requestId: 'r1',
+              response: { url: 'http://127.0.0.1:5173/api', status: 200, headers: { 'Set-Cookie': 'dsh_owner=secret2' } },
+            })
+            emit({ tabId: 1 }, 'Network.requestWillBeSent', {
+              requestId: 'r2',
+              request: { url: 'https://api.shop.test/me', method: 'GET', headers: { Cookie: 'shop=ok' } },
+              type: 'Fetch',
+            })
+          }
+          return {}
+        }
+        if (method === 'Network.getCookies') {
+          cookieQueryUrls = params.urls
+          return {
+            cookies: [
+              { name: 'dsh_owner', value: 'secret', domain: '127.0.0.1', path: '/' },
+              { name: 'shop', value: 'ok', domain: 'api.shop.test', path: '/' },
+            ],
+          }
+        }
+        return {}
+      },
+    })
+    const res = await harness.api.executeBrowserOperationNow('page.networkCapture', {
+      tabId: 1,
+      durationMs: 0,
+      includeSensitiveData: true,
+    })
+    assert.deepEqual([...cookieQueryUrls], ['https://api.shop.test/me'])
+    assert.deepEqual([...res.cookies.map(c => c.name)], ['shop'])
+    const loopbackReq = res.requests.find(r => r.url.startsWith('http://127.0.0.1:5173'))
+    assert.equal(loopbackReq.requestHeaders.Cookie, '[REDACTED]')
+    assert.equal(loopbackReq.response.headers['Set-Cookie'], '[REDACTED]')
+    const remoteReq = res.requests.find(r => r.url === 'https://api.shop.test/me')
+    assert.equal(remoteReq.requestHeaders.Cookie, 'shop=ok')
+  })
+
+  it('allows blob: saves under active Site Access whitelist/blacklist and supports New Tab / about:blank / about:srcdoc', async () => {
+    const allowedBlob = await loadBackgroundHarness({
+      domainFilter: { mode: 'whitelist', domains: ['shop.test'] },
+      tabs: [{ id: 1, url: 'https://shop.test/' }],
+      wopiPayload: { via: 'page', finalUrl: 'blob:https://shop.test/uuid', bytes: 1, base64: 'QQ==' },
+    })
+    const policy = await allowedBlob.api.getDomainFilter()
+    const ok = await allowedBlob.api.fetchFileWithTabSession({ tabId: 1, url: 'blob:https://shop.test/uuid' }, policy)
+    assert.equal(ok.via, 'page')
+    await assert.rejects(
+      allowedBlob.api.fetchFileWithTabSession({ tabId: 1, url: 'blob:https://evil.test/uuid' }, policy),
+      /domain filter/u,
+    )
+
+    // New Tab (chrome://newtab/) and about:blank tabs can be listed, activated, navigated, and closed, but never debugged.
+    const newTabHarness = await loadBackgroundHarness({
+      tabs: [
+        { id: 10, url: 'chrome://newtab/' },
+        { id: 11, url: 'about:blank' },
+        { id: 12, url: 'chrome://settings/' },
+      ],
+      frames: new Map([
+        ['15:0', { url: 'https://shop.test/' }],
+        ['15:2', { url: 'about:blank', parentFrameId: 0 }],
+        ['15:3', { url: 'about:srcdoc', parentFrameId: 0 }],
+      ]),
+    })
+    newTabHarness.tabMap.set(15, { id: 15, url: 'https://shop.test/' })
+    const listed = await newTabHarness.api.executeBrowserOperationNow('tabs.list', {})
+    assert.deepEqual(listed.tabs.map(t => t.tabId), [10, 11, 15])
+    await assert.rejects(newTabHarness.api.withDebugger(10, () => {}), /Only HTTP and HTTPS/u)
+    const nav = await newTabHarness.api.executeBrowserOperationNow('page.navigate', { tabId: 10, url: 'https://shop.test/' })
+    assert.equal(nav.url, 'https://shop.test/')
+    assert.equal((await newTabHarness.api.executeBrowserOperationNow('tabs.activate', { tabId: 11 })).tabId, 11)
+    assert.equal((await newTabHarness.api.executeBrowserOperationNow('tabs.close', { tabId: 11 })).closed, true)
+
+    // about:blank / about:srcdoc frames run when their parent tab is allowed.
+    await newTabHarness.api.runInFrame(15, 2, () => 1, [])
+    await newTabHarness.api.runInFrame(15, 3, () => 1, [])
+  })
+
+  it('rejects DSH trustedHost in workbookFile, streamed workbook overflow without content-length, and bad serverProof', async () => {
+    const excelUrl = 'https://excel.officeapps.live.com/x/_layouts/xlviewerinternal.aspx?id=1'
+    const dshWorkbook = await loadBackgroundHarness({
+      trustedHosts: ['contoso.sharepoint.com'],
+      frames: new Map([['1:5', { url: excelUrl }]]),
+      wopiPayload: { wopisrc: 'https://contoso.sharepoint.com/wopi/files/1', token: 'tok' },
+    })
+    await assert.rejects(dshWorkbook.api.fetchWorkbookFile(1, 5, await dshWorkbook.api.getDomainFilter()), /DSH Web origin/u)
+
+    const streamOverflow = await loadBackgroundHarness({
+      frames: new Map([['1:5', { url: excelUrl }]]),
+      wopiPayload: { wopisrc: 'https://contoso.sharepoint.com/wopi/files/1', token: 'tok' },
+      fetchImpl: async () => new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(new Uint8Array(6 * 1024 * 1024))
+          controller.enqueue(new Uint8Array(5 * 1024 * 1024))
+          controller.close()
+        },
+      }), { status: 200 }),
+    })
+    await assert.rejects(streamOverflow.api.fetchWorkbookFile(1, 5, await streamOverflow.api.getDomainFilter()), /byte limit/u)
+
+    const badProofHarness = await loadBackgroundHarness({
+      fetchImpl: async url => {
+        if (String(url).endsWith('/challenge')) return Response.json({ protocol: 1, challenge: 'ch-1' })
+        return Response.json({ protocol: 1, pairToken: 'pt-1', serverProof: 'forged-proof' })
+      },
+    })
+    await assert.rejects(
+      badProofHarness.api.requestPairTokenFromWorker('http://127.0.0.1:3080', 'a'.repeat(24)),
+      /failed pairing server verification/u,
+    )
   })
 })
