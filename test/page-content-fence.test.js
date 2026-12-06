@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
+import { createHmac } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { describe, it } from 'node:test'
-import { applyPlugin, call, dispose, pairAndAnswer, PAIRING_KEY } from './helpers/plugin-harness.js'
+import { EXTENSION_ORIGIN, applyPlugin, call, dispose, pairAndAnswer, PAIRING_KEY } from './helpers/plugin-harness.js'
 import { verifyContent } from '../lib/file-type.js'
 import {
   FENCE_COMPACT_CHARS,
@@ -48,9 +49,11 @@ async function runTool(context, name, args, reply) {
 }
 
 /** Pair, then answer the next command with the extension's failure envelope. */
-async function pairAndFail(context, message) {
+async function pairAndFail(context, message, { onCommand } = {}) {
   const pairingCode = (await context.credentials.readRecord(PAIRING_KEY)).key
-  const { pairToken } = await call(context, 'authorize', { pairingCode })
+  const { challenge } = await call(context, 'challenge', {})
+  const proof = createHmac('sha256', pairingCode).update(challenge + ':' + EXTENSION_ORIGIN).digest('base64url')
+  const { pairToken } = await call(context, 'authorize', { challenge, proof })
   const { sessionToken } = await call(context, 'connect', { pairToken })
   return async () => {
     const deadline = Date.now() + 5_000
@@ -60,6 +63,10 @@ async function pairAndFail(context, message) {
       ;({ commands } = await call(context, 'poll', { sessionToken }))
     }
     const [command] = commands
+    if (onCommand !== undefined && command.method === 'tabs.list') {
+      await call(context, 'respond', { sessionToken, id: command.id, ok: true, result: onCommand(command) })
+      return command
+    }
     await call(context, 'respond', { sessionToken, id: command.id, ok: false, error: { message } })
     return command
   }
@@ -378,12 +385,15 @@ describe('page errors', () => {
   })
 
   it('fences a page exception that arrives through a tool call', async () => {
-    const context = await applyPlugin()
+    const context = await applyPlugin({ approvals: ['allowed-once'] })
     try {
-      const answer = await pairAndFail(context, PAGE_ERROR_PREFIX + 'ReferenceError: secret is not defined')
+      const answer = await pairAndFail(context, PAGE_ERROR_PREFIX + 'ReferenceError: secret is not defined', {
+        onCommand: command => command.method === 'tabs.list' ? { tabs: [{ tabId: 7, url: 'https://shop.test/' }] } : undefined,
+      })
       const pending = context.registered.get('dsh_browser_evaluate')
         .execute({ tabId: 7, expression: 'secret' }, exec())
         .catch(error => error)
+      await answer()
       const command = await answer()
       assert.equal(command.method, 'page.evaluate')
       const error = await pending

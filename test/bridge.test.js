@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict'
+import { createHmac } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { Readable } from 'node:stream'
 import { afterEach, beforeEach, describe, it, mock } from 'node:test'
 import { createContext, runInContext } from 'node:vm'
-import { SENSITIVE_QUERY_KEY } from '../extension/evaluation-sanitize.js'
-import { DOMAIN_FILTER_KEY, NOTE_CONTEXT_MATCHING_KEY, compileDomainFilter, parseDomainFilterEntries } from '../extension/origin.js'
+import { SENSITIVE_EXACT_QUERY_KEY, SENSITIVE_QUERY_KEY, redactSensitiveText } from '../extension/evaluation-sanitize.js'
+import {
+  DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, NOTE_CONTEXT_MATCHING_KEY, compileDomainFilter,
+  createDshOriginBlocker, isAllowedExtensionUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl,
+  normalizeDshOrigin, parseDomainFilterEntries,
+} from '../extension/origin.js'
 import { BrowserExtensionBridge } from '../lib/bridge.js'
 import { apply } from '../lib/index.js'
 
@@ -108,9 +113,24 @@ async function pairingCode(context) {
   return (await context.credentials.readRecord(PAIRING_KEY)).key
 }
 
+async function authorizeWithCode(context, code, options = {}) {
+  const origin = options.origin ?? EXTENSION_ORIGIN
+  const challengeRes = await call(context, 'challenge', { ...options, body: {} })
+  if (challengeRes.status !== 200) return challengeRes
+  const proof = createHmac('sha256', code).update(challengeRes.json.challenge + ':' + origin).digest('base64url')
+  const authRes = await call(context, 'authorize', { ...options, body: { challenge: challengeRes.json.challenge, proof } })
+  if (authRes.status === 200) {
+    const expectedServerProof = createHmac('sha256', code)
+      .update('server:' + challengeRes.json.challenge + ':' + authRes.json.pairToken)
+      .digest('base64url')
+    assert.equal(authRes.json.serverProof, expectedServerProof)
+  }
+  return authRes
+}
+
 async function connect(context, options = {}) {
   const code = await pairingCode(context)
-  const authorized = await call(context, 'authorize', { ...options, body: { pairingCode: code } })
+  const authorized = await authorizeWithCode(context, code, options)
   assert.equal(authorized.status, 200)
   const connected = await call(context, 'connect', { ...options, body: { pairToken: authorized.json.pairToken } })
   assert.equal(connected.status, 200)
@@ -151,8 +171,7 @@ describe('BrowserExtensionBridge authority admission', () => {
     const context = fakeContext()
     bridge = await BrowserExtensionBridge.create(context, { operationTimeoutMs: 1000 })
     assert.equal((await call(context, 'authorize', { method: 'OPTIONS', host: 'evil.example' })).status, 403)
-    const code = await pairingCode(context)
-    const denied = await call(context, 'authorize', { host: 'evil.example', body: { pairingCode: code } })
+    const denied = await call(context, 'authorize', { host: 'evil.example', body: { challenge: 'c', proof: 'p'.repeat(43) } })
     assert.equal(denied.status, 403)
     assert.equal(denied.headers['access-control-allow-origin'], undefined)
   })
@@ -241,7 +260,7 @@ describe('BrowserExtensionBridge authority admission', () => {
     const context = fakeContext()
     bridge = await BrowserExtensionBridge.create(context, { operationTimeoutMs: 1000 })
     const sessionToken = await connect(context)
-    for (const path of ['authorize', 'connect', 'poll', 'respond', 'disconnect']) {
+    for (const path of ['challenge', 'authorize', 'connect', 'poll', 'respond', 'disconnect']) {
       assert.equal((await call(context, path, { method: 'OPTIONS' })).status, 204, path + ' preflight')
       assert.equal((await call(context, path, { method: 'OPTIONS', host: 'evil.example' })).status, 403, path + ' untrusted preflight')
       assert.equal((await call(context, path, { host: 'evil.example', body: {} })).status, 403, path + ' untrusted host')
@@ -397,7 +416,7 @@ it('takes explicit prompt text from the user and leaves ambiguous answers open',
 async function browserWorkerSource() {
   const source = await readFile(new URL('../extension/background.js', import.meta.url), 'utf8')
   return source.slice(0, source.indexOf('chrome.runtime.onInstalled.addListener'))
-    .replace(/^import .*\r?$/gmu, '')
+    .replace(/^import\s[\s\S]*?from\s+'[^']+'\r?\n/gmu, '')
 }
 
 describe('extension site access rules', () => {
@@ -457,7 +476,7 @@ describe('extension site access rules', () => {
 })
 
 it('enforces saved URL rules on tab access and same-document navigation', { timeout: 2_000 }, async () => {
-  const url = 'http://127.0.0.1:3080/'
+  const url = 'http://127.0.0.1:4080/'
   const denied = url + 'account'
   const stored = { mode: 'whitelist', domains: [url] }
   const tab = { id: 42, url }
@@ -472,8 +491,10 @@ it('enforces saved URL rules on tab access and same-document navigation', { time
     }]
   }))
   const context = createContext({
-    SENSITIVE_QUERY_KEY,
-    AbortController, AbortSignal, URL, DOMAIN_FILTER_KEY, compileDomainFilter,
+    SENSITIVE_QUERY_KEY, SENSITIVE_EXACT_QUERY_KEY, redactSensitiveText,
+    AbortController, AbortSignal, URL,
+    DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshOriginBlocker,
+    isAllowedExtensionUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, normalizeDshOrigin,
     chrome: {
       storage: {
         onChanged: { addListener() {} },
@@ -514,15 +535,21 @@ it('unblocks a suspended Chrome command without running the rest of its sequence
   let domainPolicy
   const url = 'https://example.com/form?private=1'
   const context = createContext({
-    SENSITIVE_QUERY_KEY,
+    SENSITIVE_QUERY_KEY, SENSITIVE_EXACT_QUERY_KEY, redactSensitiveText,
     AbortController, AbortSignal, URL, crypto, performance, setTimeout, clearTimeout,
-    DOMAIN_FILTER_KEY, compileDomainFilter,
+    DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshOriginBlocker,
+    isAllowedExtensionUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, normalizeDshOrigin,
     chrome: {
       storage: {
         onChanged: { addListener() {} },
         local: { async setAccessLevel() {}, async get() { return { [DOMAIN_FILTER_KEY]: domainPolicy } } },
       },
       tabs: { async get() { return { url } } },
+      webNavigation: {
+        onCommitted: { addListener() {}, removeListener() {} },
+        onHistoryStateUpdated: { addListener() {}, removeListener() {} },
+        onReferenceFragmentUpdated: { addListener() {}, removeListener() {} },
+      },
       debugger: {
         async attach() {},
         async sendCommand(target, method, params) {
@@ -663,16 +690,23 @@ async function dropdownFixture({ searchable = false, replaceOnHover = false, com
   if (searchable) option.attributes.hidden = ''
 
   const context = createContext({
-    SENSITIVE_QUERY_KEY,
-    AbortController, AbortSignal, crypto, performance, clearTimeout, Event,
+    SENSITIVE_QUERY_KEY, SENSITIVE_EXACT_QUERY_KEY, redactSensitiveText,
+    AbortController, AbortSignal, URL, crypto, performance, clearTimeout, Event,
     Date: class extends Date { static now() { return now } },
     setTimeout(callback, ms) { return setTimeout(() => { now += ms; callback() }, 0) },
     document, window: { innerWidth: 800, innerHeight: 600 },
     HTMLInputElement: Input, HTMLSelectElement: Select, HTMLTextAreaElement: class {},
     ShadowRoot: class {}, getComputedStyle: () => ({ pointerEvents: 'auto' }),
-    DOMAIN_FILTER_KEY, compileDomainFilter,
+    DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshOriginBlocker,
+    isAllowedExtensionUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, normalizeDshOrigin,
     chrome: {
       storage: { onChanged: { addListener() {} }, local: { async setAccessLevel() {}, async get() { return {} } } },
+      tabs: { async get() { return { id: 42, url: 'https://example.test/' } } },
+      webNavigation: {
+        onCommitted: { addListener() {}, removeListener() {} },
+        onHistoryStateUpdated: { addListener() {}, removeListener() {} },
+        onReferenceFragmentUpdated: { addListener() {}, removeListener() {} },
+      },
       debugger: {
         async sendCommand(_target, method, params) {
           switch (method) {
@@ -858,7 +892,7 @@ async function paginationFixture(pages, { links = false, stall = false, replaceN
     elementFromPoint() { return visibleNext },
   }
   const context = createContext({
-    SENSITIVE_QUERY_KEY,
+    SENSITIVE_QUERY_KEY, SENSITIVE_EXACT_QUERY_KEY, redactSensitiveText,
     AbortController, AbortSignal, URL, performance, clearTimeout, document,
     Date: class extends Date { static now() { return now } },
     setTimeout(callback, ms) { return setTimeout(() => { now += ms; callback() }, 0) },
@@ -866,10 +900,16 @@ async function paginationFixture(pages, { links = false, stall = false, replaceN
     window: { innerWidth: 800, innerHeight: 600 },
     HTMLTableElement: Table, HTMLElement: Element, HTMLButtonElement: Button, HTMLInputElement: class {}, ShadowRoot: class {},
     getComputedStyle: () => ({ pointerEvents: 'auto' }),
-    DOMAIN_FILTER_KEY, compileDomainFilter,
+    DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshOriginBlocker,
+    isAllowedExtensionUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, normalizeDshOrigin,
     chrome: {
       storage: { onChanged: { addListener() {} }, local: { async setAccessLevel() {}, async get() { return {} } } },
       tabs: { async get() { return { url: currentUrl() } } },
+      webNavigation: {
+        onCommitted: { addListener() {}, removeListener() {} },
+        onHistoryStateUpdated: { addListener() {}, removeListener() {} },
+        onReferenceFragmentUpdated: { addListener() {}, removeListener() {} },
+      },
       debugger: {
         async sendCommand(_target, method, params) {
           switch (method) {
@@ -1037,10 +1077,12 @@ async function noteContextFixture(url = 'https://notes.example/settings') {
   const window = {}
   window.top = window
   const context = createContext({
-    SENSITIVE_QUERY_KEY,
+    SENSITIVE_QUERY_KEY, SENSITIVE_EXACT_QUERY_KEY, redactSensitiveText,
     document, window, location: { href: url },
     XPathResult: { FIRST_ORDERED_NODE_TYPE: 9 }, Node: { DOCUMENT_POSITION_FOLLOWING: 4 },
     URL, TextEncoder, crypto, setTimeout, clearTimeout, performance, NOTE_CONTEXT_MATCHING_KEY,
+    DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshOriginBlocker,
+    isAllowedExtensionUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, normalizeDshOrigin,
     chrome: {
       runtime: { id: 'fixture', getURL: name => extensionOrigin + '/' + name },
       windows: { async create() {} },
@@ -1307,28 +1349,28 @@ describe('BrowserExtensionBridge pairing failure limit', () => {
   it('refuses every attempt after 10 wrong codes in a minute, then recovers', async () => {
     const context = fakeContext()
     bridge = await BrowserExtensionBridge.create(context, { operationTimeoutMs: 1000 })
-    const wrong = { body: { pairingCode: 'x'.repeat(24) } }
+    const wrongCode = 'x'.repeat(24)
     for (let attempt = 0; attempt < 10; attempt += 1) {
-      assert.equal((await call(context, 'authorize', wrong)).status, 401)
+      assert.equal((await authorizeWithCode(context, wrongCode)).status, 401)
     }
-    const limited = await call(context, 'authorize', wrong)
+    const limited = await authorizeWithCode(context, wrongCode)
     assert.equal(limited.status, 429)
     assert.match(limited.json.error, /wait a minute/u)
     const code = await pairingCode(context)
-    assert.equal((await call(context, 'authorize', { body: { pairingCode: code } })).status, 429)
+    assert.equal((await authorizeWithCode(context, code)).status, 429)
     mock.timers.tick(60_001)
-    assert.equal((await call(context, 'authorize', { body: { pairingCode: code } })).status, 200)
+    assert.equal((await authorizeWithCode(context, code)).status, 200)
   })
 
   it('resets the failure count after a successful pairing', async () => {
     const context = fakeContext()
     bridge = await BrowserExtensionBridge.create(context, { operationTimeoutMs: 1000 })
-    const wrong = { body: { pairingCode: 'x'.repeat(24) } }
-    for (let attempt = 0; attempt < 9; attempt += 1) await call(context, 'authorize', wrong)
+    const wrongCode = 'x'.repeat(24)
+    for (let attempt = 0; attempt < 9; attempt += 1) await authorizeWithCode(context, wrongCode)
     const code = await pairingCode(context)
-    assert.equal((await call(context, 'authorize', { body: { pairingCode: code } })).status, 200)
+    assert.equal((await authorizeWithCode(context, code)).status, 200)
     for (let attempt = 0; attempt < 9; attempt += 1) {
-      assert.equal((await call(context, 'authorize', wrong)).status, 401)
+      assert.equal((await authorizeWithCode(context, wrongCode)).status, 401)
     }
   })
 })

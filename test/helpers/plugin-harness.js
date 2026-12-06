@@ -2,6 +2,7 @@
 // plugin through apply(), plus helpers that pair a fake extension and answer
 // the commands it polls. Tests import from here instead of copying the block.
 
+import { createHmac } from 'node:crypto'
 import { Readable } from 'node:stream'
 import { apply } from '../../lib/index.js'
 
@@ -100,7 +101,9 @@ export async function call(context, path, body) {
 /** Pair a fake extension, then answer the first command it polls with `reply`. */
 export async function pairAndAnswer(context, reply) {
   const pairingCode = (await context.credentials.readRecord(PAIRING_KEY)).key
-  const { pairToken } = await call(context, 'authorize', { pairingCode })
+  const { challenge } = await call(context, 'challenge', {})
+  const proof = createHmac('sha256', pairingCode).update(challenge + ':' + EXTENSION_ORIGIN).digest('base64url')
+  const { pairToken } = await call(context, 'authorize', { challenge, proof })
   const { sessionToken } = await call(context, 'connect', { pairToken })
   return async () => {
     let commands = []
