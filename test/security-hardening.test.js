@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { afterEach, beforeEach, describe, it } from 'node:test'
 import { createContext, runInContext } from 'node:vm'
-import { SENSITIVE_EXACT_QUERY_KEY, SENSITIVE_QUERY_KEY, redactSensitiveText } from '../extension/evaluation-sanitize.js'
+import { SENSITIVE_EXACT_QUERY_KEY, SENSITIVE_QUERY_KEY, redactSensitiveText, sanitizeEvaluationValue } from '../extension/evaluation-sanitize.js'
 import {
   DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshHostBlocker, createDshOriginBlocker,
   isAllowedExtensionUrl, isBlankFrameUrl, isBlankTabUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, isLoopbackHostname, normalizeDshOrigin,
@@ -42,7 +42,7 @@ async function loadBackgroundHarness({
   const scriptingCalls = []
   const debuggerAttachCalls = []
   const context = createContext({
-    SENSITIVE_QUERY_KEY, SENSITIVE_EXACT_QUERY_KEY, redactSensitiveText,
+    SENSITIVE_QUERY_KEY, SENSITIVE_EXACT_QUERY_KEY, redactSensitiveText, sanitizeEvaluationValue,
     DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, compileDomainFilter, createDshHostBlocker, createDshOriginBlocker,
     isAllowedExtensionUrl, isBlankFrameUrl, isBlankTabUrl, isHttpOrBlobHttpUrl, isHttpOrHttpsUrl, isLoopbackHostname, normalizeDshOrigin,
     PAGE_ERROR_PREFIX,
@@ -538,6 +538,38 @@ describe('Review follow-up fixes (origin binding, cookie stripping, blob filter,
       harness.api.executeBrowserOperationNow('page.uploadFiles', { tabId: 1, selector: 'input[type=file]', paths: ['/\\evil\\share\\a.txt'] }),
       /non-UNC/u,
     )
+
+    // 4. End-to-end sequence evaluate: succeeds on matching origin, refuses navigate-then-evaluate across origins.
+    const seqHarness = await loadBackgroundHarness({
+      tabs: [{ id: 1, url: 'https://approved.test/start' }],
+      debuggerCommandImpl: async (_target, method, params) => {
+        if (method === 'Page.enable') return {}
+        if (method === 'Runtime.evaluate') {
+          if (params.expression === '1+1') return { result: { type: 'number', value: 42 } }
+          return { result: { value: { width: 800, height: 600 } } }
+        }
+        return {}
+      },
+    })
+    const okSeq = await seqHarness.api.executeBrowserOperationNow('page.sequence', {
+      tabId: 1,
+      steps: [{ action: 'evaluate', method: 'page.evaluate', params: { tabId: 1, expression: '1+1', expectedOrigin: 'https://approved.test' } }],
+    })
+    assert.equal(okSeq.ok, true)
+    assert.equal(okSeq.completedSteps, 1)
+    assert.equal(okSeq.results[0].result.value, 42)
+
+    const blockedSeq = await seqHarness.api.executeBrowserOperationNow('page.sequence', {
+      tabId: 1,
+      steps: [
+        { action: 'navigate', method: 'page.navigate', params: { tabId: 1, url: 'https://other.test/' } },
+        { action: 'evaluate', method: 'page.evaluate', params: { tabId: 1, expression: '1+1', expectedOrigin: 'https://approved.test' } },
+      ],
+    })
+    assert.equal(blockedSeq.ok, false)
+    assert.equal(blockedSeq.failedStep, 2)
+    assert.equal(blockedSeq.failedAction, 'evaluate')
+    assert.match(blockedSeq.error, /origin changed after approval/u)
   })
 
   it('rejects // and /\\ UNC paths and DSH save_file retry targets in the plugin', async () => {

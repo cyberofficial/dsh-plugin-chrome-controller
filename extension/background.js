@@ -1967,7 +1967,7 @@ function normalizeSequenceCommand(params, defaultDelayMs = DEFAULT_BEHAVIOR_SETT
     reload: { method: 'page.reload', required: [], allowed: [] },
     wait: { method: 'page.wait', required: ['durationMs'], allowed: ['durationMs'] },
     wait_for_element: { method: 'page.waitForElement', required: ['selector'], allowed: ['selector', 'state', 'timeoutMs', 'pollIntervalMs'] },
-    evaluate: { method: 'page.evaluate', required: ['expression'], allowed: ['expression', 'timeoutMs', 'maxChars'] },
+    evaluate: { method: 'page.evaluate', required: ['expression'], allowed: ['expression', 'timeoutMs', 'maxChars', 'expectedOrigin'] },
     snapshot: { method: 'page.snapshot', required: [], allowed: ['maxChars'] },
     get_html: { method: 'page.html', required: [], allowed: ['selector', 'maxChars'] },
     get_source: { method: 'page.source', required: [], allowed: ['maxChars'] },
