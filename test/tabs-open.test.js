@@ -260,6 +260,17 @@ describe('dsh_browser_tabs open', () => {
     await answer()
     assert.deepEqual(await pending, { tabId: 7, active: true, url: 'https://shop.test/' })
   })
+
+  it('states the shared timeout limits in the description, the parameter, and the skill', async () => {
+    const tool = context.registered.get('dsh_browser_tabs')
+    const description = JSON.stringify(tool)
+    assert.match(description, new RegExp(`default ${TABS_OPEN_TIMEOUT_MS} ms, at most ${NAVIGATION_TIMEOUT_MS}`, 'u'))
+    assert.match(description, new RegExp(`from 1 to ${NAVIGATION_TIMEOUT_MS} ms\\. Defaults to ${TABS_OPEN_TIMEOUT_MS}\\.`, 'u'))
+    const skill = await readFile(new URL('../skills/chrome-browser/SKILL.md', import.meta.url), 'utf8')
+    const row = skill.split(/\r?\n/u).find(line => line.startsWith('| `dsh_browser_tabs` |'))
+    const grouped = value => value.toLocaleString('en-US')
+    assert.ok(row.includes(`\`timeoutMs\`, ${grouped(TABS_OPEN_TIMEOUT_MS)} by default, at most ${grouped(NAVIGATION_TIMEOUT_MS)}`), 'the skill states the shared limits')
+  })
 })
 
 
