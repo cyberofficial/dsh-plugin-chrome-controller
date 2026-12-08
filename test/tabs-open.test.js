@@ -239,6 +239,27 @@ describe('dsh_browser_tabs open', () => {
     const tool = context.registered.get('dsh_browser_tabs')
     await assert.rejects(tool.execute({ action: 'activate', tabId: 7, waitForLoad: true }, exec()), /only apply to tabs action open/u)
   })
+
+  it('names an out-of-date extension that reports neither loaded nor waited', async () => {
+    // An extension older than this plugin ignores timeoutMs and waitForLoad
+    // and replies with only the tab, url, and title.
+    const answer = await pairAndAnswer(context, () => ({ tabId: 44, url: 'https://shop.test/', title: 'Shop' }))
+    const pending = context.registered.get('dsh_browser_tabs').execute({ action: 'open', url: 'https://shop.test/' }, exec())
+    await answer()
+    await assert.rejects(pending, error => {
+      assert.match(error.message, /^The Chrome extension is out of date/u)
+      assert.match(error.message, /ignores timeoutMs and waitForLoad/u)
+      assert.match(error.message, /It opened tab 44, which is still open/u)
+      return true
+    })
+  })
+
+  it('passes other tabs actions through without the open check', async () => {
+    const answer = await pairAndAnswer(context, () => ({ tabId: 7, active: true, url: 'https://shop.test/' }))
+    const pending = context.registered.get('dsh_browser_tabs').execute({ action: 'activate', tabId: 7 }, exec())
+    await answer()
+    assert.deepEqual(await pending, { tabId: 7, active: true, url: 'https://shop.test/' })
+  })
 })
 
 
