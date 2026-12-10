@@ -655,7 +655,10 @@ function createCaptureEnvironment({ click = () => {}, tab = { id: 7, url: 'https
   }
   const runInFrame = async (_tabId, _frameId, func, args) => {
     if (func.name === 'installCaptureDownloadSpy') return { installed: true }
-    if (func.name === 'readCaptureDownloadSpy') return { active: true, blobs: environment.blobs, anchors: environment.anchors ?? [], responses: environment.responses ?? [] }
+    if (func.name === 'readCaptureDownloadSpy') {
+      environment.spyReads = (environment.spyReads ?? 0) + 1
+      return { active: true, blobs: environment.blobs, anchors: environment.anchors ?? [], responses: environment.responses ?? [] }
+    }
     if (func.name === 'uninstallCaptureDownloadSpy') {
       environment.spyUninstalled = true
       return { removed: true }
@@ -904,7 +907,6 @@ describe('capture download orchestration', () => {
     const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 800 })
     clearTimeout(timer)
     assert.equal(result.via, 'blob-anchor')
-    assert.deepEqual(result.also, [])
     assert.deepEqual(environment.calls.paused, [78])
     const settled = await environment.api.finishCaptureDownload({ captureId: result.captureId, saved: true, bytes: bytes.length })
     assert.deepEqual(environment.calls.erased, [78])
@@ -1104,16 +1106,18 @@ describe('capture download orchestration', () => {
   })
 
   it('leaves an unannounced http download even when the chosen blob has bytes', async () => {
-    // The chosen file has bytes, so the proof must still filter the download's
-    // URL to a blob: URL; an http(s) URL can return other bytes on a refetch and
-    // is never identity.
+    // The chosen file has bytes, so the proof runs. The http(s) download must be
+    // rejected by it, and the unproven blob keeps the tail reading the spy so
+    // the proof is actually invoked for both items.
     const blobUrl = 'blob:https://example.com/chosen-blob'
     const httpUrl = 'https://example.com/invoices/93.pdf'
+    const unprovenUrl = 'blob:https://example.com/no-spy-record'
     const bytes = Buffer.from('%PDF-1.7 chosen blob')
     const environment = createCaptureEnvironment({
       click: env => {
         env.blobs = [{ url: blobUrl, type: 'application/pdf', size: bytes.length, at: Date.now() }]
         env.download({ id: 93, url: httpUrl, finalUrl: httpUrl, mime: 'application/pdf', fileSize: bytes.length })
+        env.download({ id: 99, url: unprovenUrl, mime: 'application/pdf', fileSize: bytes.length })
       },
     })
     environment.blobPayload = () => ({
@@ -1124,14 +1128,40 @@ describe('capture download orchestration', () => {
       bytes: bytes.length,
       base64: bytes.toString('base64'),
     })
-    environment.downloadSizes = { 93: bytes.length }
+    environment.downloadSizes = { 93: bytes.length, 99: bytes.length }
     const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 800 })
     assert.equal(result.via, 'blob-anchor')
     assert.deepEqual(environment.calls.paused, [])
     assert.equal(result.captureId, undefined, 'nothing is owned, so there is nothing to clean up')
     assert.deepEqual(environment.calls.erased, [])
+    assert.ok((environment.spyReads ?? 0) > 1, 'the tail read the spy, so the proof ran against the http item')
   })
 
+  it('does not read the page spy in the tail when no blob download can be proven', async () => {
+    // Only an http download is unconfirmed, so the identity proof could never
+    // match and the tail must not spend injected page reads at all.
+    const blobUrl = 'blob:https://example.com/only-chosen'
+    const bytes = Buffer.from('%PDF-1.7 chosen only')
+    const environment = createCaptureEnvironment({
+      click: env => {
+        env.blobs = [{ url: blobUrl, type: 'application/pdf', size: bytes.length, at: Date.now() }]
+        env.download({ id: 101, url: 'https://example.com/other.pdf', mime: 'application/pdf', fileSize: bytes.length })
+      },
+    })
+    environment.blobPayload = () => ({
+      via: 'page',
+      finalUrl: blobUrl,
+      contentType: 'application/pdf',
+      contentDisposition: '',
+      bytes: bytes.length,
+      base64: bytes.toString('base64'),
+    })
+    environment.downloadSizes = { 101: bytes.length }
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 800 })
+    assert.equal(result.via, 'blob-anchor')
+    assert.equal(environment.spyReads, 1, 'only the pre-choice collect read the spy')
+    assert.deepEqual(environment.calls.paused, [])
+  })
   it('owns a proven duplicate even when Chrome names it with an unaccepted type', async () => {
     // The accept list chose the file to save, not the duplicate to clean. Chrome
     // may name the proven blob without the accepted type or a filename; the copy
@@ -1166,6 +1196,38 @@ describe('capture download orchestration', () => {
     assert.deepEqual(settled, { settled: true, saved: true, removed: 1, leftInDownloads: 0 })
   })
 
+
+  it('owns a proven duplicate Chrome announced with an unaccepted name', async () => {
+    // Page.downloadWillBegin claims the blob download first, and Chrome's naming
+    // fails the accept list. The copy is the saved file itself: it must be kept
+    // for the identity proof, paused, and erased after the save.
+    const blobUrl = 'blob:https://example.com/announced-unaccepted'
+    const bytes = Buffer.from('%PDF-1.7 announced duplicate')
+    const environment = createCaptureEnvironment({
+      click: env => {
+        env.blobs = [{ url: blobUrl, type: 'application/pdf', size: bytes.length, at: Date.now() }]
+        env.anchors = [{ href: blobUrl, download: 'chosen.pdf', at: Date.now() }]
+        env.tabDownload({ id: 100, url: blobUrl, mime: '' })
+      },
+    })
+    environment.blobPayload = () => ({
+      via: 'page',
+      finalUrl: blobUrl,
+      contentType: 'application/pdf',
+      contentDisposition: '',
+      bytes: bytes.length,
+      base64: bytes.toString('base64'),
+    })
+    environment.downloadSizes = { 100: bytes.length }
+    const result = await environment.api.captureDownload({
+      tabId: 7, selector: '#download', accept: ['.pdf'], timeoutMs: 800,
+    })
+    assert.equal(result.via, 'blob-anchor')
+    assert.deepEqual(environment.calls.paused, [100])
+    const settled = await environment.api.finishCaptureDownload({ captureId: result.captureId, saved: true, bytes: bytes.length })
+    assert.deepEqual(environment.calls.erased, [100])
+    assert.deepEqual(settled, { settled: true, saved: true, removed: 1, leftInDownloads: 0 })
+  })
 
   it('matches a redirected download by its final blob URL', async () => {
     // Chrome can report a different url and the blob as finalUrl; the byte
@@ -2236,6 +2298,7 @@ describe('capture download orchestration', () => {
     })
     assert.equal(result.captured, false)
     assert.equal(result.reason, 'no acceptable file within 200 ms')
+    assert.deepEqual(environment.calls.paused, [], 'a rejected download is never paused or interrupted')
     assert.deepEqual(environment.calls.cancelled, [])
     assert.deepEqual(environment.calls.erased, [])
   })

@@ -8994,6 +8994,9 @@ function createCaptureDownloadState({ tabId, accept }) {
     oversizedDownloads: 0,
     // Downloads created while armed, kept untouched until confirmed.
     unconfirmedDownloads: new Map(),
+    // Confirmed blob: downloads whose Chrome naming failed the accept list, kept
+    // for the post-choice identity proof: the copy may be the saved file itself.
+    blobClaimCandidates: new Map(),
     // Confirmed downloads the capture paused: id -> { urls }. They are only
     // cancelled after the plugin confirms the workspace save.
     ownedDownloads: new Map(),
@@ -9178,10 +9181,14 @@ function confirmCaptureDownloads(state) {
  * would silently keep running and never be reported.
  */
 function claimProvenPageBlobDownloads(state, chosen) {
-  if (state.unconfirmedDownloads.size === 0) return
+  if (state.unconfirmedDownloads.size === 0 && state.blobClaimCandidates.size === 0) return
   const chosenBytes = typeof chosen?.base64 === 'string' ? chosen.base64 : undefined
   if (chosenBytes === undefined) return
-  for (const [id, item] of [...state.unconfirmedDownloads]) {
+  const pending = [
+    ...[...state.unconfirmedDownloads].map(([id, item]) => ({ id, item, deferred: false })),
+    ...[...state.blobClaimCandidates].map(([id, item]) => ({ id, item, deferred: true })),
+  ]
+  for (const { id, item, deferred } of pending) {
     const keys = [item.url, item.finalUrl]
       .map(captureClaimKey)
       .filter(value => value !== undefined && /^blob:/iu.test(value))
@@ -9192,7 +9199,13 @@ function claimProvenPageBlobDownloads(state, chosen) {
       && typeof candidate?.base64 === 'string'
       && candidate.base64 === chosenBytes))
     if (!proven) continue
-    state.unconfirmedDownloads.delete(id)
+    if (deferred) {
+      state.blobClaimCandidates.delete(id)
+      // The copy is no longer "left to Chrome": it is the saved file's duplicate.
+      state.rejectedDownloads = Math.max(0, state.rejectedDownloads - 1)
+    } else {
+      state.unconfirmedDownloads.delete(id)
+    }
     claimCaptureDownload(state, item, { candidate: false, enforceAccept: false })
   }
 }
@@ -9228,8 +9241,17 @@ function claimCaptureDownload(state, item, { candidate = true, enforceAccept = t
   // Chrome names a blob: download from the anchor's download attribute and a
   // Content-Disposition download from its header, so an accept list of
   // extensions must be checked against that name, not the URL's last segment.
-  if (url === undefined || (enforceAccept && !matchesAccept({ url, contentType, filename: suggestedFileName }, state.accept))) {
-    if (url !== undefined && enforceAccept) state.rejectedDownloads += 1
+  if (url === undefined) return
+  if (enforceAccept && !matchesAccept({ url, contentType, filename: suggestedFileName }, state.accept)) {
+    state.rejectedDownloads += 1
+    // Chrome can name the saved file's own blob: download with a type or
+    // extension the accept list rejects. Keep it for the post-choice identity
+    // proof instead of dropping the duplicate here, where it would never be
+    // paused, erased, or reported.
+    const key = captureClaimKey(url)
+    if (key !== undefined && /^blob:/iu.test(key) && state.blobClaimCandidates.size < MAX_CAPTURE_DOWNLOAD_CANDIDATES) {
+      state.blobClaimCandidates.set(item.id, item)
+    }
     return
   }
   // The plugin refuses to fetch a file this large, so this download could never
@@ -9571,7 +9593,7 @@ async function settleCaptureCleanup(captureId, savedBytes, { saved }) {
  */
 function markAmbiguousCaptureDownloads(state) {
   const unowned = new Set()
-  for (const item of state.unconfirmedDownloads.values()) {
+  for (const item of [...state.unconfirmedDownloads.values(), ...state.blobClaimCandidates.values()]) {
     for (const value of [item?.url, item?.finalUrl]) {
       const key = captureClaimKey(value)
       if (key !== undefined) unowned.add(key)
@@ -9855,13 +9877,15 @@ async function captureDownload(params, signal) {
             // A page can fetch the chosen bytes and download them through a blob
             // after the file was chosen, when the collect pass no longer runs.
             // Only a blob: download can be proven, so read the spy's blob
-            // records only while one is unconfirmed and the chosen bytes are
-            // known; tabs, responses, and bodies are never re-read here.
+            // records only while one is unconfirmed (or deferred by the accept
+            // list) and the chosen bytes are known; tabs, responses, and bodies
+            // are never re-read here.
             const pendingBlob = typeof chosen?.base64 === 'string'
-              && [...state.unconfirmedDownloads.values()].some(item => [item?.url, item?.finalUrl].some(value => {
-                const key = captureClaimKey(value)
-                return key !== undefined && /^blob:/iu.test(key)
-              }))
+              && [...state.unconfirmedDownloads.values(), ...state.blobClaimCandidates.values()]
+                .some(item => [item?.url, item?.finalUrl].some(value => {
+                  const key = captureClaimKey(value)
+                  return key !== undefined && /^blob:/iu.test(key)
+                }))
             if (pendingBlob) {
               await collectCaptureDownloadBlobs(state, { blobsOnly: true })
               claimProvenPageBlobDownloads(state, chosen)
