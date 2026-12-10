@@ -9161,25 +9161,6 @@ function confirmCaptureDownloads(state) {
   }
 }
 
-/**
- * Own an unconfirmed download only when it provably holds the chosen file.
- *
- * Chrome does not always report Page.downloadWillBegin for a blob: download a
- * page starts from its own anchor, so the copy can stay untracked. Ownership is
- * proven by byte identity, never by URL similarity or byte count: the download
- * URL must be a blob: URL and the page blob record the spy saw at exactly that
- * URL must hold bytes equal to the chosen file. Only that page-blob record can
- * prove identity; a network response record at the same URL is not the page's
- * blob and never authorizes a claim. A blob URL's content is immutable, so the bytes the
- * page spy fetched from it are the bytes the download holds. A same-length
- * different file, an http: URL (a one-time URL can return other bytes), and a
- * download no page blob matches are all left untouched.
- *
- * The accept list chose which file to save, not which duplicate to clean: this
- * copy is the saved file itself, so it is owned even when Chrome names it with a
- * type or extension the accept list would reject. Otherwise a proven duplicate
- * would silently keep running and never be reported.
- */
 /** Whether one value is a blob: URL the page-blob proof could match. */
 function isPageBlobKey(key) {
   return typeof key === 'string' && /^blob:/iu.test(key)
@@ -9199,6 +9180,27 @@ function hasPendingPageBlob(state, chosen) {
   return pageBlobPendingItems(state).some(({ item }) =>
     [item?.url, item?.finalUrl].map(captureClaimKey).some(isPageBlobKey))
 }
+
+/**
+ * Own an unconfirmed download only when it provably holds the chosen file.
+ *
+ * Chrome does not always report Page.downloadWillBegin for a blob: download a
+ * page starts from its own anchor, so the copy can stay untracked. Ownership is
+ * proven by byte identity, never by URL similarity or byte count: the download
+ * URL must be a blob: URL and the page blob record the spy saw at exactly that
+ * URL must hold bytes equal to the chosen file. Only that page-blob record can
+ * prove identity; a network response record at the same URL is not the page's
+ * blob and never authorizes a claim. A blob URL's content is immutable, so the bytes the
+ * page spy fetched from it are the bytes the download holds. A same-length
+ * different file, an http: URL (a one-time URL can return other bytes), and a
+ * download no page blob matches are all left untouched.
+ *
+ * The accept list chose which file to save, not which duplicate to clean: this
+ * copy is the saved file itself, so it is owned even when Chrome names it with a
+ * type or extension the accept list would reject. Otherwise a proven duplicate
+ * would silently keep running and never be reported.
+ */
+
 function claimProvenPageBlobDownloads(state, chosen) {
   const items = pageBlobPendingItems(state)
   if (items.length === 0) return
@@ -9650,9 +9652,12 @@ async function expireCaptureCleanups(now = Date.now()) {
 }
 
 /** Read the page-created blob spy once and record any blob or download anchor it saw. */
-async function collectCaptureDownloadBlobs(state, { blobsOnly = false } = {}) {
+async function collectCaptureDownloadBlobs(state, { blobsOnly = false, force = false } = {}) {
   if (!state.spyInstalled) return
-  if (Date.now() - state.lastSpyReadAt < CAPTURE_DOWNLOAD_SPY_READ_MS) return
+  // The throttle keeps the poll from reading the page every tick; the final
+  // proof pass before the capture ends forces one read so a record that
+  // appeared inside the last window is still seen.
+  if (!force && Date.now() - state.lastSpyReadAt < CAPTURE_DOWNLOAD_SPY_READ_MS) return
   state.lastSpyReadAt = Date.now()
   let snapshot
   try {
@@ -9884,17 +9889,17 @@ async function captureDownload(params, signal) {
         }
         if (chosen !== undefined) {
           result = chosen
-          // Resolve a pending page-blob duplicate before deciding to end the
-          // capture: an owned download (or an already matched size) must not
-          // short-circuit the only proof that can adopt a deferred one.
-          if (hasPendingPageBlob(state, chosen)) {
-            await collectCaptureDownloadBlobs(state, { blobsOnly: true })
-            claimProvenPageBlobDownloads(state, chosen)
-          }
           const claimed = state.ownedDownloads.size > ownedAtChoice || captureOwnsChosenBytes(state, chosen)
           if (!claimed && Date.now() < tailUntil) {
             await delay(CAPTURE_DOWNLOAD_POLL_MS, signal ?? new AbortController().signal)
             continue
+          }
+          // Leaving the capture: force one proof pass. A read inside the last
+          // spy-read throttle window would otherwise miss a page-blob record
+          // that appeared late, leaving a deferred duplicate unreported.
+          if (hasPendingPageBlob(state, chosen)) {
+            await collectCaptureDownloadBlobs(state, { blobsOnly: true, force: true })
+            claimProvenPageBlobDownloads(state, chosen)
           }
           break
         }

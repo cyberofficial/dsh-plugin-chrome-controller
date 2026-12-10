@@ -503,12 +503,15 @@ function extractCaptureFunction(name) {
 }
 
 /** Evaluate the capture orchestration with injected Chrome stubs. */
-function loadCaptureDownload({ chrome, debuggerCommand, runInFrame, dispatchClick, byteBudget }) {
-  const constants = byteBudget === undefined
+function loadCaptureDownload({ chrome, debuggerCommand, runInFrame, dispatchClick, byteBudget, spyReadMs }) {
+  const constants = (byteBudget === undefined
     ? CAPTURE_CONSTANTS
     // A tiny budget, so a budget test does not have to move 20 MiB around.
     : CAPTURE_CONSTANTS.map(line => line.startsWith('const MAX_CAPTURE_DOWNLOAD_NETWORK_BYTES')
-      ? 'const MAX_CAPTURE_DOWNLOAD_NETWORK_BYTES = ' + String(byteBudget) : line)
+      ? 'const MAX_CAPTURE_DOWNLOAD_NETWORK_BYTES = ' + String(byteBudget) : line))
+    // Most tests disable the spy-read throttle for speed; the one test that\n    // exercises the forced final read sets the shipped-style window instead.
+    .map(line => spyReadMs !== undefined && line.startsWith('const CAPTURE_DOWNLOAD_SPY_READ_MS')
+      ? 'const CAPTURE_DOWNLOAD_SPY_READ_MS = ' + String(spyReadMs) : line)
   const body = [
     ...constants,
     ...CAPTURE_FUNCTION_NAMES.map(extractCaptureFunction),
@@ -540,7 +543,7 @@ function loadCaptureDownload({ chrome, debuggerCommand, runInFrame, dispatchClic
 }
 
 /** A fake chrome namespace plus the scripting and CDP stubs the capture calls. */
-function createCaptureEnvironment({ click = () => {}, tab = { id: 7, url: 'https://example.com/page' }, byteBudget } = {}) {
+function createCaptureEnvironment({ click = () => {}, tab = { id: 7, url: 'https://example.com/page' }, byteBudget, spyReadMs } = {}) {
   const listeners = { downloads: new Set(), tabs: new Set(), tabUpdates: new Set(), debugger: new Set() }
   const calls = { cancelled: [], erased: [], paused: [], resumed: [], removedFiles: [], removedTabs: [], commands: [], responseBodies: [] }
   const openedTabs = new Map()
@@ -696,6 +699,7 @@ function createCaptureEnvironment({ click = () => {}, tab = { id: 7, url: 'https
     debuggerCommand,
     runInFrame,
     byteBudget: environment.byteBudget,
+    spyReadMs,
     dispatchClick: async () => { await click(environment) },
   })
   return environment
@@ -1238,6 +1242,7 @@ describe('capture download orchestration', () => {
     const deferredUrl = 'blob:https://example.com/no-page-record'
     const bytes = Buffer.from('%PDF-1.7 proven chosen')
     const environment = createCaptureEnvironment({
+      spyReadMs: 400,
       click: env => {
         env.blobs = [{ url: chosenUrl, type: 'application/pdf', size: bytes.length, at: Date.now() }]
         env.anchors = [{ href: chosenUrl, download: 'chosen.pdf', at: Date.now() }]
@@ -1259,6 +1264,54 @@ describe('capture download orchestration', () => {
     assert.deepEqual(environment.calls.paused, [])
     assert.equal(result.captureId, undefined, 'the deferred copy is unproven, so nothing is owned')
     assert.deepEqual(environment.calls.erased, [])
+    assert.deepEqual(environment.calls.cancelled, [], 'the unproven copy is not cancelled')
+    assert.deepEqual(environment.calls.removedFiles, [], 'the unproven copy is not removed')
+  })
+
+  it('forces the final blob proof past the spy-read throttle', async () => {
+    // The only spy read happens during collection. A page record that appears
+    // inside the last 200 ms throttle window, plus an accepted download claimed
+    // during the tail, makes the capture exit at once. The final proof must
+    // force a read, or the deferred duplicate is left unreported.
+    const chosenUrl = 'blob:https://example.com/throttle-chosen'
+    const lateUrl = 'blob:https://example.com/throttle-late'
+    const bytes = Buffer.from('%PDF-1.7 throttle bytes')
+    const environment = createCaptureEnvironment({
+      spyReadMs: 400,
+      click: env => {
+        env.blobs = [{ url: chosenUrl, type: 'application/pdf', size: bytes.length, at: Date.now() }]
+        env.anchors = [{ href: chosenUrl, download: 'chosen.pdf', at: Date.now() }]
+        // Announced blob duplicate whose page record and bytes appear later;
+        // its Chrome naming fails accept, so it is deferred.
+        env.tabDownload({ id: 401, url: lateUrl, mime: '' })
+        setTimeout(() => {
+          environment.blobs = [...(environment.blobs ?? []), { url: lateUrl, type: 'application/pdf', size: bytes.length, at: Date.now() }]
+        }, 120)
+        // An accepted download claimed at 160 ms makes the tail exit right away.
+        setTimeout(() => {
+          environment.tabDownload({
+            id: 402, url: 'https://example.com/accepted.pdf', mime: 'application/pdf',
+            filename: 'accepted.pdf', fileSize: bytes.length,
+          })
+        }, 160)
+      },
+    })
+    environment.blobPayload = url => ({
+      via: 'page',
+      finalUrl: url,
+      contentType: 'application/pdf',
+      contentDisposition: '',
+      bytes: bytes.length,
+      base64: bytes.toString('base64'),
+    })
+    environment.downloadSizes = { 402: bytes.length }
+    const result = await environment.api.captureDownload({
+      tabId: 7, selector: '#download', accept: ['application/pdf'], timeoutMs: 900,
+    })
+    assert.equal(result.via, 'blob-anchor')
+    assert.ok(environment.calls.paused.includes(401), 'the deferred duplicate is owned despite the throttle')
+    assert.ok(environment.calls.paused.includes(402), 'the accepted download is owned')
+    assert.equal(typeof result.captureId, 'string')
   })
 
   it('treats a deferred same-URL download as ambiguity for the owned copy', async () => {
