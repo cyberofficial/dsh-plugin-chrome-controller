@@ -8809,9 +8809,10 @@ function captureDispositionFileName(value) {
  * the clicked tab is the primary proof: Page.downloadWillBegin names the URL of
  * a download that tab started, and Page.windowOpen the URL of a popup it opened
  * (whose document may download itself). The other accepted proof is a download
- * that provably holds the saved file, checked by URL or byte identity after the
- * file is chosen (see claimProvenPageBlobDownloads); everything else is left
- * alone.
+ * that provably holds the saved file: a blob: URL named by the page spy's own
+ * blob record at exactly that URL, whose bytes equal the chosen file, checked
+ * after the file is chosen (see claimProvenPageBlobDownloads). A matching URL or
+ * byte count alone is never proof, and everything else is left alone.
  */
 function captureOwnsDownload(state, item) {
   // Chrome's DownloadItem has no tab, so even a download a confirmed popup
@@ -9170,6 +9171,11 @@ function confirmCaptureDownloads(state) {
  * page spy fetched from it are the bytes the download holds. A same-length
  * different file, an http: URL (a one-time URL can return other bytes), and a
  * download no page blob matches are all left untouched.
+ *
+ * The accept list chose which file to save, not which duplicate to clean: this
+ * copy is the saved file itself, so it is owned even when Chrome names it with a
+ * type or extension the accept list would reject. Otherwise a proven duplicate
+ * would silently keep running and never be reported.
  */
 function claimProvenPageBlobDownloads(state, chosen) {
   if (state.unconfirmedDownloads.size === 0) return
@@ -9187,7 +9193,7 @@ function claimProvenPageBlobDownloads(state, chosen) {
       && candidate.base64 === chosenBytes))
     if (!proven) continue
     state.unconfirmedDownloads.delete(id)
-    claimCaptureDownload(state, item, { candidate: false })
+    claimCaptureDownload(state, item, { candidate: false, enforceAccept: false })
   }
 }
 
@@ -9215,15 +9221,15 @@ function confirmCaptureTab(state, tabId, popupUrl) {
  * it out of the candidate list means a later reordering cannot mislabel `via`
  * or select a blob duplicate over the real source.
  */
-function claimCaptureDownload(state, item, { candidate = true } = {}) {
+function claimCaptureDownload(state, item, { candidate = true, enforceAccept = true } = {}) {
   const url = captureCandidateUrl(item.finalUrl || item.url)
   const contentType = typeof item.mime === 'string' ? item.mime : ''
   const suggestedFileName = captureSuggestedFileName(item.filename)
   // Chrome names a blob: download from the anchor's download attribute and a
   // Content-Disposition download from its header, so an accept list of
   // extensions must be checked against that name, not the URL's last segment.
-  if (url === undefined || !matchesAccept({ url, contentType, filename: suggestedFileName }, state.accept)) {
-    if (url !== undefined) state.rejectedDownloads += 1
+  if (url === undefined || (enforceAccept && !matchesAccept({ url, contentType, filename: suggestedFileName }, state.accept))) {
+    if (url !== undefined && enforceAccept) state.rejectedDownloads += 1
     return
   }
   // The plugin refuses to fetch a file this large, so this download could never
@@ -9848,10 +9854,15 @@ async function captureDownload(params, signal) {
           if (!claimed && Date.now() < tailUntil) {
             // A page can fetch the chosen bytes and download them through a blob
             // after the file was chosen, when the collect pass no longer runs.
-            // Read the spy's blob records only while such a download is
-            // unconfirmed (no tabs, responses, or bodies are re-read), and claim
-            // it only when the page blob it names holds the chosen bytes.
-            if (state.unconfirmedDownloads.size > 0) {
+            // Only a blob: download can be proven, so read the spy's blob
+            // records only while one is unconfirmed and the chosen bytes are
+            // known; tabs, responses, and bodies are never re-read here.
+            const pendingBlob = typeof chosen?.base64 === 'string'
+              && [...state.unconfirmedDownloads.values()].some(item => [item?.url, item?.finalUrl].some(value => {
+                const key = captureClaimKey(value)
+                return key !== undefined && /^blob:/iu.test(key)
+              }))
+            if (pendingBlob) {
               await collectCaptureDownloadBlobs(state, { blobsOnly: true })
               claimProvenPageBlobDownloads(state, chosen)
             }
