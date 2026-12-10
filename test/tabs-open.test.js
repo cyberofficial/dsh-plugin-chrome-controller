@@ -3,7 +3,8 @@ import { readFile } from 'node:fs/promises'
 import { afterEach, beforeEach, describe, it } from 'node:test'
 import { createContext, runInContext } from 'node:vm'
 import { SENSITIVE_QUERY_KEY } from '../extension/evaluation-sanitize.js'
-import { DOMAIN_FILTER_KEY, compileDomainFilter } from '../extension/origin.js'
+import * as originModule from '../extension/origin.js'
+const { DOMAIN_FILTER_KEY, compileDomainFilter } = originModule
 import { NAVIGATION_TIMEOUT_MS, TABS_OPEN_TIMEOUT_MS, isCommittedPage, isFailedPage } from '../extension/tab-load.js'
 import { apply } from '../lib/index.js'
 import { PAIRING_KEY, call, fakePluginContext, pairAndAnswer } from './helpers/plugin-harness.js'
@@ -409,6 +410,7 @@ async function tabsOpenWorker(filter, { removeFails = false, createdAs, updateAs
     SENSITIVE_QUERY_KEY, AbortController, AbortSignal, URL, performance,
     setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout,
     DOMAIN_FILTER_KEY, compileDomainFilter, NAVIGATION_TIMEOUT_MS, TABS_OPEN_TIMEOUT_MS, isCommittedPage, isFailedPage,
+    ...originModule,
     chrome: {
       storage: {
         onChanged: { addListener() {} },

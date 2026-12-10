@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { detectKind, expectedKindForMime, expectedKindForName, verifyContent } from '../lib/file-type.js'
+import { detectKind, expectedKindForMime, expectedKindForName, verifyContent, verifyWorkbookContent, verifyWorkbookText } from '../lib/file-type.js'
 import { MAX_FILE_NAME_CHARS, sanitizeFileName } from '../lib/workspace-file.js'
 import { PAGE_ERROR_PREFIX } from '../extension/page-content.js'
 
@@ -204,5 +204,148 @@ describe('naming a nameless save by the exact format', () => {
   it('never renames a name that already has an extension', () => {
     assert.equal(verifyContent({ fileName: 'report.xlsx', contentType: undefined, data: zipEntries(['[Content_Types].xml', 'xl/workbook.xml']) }).fileName, 'report.xlsx')
     assert.equal(verifyContent({ fileName: 'export.csv', contentType: undefined, data: Buffer.from('a,b\n1,2\n3,4\n') }).fileName, 'export.csv')
+  })
+})
+
+describe('verifyWorkbookContent', () => {
+  const OLE2 = bytes('\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1\x00\x00\x00\x00')
+
+  it('detects legacy OLE2 (.xls) and accepts .xlsx, .xlsm, .xls, .ods, .csv, and .tsv exports', () => {
+    assert.equal(detectKind(OLE2), 'ole2')
+    assert.equal(expectedKindForName('legacy.xls'), 'ole2')
+    assert.equal(expectedKindForMime('application/vnd.ms-excel'), 'ole2')
+
+    const xlsx = verifyWorkbookContent({ data: zipEntries(['[Content_Types].xml', 'xl/workbook.xml']) })
+    assert.equal(xlsx.fileName, 'workbook.xlsx')
+    assert.equal(xlsx.kind, 'zip')
+
+    const xlsm = verifyWorkbookContent({ data: zipEntries(['[Content_Types].xml', 'xl/workbook.xml', 'xl/vbaProject.bin']) })
+    assert.equal(xlsm.fileName, 'workbook.xlsm')
+
+    const xls = verifyWorkbookContent({ contentType: 'application/vnd.ms-excel', data: OLE2 })
+    assert.equal(xls.fileName, 'workbook.xls')
+    assert.equal(xls.kind, 'ole2')
+
+    const ods = verifyWorkbookContent({ data: zipEntries([['mimetype', 'application/vnd.oasis.opendocument.spreadsheet'], 'content.xml']) })
+    assert.equal(ods.fileName, 'workbook.ods')
+
+    const csv = verifyWorkbookContent({ contentType: 'text/csv; charset=utf-8', data: Buffer.from('date,amount\n2026-11-18,42.00\n2026-11-19,7.50\n') })
+    assert.equal(csv.fileName, 'workbook.csv')
+    assert.equal(csv.kind, 'text')
+
+    const tsv = verifyWorkbookContent({ contentType: 'text/tab-separated-values', data: Buffer.from('name\tqty\na\t2\nb\t3\n') })
+    assert.equal(tsv.fileName, 'workbook.tsv')
+  })
+
+  it('rejects empty bodies, HTML error pages, non-workbook binaries, non-spreadsheet ZIPs, and JSON/XML text', () => {
+    assert.throws(() => verifyWorkbookContent({ data: Buffer.alloc(0) }), /empty/u)
+    assert.throws(
+      () => verifyWorkbookContent({ contentType: 'text/html', data: AMAZON_ERROR }),
+      error => error.message.startsWith(PAGE_ERROR_PREFIX) && /HTML page/u.test(error.message),
+    )
+    assert.throws(
+      () => verifyWorkbookContent({ contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', data: AMAZON_ERROR }),
+      error => error.message.startsWith(PAGE_ERROR_PREFIX) && /HTML page/u.test(error.message),
+    )
+    assert.throws(() => verifyWorkbookContent({ data: PNG }), /Expected a workbook file.*PNG image/u)
+    // Reject unknown binaries (e.g. MZ executable, random bytes).
+    assert.throws(() => verifyWorkbookContent({ data: Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00]) }), /unrecognised binary/u)
+    assert.throws(() => verifyWorkbookContent({ data: Buffer.from([0x00, 0xff, 0x13, 0x37, 0xde, 0xad, 0xbe, 0xef]) }), /unrecognised binary/u)
+    // Reject non-spreadsheet ZIP archives (.zip, .docx, .pptx, .epub) even with spreadsheet Content-Type.
+    assert.throws(
+      () => verifyWorkbookContent({ contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', data: zipEntries(['readme.txt']) }),
+      /\.zip archive/u,
+    )
+    assert.throws(
+      () => verifyWorkbookContent({ data: zipEntries(['[Content_Types].xml', 'word/document.xml']) }),
+      /\.docx archive/u,
+    )
+    // Reject JSON and XML error text.
+    assert.throws(() => verifyWorkbookContent({ contentType: 'application/json', data: Buffer.from('{"error":"unauthorized"}\n') }), /structured text/u)
+    assert.throws(() => verifyWorkbookContent({ contentType: 'text/csv', data: Buffer.from('{"error":"unauthorized"}\n') }), /structured text/u)
+    assert.throws(() => verifyWorkbookContent({ contentType: 'application/xml', data: Buffer.from('<?xml version="1.0"?><error>denied</error>') }), /structured text/u)
+    assert.throws(() => verifyWorkbookContent({ contentType: 'text/plain', data: Buffer.from('Access denied\nPlease sign in\n') }), /plain text/u)
+
+    // verifyWorkbookText rejects empty, whitespace-only, and HTML responses while accepting tabular text.
+    assert.doesNotThrow(() => verifyWorkbookText('A1\tB1\n1\t2\n'))
+    assert.throws(() => verifyWorkbookText(''), /empty/u)
+    assert.throws(() => verifyWorkbookText('   \n\t  '), /empty/u)
+    assert.throws(
+      () => verifyWorkbookText('<!doctype html><html><title>Sign in</title></html>'),
+      error => error.message.startsWith(PAGE_ERROR_PREFIX) && /HTML page/u.test(error.message),
+    )
+  })
+
+  it('accepts ordinary CSV served as application/octet-stream, however few or ragged its rows', () => {
+    const octet = 'application/octet-stream'
+    const csvs = {
+      'two lines': 'date,amount\n2026-11-18,42.00\n',
+      'one column': 'name\nalice\nbob\n',
+      'a quoted multi-line cell': 'id,note\n1,"first line\nsecond line"\n2,plain\n',
+      'a short last row': 'a,b,c\n1,2,3\n4,5\n',
+      'a bracketed header': '[id],name\n1,alice\n',
+    }
+    for (const [label, text] of Object.entries(csvs)) {
+      const result = verifyWorkbookContent({ contentType: octet, data: Buffer.from(text) })
+      assert.equal(result.kind, 'text', label)
+      assert.equal(result.fileName, 'workbook.csv', label)
+    }
+    assert.equal(verifyWorkbookContent({ contentType: octet, data: zipEntries(['[Content_Types].xml', 'xl/workbook.xml']) }).fileName, 'workbook.xlsx')
+    assert.equal(verifyWorkbookContent({ contentType: octet, data: OLE2 }).fileName, 'workbook.xls')
+  })
+
+  it('accepts text served as text/plain only when it reads as a delimited table', () => {
+    const csv = verifyWorkbookContent({ contentType: 'text/plain', data: Buffer.from('date,amount\n2026-11-18,42.00\n2026-11-19,7.50\n') })
+    assert.equal(csv.fileName, 'workbook.csv')
+    assert.equal(csv.kind, 'text')
+    assert.throws(() => verifyWorkbookContent({ contentType: 'text/plain', data: Buffer.from('name\nalice\nbob\n') }), /plain text/u)
+    assert.equal(verifyWorkbookContent({ data: Buffer.from('Access denied\nPlease sign in\n') }).fileName, 'workbook.csv')
+  })
+
+  it('refuses text declared as HTML, JSON or XML unless it reads as a delimited table', () => {
+    const errorBodies = [
+      ['application/json', '"Session expired"'],
+      ['application/json; charset=utf-8', '{"error":"a"}\n{"error":"b"}\n'],
+      ['text/html', 'Access denied. Please sign in again.'],
+      ['application/xml', 'denied'],
+      ['text/xml', 'denied'],
+      ['application/problem+json', 'Unauthorized'],
+      ['application/xhtml+xml', 'Sign in'],
+    ]
+    for (const [contentType, text] of errorBodies) {
+      assert.throws(() => verifyWorkbookContent({ contentType, data: Buffer.from(text) }), error => {
+        assert.ok(error.message.startsWith(PAGE_ERROR_PREFIX), error.message)
+        assert.match(error.message, /Expected a workbook file/u)
+        assert.match(error.message, /workbook session may have expired or need a sign-in/u)
+        return true
+      }, contentType)
+    }
+    const table = Buffer.from('date,amount\n2026-11-18,42.00\n2026-11-19,7.50\n')
+    for (const contentType of ['text/html', 'application/json', 'text/xml', 'application/vnd.api+json']) {
+      assert.equal(verifyWorkbookContent({ contentType, data: table }).fileName, 'workbook.csv', contentType)
+    }
+  })
+
+  it('refuses HTML, empty and JSON error bodies without claiming a save or a page to re-read', () => {
+    const octet = 'application/octet-stream'
+    const refusals = [
+      () => verifyWorkbookContent({ contentType: octet, data: Buffer.alloc(0) }),
+      () => verifyWorkbookContent({ contentType: octet, data: Buffer.from(' \n\t\n') }),
+      () => verifyWorkbookContent({ contentType: octet, data: AMAZON_ERROR }),
+      () => verifyWorkbookContent({ contentType: octet, data: Buffer.from('{"error":{"code":"InvalidAuthenticationToken"}}') }),
+      () => verifyWorkbookContent({ contentType: octet, data: Buffer.from('[{"error":"unauthorized"}]') }),
+      () => verifyWorkbookContent({ contentType: octet, data: Buffer.from('<Error><Code>AccessDenied</Code></Error>') }),
+      () => verifyWorkbookText('<!doctype html><html><title>Sign in</title></html>'),
+      () => verifyWorkbookContent({ contentType: 'text/plain; charset=utf-8', data: Buffer.from('Access denied\nPlease sign in\n') }),
+    ]
+    for (const refuse of refusals) {
+      assert.throws(refuse, error => {
+        assert.ok(error.message.startsWith(PAGE_ERROR_PREFIX), error.message)
+        assert.match(error.message, /Expected workbook|Expected a workbook/u)
+        assert.match(error.message, /workbook session may have expired or need a sign-in/u)
+        assert.doesNotMatch(error.message, /Nothing was saved|page that lists it/u)
+        return true
+      })
+    }
   })
 })
