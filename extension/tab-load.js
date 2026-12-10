@@ -29,6 +29,15 @@ export const ERROR_PAGE_PREFIX = 'chrome-error://'
  * @param {{ url?: string } | undefined} tab - a chrome.tabs.Tab.
  * @returns {boolean}
  */
+/**
+ * Whether a tool reply reports Chrome's error document as a landed page. The
+ * reply shape is a tab-like object with `loaded: true` and the error URL, so the
+ * tabs-open, navigate, sequence, and history guards all share this one rule.
+ */
+export function replyReportsFailedLoad(reply) {
+  return reply?.loaded === true && typeof reply.url === 'string' && reply.url.startsWith(ERROR_PAGE_PREFIX)
+}
+
 export function isFailedPage(tab) {
   return typeof tab?.url === 'string' && tab.url.startsWith(ERROR_PAGE_PREFIX)
 }

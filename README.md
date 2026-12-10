@@ -41,6 +41,8 @@ You'll need **Chrome 116 or later** and **DeepSeek Harness Web**. [DeepSeek Harn
 3. **Copy the pairing details.** In signed-in DSH Web, open **Settings** > **Chrome browser** and copy the **DSH Web origin** and **Pairing code**. You can also open `/api/dsh-browser-extension/pairing` on the DSH Web origin.
 4. **Connect from Chrome.** Open **Settings** in the extension popup, enter the origin and code in **Connection**, and click **Save connection**. Return to the popup and click **Connect to DSH Web**. The popup shows **Connected to DSH Web** when pairing succeeds, and the connection runs in the background.
 
+After updating the plugin or extension, reload both: restart DSH Web and refresh its page, then reload the unpacked extension from `chrome://extensions`. Extension changes, such as the download Save As default, only take effect after that reload.
+
 ### Remote DSH Web
 
 The default local origin is `http://127.0.0.1:3080`. For remote DSH Web, use an HTTPS origin reachable from Chrome. DSH must trust that host, which you can configure with `--trusted-host <host>`. If you use a reverse proxy, preserve the original `Host` header and forward both `/api/dsh-browser-extension/` and `/dsh-browser-extension/` on that origin to DSH. [DSH deployment guide](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/public-deployments.md)
@@ -59,6 +61,7 @@ The included skill has examples for choosing the right tab and frame, watching c
 - In **Site access**, set a **Whitelist** or **Blacklist** for main tab URLs. The filter is off by default. `http://127.0.0.1:3080/` matches just that URL. `http://127.0.0.1:3080/*` covers all paths, queries, and fragments on that origin. A bare domain like `example.com` covers the domain and its subdomains on any port.
 - In **Note Mode**, turn on **Match saved notes by page context** to suggest matches after a layout change. Use **Reattach** in Page Notes to confirm or replace a target. The setting is off by default.
 - System **Clipboard** access is off by default. Acknowledge and enable it to let DSH read or replace the clipboard and paste with Ctrl+V. The paste tool can fall back to fast typing when clipboard access is off or the paste fails.
+- **Downloads** skips Chrome's Save As dialog by default, so `dsh_browser_download` saves straight to Chrome's download folder. Clear **Save downloads without asking where to put them** in the **Downloads** tab to have Chrome ask for every `dsh_browser_download` call, or pass `saveAs: true` for one call. The setting only governs `dsh_browser_download`; Chrome's own "Ask where to save each file before downloading" preference can still show the dialog.
 - **Unsafe downloads** is off by default. Acknowledge the risk and turn it on to let `dsh_browser_save_file` write without sandbox confinement when the DSH host has no usable sandbox backend. A working sandbox is always used when one is available.
 - In **Interaction timing**, adjust typing pauses, cursor movement, drag duration, and the spacing between sequence steps. Play previews to see how your settings feel before saving.
 

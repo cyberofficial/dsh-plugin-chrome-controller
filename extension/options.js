@@ -1,3 +1,4 @@
+import { applyDownloadDialogSetting, readSkipSaveDialogEnabled, saveDownloadDialogSetting } from './download-settings.js'
 import { DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, NOTE_CONTEXT_MATCHING_KEY, normalizeDshOrigin, parseDomainFilterEntries } from './origin.js'
 import './overlay.js'
 
@@ -183,6 +184,9 @@ const downloadsForm = document.querySelector('#downloads-form')
 const unsafeDownloadsAcknowledgeInput = document.querySelector('#unsafe-downloads-acknowledge')
 const unsafeDownloadsEnabledInput = document.querySelector('#unsafe-downloads-enabled')
 const downloadsStatusNode = document.querySelector('#downloads-status')
+const downloadDialogForm = document.querySelector('#download-dialog-form')
+const skipSaveAsDialogInput = document.querySelector('#skip-save-as-dialog')
+const downloadDialogStatusNode = document.querySelector('#download-dialog-status')
 const notesForm = document.querySelector('#notes-form')
 const noteContextMatching = document.querySelector('#note-context-matching')
 const noteSettingsStatus = document.querySelector('#note-settings-status')
@@ -787,6 +791,13 @@ async function initialize() {
     updateUnsafeDownloadsGate()
   }
   try {
+    // The shared reader and applier decide the default and the unreadable-storage
+    // fallback once, so the page cannot drift from the worker.
+    applyDownloadDialogSetting(skipSaveAsDialogInput, await readSkipSaveDialogEnabled(chrome.storage))
+  } catch {
+    applyDownloadDialogSetting(skipSaveAsDialogInput, true)
+  }
+  try {
     const notes = await chrome.storage.local.get(NOTE_CONTEXT_MATCHING_KEY)
     noteContextMatching.checked = notes[NOTE_CONTEXT_MATCHING_KEY] === true
   } catch {
@@ -846,6 +857,21 @@ function updateUnsafeDownloadsGate() {
 }
 
 unsafeDownloadsAcknowledgeInput.addEventListener('change', updateUnsafeDownloadsGate)
+
+downloadDialogForm.addEventListener('submit', async event => {
+  event.preventDefault()
+  const skipSaveDialog = skipSaveAsDialogInput.checked
+  try {
+    await saveDownloadDialogSetting(chrome.storage, skipSaveDialog)
+    downloadDialogStatusNode.textContent = skipSaveDialog
+      ? 'Downloads save without the Save As dialog.'
+      : 'Chrome will ask where to save each download.'
+    downloadDialogStatusNode.dataset.error = 'false'
+  } catch (error) {
+    downloadDialogStatusNode.textContent = error instanceof Error ? error.message : String(error)
+    downloadDialogStatusNode.dataset.error = 'true'
+  }
+})
 
 downloadsForm.addEventListener('submit', async event => {
   event.preventDefault()

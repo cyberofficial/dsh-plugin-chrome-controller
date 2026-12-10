@@ -4,7 +4,8 @@ import { clampPoiPoint, normalizePoiArea, normalizePoiText, selectPoiPoint } fro
 import { normalizeText, selectElementTarget, validateTargetDeclaration } from './element-target.js'
 import { SENSITIVE_QUERY_KEY, elideDataUrl, sanitizeEvaluationValue } from './evaluation-sanitize.js'
 import { PAGE_ERROR_PREFIX } from './page-content.js'
-import { NAVIGATION_TIMEOUT_MS, TABS_OPEN_TIMEOUT_MS, isCommittedPage, isFailedPage } from './tab-load.js'
+import { readSkipSaveDialogEnabled } from './download-settings.js'
+import { NAVIGATION_TIMEOUT_MS, TABS_OPEN_TIMEOUT_MS, isCommittedPage, isFailedPage, replyReportsFailedLoad } from './tab-load.js'
 
 const AUTHORIZE_PATH = '/dsh-browser-extension/authorize'
 const CONNECT_PATH = '/dsh-browser-extension/connect'
@@ -2553,6 +2554,47 @@ async function executeBrowserOperationNow(method, params, signal) {
     dispatchBrowserOperation(method, params, guardedSignal, policy), method === 'tabs.close')
 }
 
+/** Whether a sequence step navigates the tab, so its reply carries a load state. */
+const SEQUENCE_NAVIGATION_METHODS = new Set(['page.navigate', 'page.back', 'page.forward', 'page.reload'])
+
+
+/**
+ * Run one normalized sequence in order. A step that throws, or a navigation step
+ * that reports Chrome's error page as loaded, stops the sequence there; later
+ * steps never run against the failed page.
+ */
+async function runPageSequence(sequence, signal) {
+  const results = []
+  for (let index = 0; index < sequence.steps.length; index++) {
+    const step = sequence.steps[index]
+    try {
+      signal?.throwIfAborted()
+      if (index > 0 && sequence.interActionDelayMs > 0) {
+        await delay(sequence.interActionDelayMs, signal ?? new AbortController().signal)
+      }
+      signal?.throwIfAborted()
+      const result = await executeBrowserOperationNow(step.method, step.params, signal)
+      // A navigation step that lands on Chrome's error document has not landed.
+      // Stop the sequence here instead of reporting the error page as the result.
+      if (SEQUENCE_NAVIGATION_METHODS.has(step.method) && replyReportsFailedLoad(result)) {
+        throw new Error('Chrome showed its error page instead of loading the requested URL')
+      }
+      results.push({ index: index + 1, action: step.action, result })
+    } catch (error) {
+      if (signal?.aborted) throw error
+      return {
+        ok: false,
+        completedSteps: results.length,
+        failedStep: index + 1,
+        failedAction: step.action,
+        error: error instanceof Error ? error.message : String(error),
+        results,
+      }
+    }
+  }
+  return { ok: true, completedSteps: results.length, results }
+}
+
 async function dispatchBrowserOperation(method, params, signal, policy) {
   switch (method) {
     case 'page.formReviewPrepare':
@@ -2560,31 +2602,7 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
       return runFormReview(method, params, signal, policy)
     case 'page.sequence': {
       const settings = await getBehaviorSettings()
-      const sequence = normalizeSequenceCommand(params, settings.sequenceDelayMs)
-      const results = []
-      for (let index = 0; index < sequence.steps.length; index++) {
-        const step = sequence.steps[index]
-        try {
-          signal?.throwIfAborted()
-          if (index > 0 && sequence.interActionDelayMs > 0) {
-            await delay(sequence.interActionDelayMs, signal ?? new AbortController().signal)
-          }
-          signal?.throwIfAborted()
-          const result = await executeBrowserOperationNow(step.method, step.params, signal)
-          results.push({ index: index + 1, action: step.action, result })
-        } catch (error) {
-          if (signal?.aborted) throw error
-          return {
-            ok: false,
-            completedSteps: results.length,
-            failedStep: index + 1,
-            failedAction: step.action,
-            error: error instanceof Error ? error.message : String(error),
-            results,
-          }
-        }
-      }
-      return { ok: true, completedSteps: results.length, results }
+      return runPageSequence(normalizeSequenceCommand(params, settings.sequenceDelayMs), signal)
     }
     case 'page.networkCapture':
       return captureNetwork(params, signal)
@@ -10637,11 +10655,28 @@ async function fetchFileAsBase64(url, maxBytes, via, redirect = 'follow') {
   }
 }
 
+/**
+ * Whether Chrome should skip its Save As dialog for a download. On by default:
+ * downloads land in Chrome's download folder without a prompt. The extension
+ * Settings Downloads panel can turn it off, and an explicit saveAs on one call
+ * still wins over this setting.
+ */
+async function skipDownloadSaveDialog() {
+  // The shared reader decides the unreadable-storage fallback once, for both the
+  // worker and the Settings page.
+  return readSkipSaveDialogEnabled(chrome.storage)
+}
+
 async function startDownload(params) {
   const url = httpUrl(params.url)
   const parsedUrl = new URL(url)
   if (parsedUrl.username || parsedUrl.password) throw new Error('Download URLs cannot contain embedded credentials')
-  const options = { url, saveAs: params.saveAs !== false }
+  if (params.saveAs !== undefined && typeof params.saveAs !== 'boolean') throw new Error('saveAs must be a boolean')
+  // An explicit saveAs wins; otherwise the Downloads setting decides, and it
+  // skips the dialog by default.
+  const skipSaveDialog = await skipDownloadSaveDialog()
+  const saveAs = params.saveAs === true ? true : params.saveAs === false ? false : !skipSaveDialog
+  const options = { url, saveAs }
   if (params.filename !== undefined) {
     if (typeof params.filename !== 'string' || params.filename.trim() === ''
       || params.filename.length > 255 || /[\\/:*?"<>|]/u.test(params.filename)
