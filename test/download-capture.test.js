@@ -461,7 +461,8 @@ const CAPTURE_FUNCTION_NAMES = [
   'readCaptureCleanups', 'writeCaptureCleanups', 'armCaptureCleanupAlarm', 'ensureCaptureCleanupAlarm',
   'withCaptureCleanups', 'recordCaptureCleanup', 'persistCaptureDownloadEntry', 'settleCaptureCleanup', 'expireCaptureCleanups',
   'resumeChromeDownload', 'chromeDownloadBytes', 'closeCaptureDownloadTab', 'recordCaptureDownloadCandidate', 'createCaptureDownloadState',
-  'confirmCaptureDownloads', 'confirmCaptureTab', 'claimCaptureDownload', 'claimProvenPageBlobDownloads', 'settleCaptureDownloads',
+  'confirmCaptureDownloads', 'confirmCaptureTab', 'claimCaptureDownload', 'claimProvenPageBlobDownloads',
+  'isPageBlobKey', 'pageBlobPendingItems', 'hasPendingPageBlob', 'settleCaptureDownloads',
   'markAmbiguousCaptureDownloads', 'holdCaptureDownloads', 'finishCaptureDownload',
   'loadCaptureDownloadResponseBody', 'armCaptureDownloadSources', 'disarmCaptureDownloadSources',
   'collectCaptureDownloadBlobs', 'collectCaptureDownloadBlob', 'collectCaptureDownloadResponse', 'readCaptureDownloadResponseBytes', 'collectCaptureDownloadTabs',
@@ -1227,6 +1228,61 @@ describe('capture download orchestration', () => {
     const settled = await environment.api.finishCaptureDownload({ captureId: result.captureId, saved: true, bytes: bytes.length })
     assert.deepEqual(environment.calls.erased, [100])
     assert.deepEqual(settled, { settled: true, saved: true, removed: 1, leftInDownloads: 0 })
+  })
+
+  it('leaves an unproven deferred blob download running', async () => {
+    // An announced blob whose Chrome naming fails accept is deferred, but only
+    // the identity proof may own it. Without a page-blob record for its URL it
+    // stays untouched: never paused, never counted as owned.
+    const chosenUrl = 'blob:https://example.com/proven-chosen'
+    const deferredUrl = 'blob:https://example.com/no-page-record'
+    const bytes = Buffer.from('%PDF-1.7 proven chosen')
+    const environment = createCaptureEnvironment({
+      click: env => {
+        env.blobs = [{ url: chosenUrl, type: 'application/pdf', size: bytes.length, at: Date.now() }]
+        env.anchors = [{ href: chosenUrl, download: 'chosen.pdf', at: Date.now() }]
+        env.tabDownload({ id: 120, url: deferredUrl, mime: '' })
+      },
+    })
+    environment.blobPayload = () => ({
+      via: 'page',
+      finalUrl: chosenUrl,
+      contentType: 'application/pdf',
+      contentDisposition: '',
+      bytes: bytes.length,
+      base64: bytes.toString('base64'),
+    })
+    const result = await environment.api.captureDownload({
+      tabId: 7, selector: '#download', accept: ['.pdf'], timeoutMs: 800,
+    })
+    assert.equal(result.via, 'blob-anchor')
+    assert.deepEqual(environment.calls.paused, [])
+    assert.equal(result.captureId, undefined, 'the deferred copy is unproven, so nothing is owned')
+    assert.deepEqual(environment.calls.erased, [])
+  })
+
+  it('treats a deferred same-URL download as ambiguity for the owned copy', async () => {
+    // Two announced downloads of one blob URL: one accepted and owned, one
+    // rejected and deferred. While the deferred copy is unproven, the owned one
+    // could be another file, so settlement must not erase it (safety rule).
+    const blobUrl = 'blob:https://example.com/ambiguous-pair'
+    const bytes = Buffer.from('%PDF-1.7 ambiguous pair')
+    const environment = createCaptureEnvironment({
+      click: env => {
+        env.tabDownload({ id: 130, url: blobUrl, mime: 'application/pdf', filename: 'chosen.pdf', fileSize: bytes.length })
+        env.tabDownload({ id: 131, url: blobUrl, mime: '' })
+      },
+    })
+    environment.downloadSizes = { 130: bytes.length }
+    const result = await environment.api.captureDownload({
+      tabId: 7, selector: '#download', accept: ['.pdf'], timeoutMs: 800,
+    })
+    assert.equal(result.via, 'download')
+    assert.equal(typeof result.captureId, 'string')
+    const settled = await environment.api.finishCaptureDownload({ captureId: result.captureId, saved: true, bytes: bytes.length })
+    assert.deepEqual(environment.calls.erased, [])
+    assert.deepEqual(environment.calls.resumed, [130])
+    assert.deepEqual(settled, { settled: true, saved: true, removed: 0, leftInDownloads: 1 })
   })
 
   it('matches a redirected download by its final blob URL', async () => {

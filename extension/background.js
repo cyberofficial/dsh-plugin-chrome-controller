@@ -9180,18 +9180,32 @@ function confirmCaptureDownloads(state) {
  * type or extension the accept list would reject. Otherwise a proven duplicate
  * would silently keep running and never be reported.
  */
-function claimProvenPageBlobDownloads(state, chosen) {
-  if (state.unconfirmedDownloads.size === 0 && state.blobClaimCandidates.size === 0) return
-  const chosenBytes = typeof chosen?.base64 === 'string' ? chosen.base64 : undefined
-  if (chosenBytes === undefined) return
-  const pending = [
+/** Whether one value is a blob: URL the page-blob proof could match. */
+function isPageBlobKey(key) {
+  return typeof key === 'string' && /^blob:/iu.test(key)
+}
+
+/** Every download still waiting for the page-blob identity proof. */
+function pageBlobPendingItems(state) {
+  return [
     ...[...state.unconfirmedDownloads].map(([id, item]) => ({ id, item, deferred: false })),
     ...[...state.blobClaimCandidates].map(([id, item]) => ({ id, item, deferred: true })),
   ]
-  for (const { id, item, deferred } of pending) {
-    const keys = [item.url, item.finalUrl]
-      .map(captureClaimKey)
-      .filter(value => value !== undefined && /^blob:/iu.test(value))
+}
+
+/** Whether the post-choice proof can run and still has an item to check. */
+function hasPendingPageBlob(state, chosen) {
+  if (typeof chosen?.base64 !== 'string') return false
+  return pageBlobPendingItems(state).some(({ item }) =>
+    [item?.url, item?.finalUrl].map(captureClaimKey).some(isPageBlobKey))
+}
+function claimProvenPageBlobDownloads(state, chosen) {
+  const items = pageBlobPendingItems(state)
+  if (items.length === 0) return
+  const chosenBytes = typeof chosen?.base64 === 'string' ? chosen.base64 : undefined
+  if (chosenBytes === undefined) return
+  for (const { id, item, deferred } of items) {
+    const keys = [item.url, item.finalUrl].map(captureClaimKey).filter(isPageBlobKey)
     if (keys.length === 0) continue
     const proven = keys.some(key => state.candidates.some(candidate =>
       candidate.via === 'blob-anchor'
@@ -9199,14 +9213,13 @@ function claimProvenPageBlobDownloads(state, chosen) {
       && typeof candidate?.base64 === 'string'
       && candidate.base64 === chosenBytes))
     if (!proven) continue
-    if (deferred) {
-      state.blobClaimCandidates.delete(id)
+    if (deferred) state.blobClaimCandidates.delete(id)
+    else state.unconfirmedDownloads.delete(id)
+    claimCaptureDownload(state, item, { candidate: false, enforceAccept: false })
+    if (deferred && state.ownedDownloads.has(id)) {
       // The copy is no longer "left to Chrome": it is the saved file's duplicate.
       state.rejectedDownloads = Math.max(0, state.rejectedDownloads - 1)
-    } else {
-      state.unconfirmedDownloads.delete(id)
     }
-    claimCaptureDownload(state, item, { candidate: false, enforceAccept: false })
   }
 }
 
@@ -9248,8 +9261,7 @@ function claimCaptureDownload(state, item, { candidate = true, enforceAccept = t
     // extension the accept list rejects. Keep it for the post-choice identity
     // proof instead of dropping the duplicate here, where it would never be
     // paused, erased, or reported.
-    const key = captureClaimKey(url)
-    if (key !== undefined && /^blob:/iu.test(key) && state.blobClaimCandidates.size < MAX_CAPTURE_DOWNLOAD_CANDIDATES) {
+    if (isPageBlobKey(captureClaimKey(url)) && state.blobClaimCandidates.size < MAX_CAPTURE_DOWNLOAD_CANDIDATES) {
       state.blobClaimCandidates.set(item.id, item)
     }
     return
@@ -9593,7 +9605,7 @@ async function settleCaptureCleanup(captureId, savedBytes, { saved }) {
  */
 function markAmbiguousCaptureDownloads(state) {
   const unowned = new Set()
-  for (const item of [...state.unconfirmedDownloads.values(), ...state.blobClaimCandidates.values()]) {
+  for (const { item } of pageBlobPendingItems(state)) {
     for (const value of [item?.url, item?.finalUrl]) {
       const key = captureClaimKey(value)
       if (key !== undefined) unowned.add(key)
@@ -9872,24 +9884,15 @@ async function captureDownload(params, signal) {
         }
         if (chosen !== undefined) {
           result = chosen
+          // Resolve a pending page-blob duplicate before deciding to end the
+          // capture: an owned download (or an already matched size) must not
+          // short-circuit the only proof that can adopt a deferred one.
+          if (hasPendingPageBlob(state, chosen)) {
+            await collectCaptureDownloadBlobs(state, { blobsOnly: true })
+            claimProvenPageBlobDownloads(state, chosen)
+          }
           const claimed = state.ownedDownloads.size > ownedAtChoice || captureOwnsChosenBytes(state, chosen)
           if (!claimed && Date.now() < tailUntil) {
-            // A page can fetch the chosen bytes and download them through a blob
-            // after the file was chosen, when the collect pass no longer runs.
-            // Only a blob: download can be proven, so read the spy's blob
-            // records only while one is unconfirmed (or deferred by the accept
-            // list) and the chosen bytes are known; tabs, responses, and bodies
-            // are never re-read here.
-            const pendingBlob = typeof chosen?.base64 === 'string'
-              && [...state.unconfirmedDownloads.values(), ...state.blobClaimCandidates.values()]
-                .some(item => [item?.url, item?.finalUrl].some(value => {
-                  const key = captureClaimKey(value)
-                  return key !== undefined && /^blob:/iu.test(key)
-                }))
-            if (pendingBlob) {
-              await collectCaptureDownloadBlobs(state, { blobsOnly: true })
-              claimProvenPageBlobDownloads(state, chosen)
-            }
             await delay(CAPTURE_DOWNLOAD_POLL_MS, signal ?? new AbortController().signal)
             continue
           }
