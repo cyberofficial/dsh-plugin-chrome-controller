@@ -877,8 +877,8 @@ describe('frame wiring and contract', () => {
 
   it('agrees on the Chrome 125 minimum across the manifest and docs, with no runtime version gate', () => {
     assert.equal(manifest.minimum_chrome_version, '125')
-    assert.equal(packageJson.version, '0.1.114')
-    assert.equal(manifest.version, '0.1.114')
+    assert.match(packageJson.version, /^\d+\.\d+\.\d+$/u)
+    assert.equal(packageJson.version, manifest.version, 'the plugin and extension ship the same version')
     assert.match(readme, /Chrome 125 or later/u)
     assert.match(skill, /Chrome 125 or later/u)
     assert.doesNotMatch(wiringSource, /supportsChildDebuggerSessions|chromeMajorVersion|CHILD_SESSION_MIN_CHROME/u)
