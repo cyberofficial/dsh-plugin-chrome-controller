@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "DeepSeek Harness Browser",
-  "version": "0.1.113",
+  "version": "0.1.114",
   "description": "Pair Chrome with DeepSeek Harness for browser control.",
-  "minimum_chrome_version": "116",
+  "minimum_chrome_version": "125",
   "permissions": [
     "activeTab",
     "alarms",

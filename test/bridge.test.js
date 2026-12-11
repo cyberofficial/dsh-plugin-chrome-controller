@@ -397,7 +397,7 @@ it('takes explicit prompt text from the user and leaves ambiguous answers open',
 async function browserWorkerSource() {
   const source = await readFile(new URL('../extension/background.js', import.meta.url), 'utf8')
   return source.slice(0, source.indexOf('chrome.runtime.onInstalled.addListener'))
-    .replace(/^import .*\r?$/gmu, '')
+    .replace(/^import\s[\s\S]*?from\s+'[^']+'\r?\n/gmu, '')
 }
 
 describe('extension site access rules', () => {

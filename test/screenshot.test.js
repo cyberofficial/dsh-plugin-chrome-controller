@@ -159,3 +159,53 @@ describe('extension readScreenshotViewport', () => {
     assert.deepEqual(await readViewport({ tabId: 7 }), { width: 2130, height: 1263, devicePixelRatio: 1.25 })
   })
 })
+
+// Issue #36: the click tool description promised ratios for "the image you
+// received", but the note computes them for the stored attachment and DSH can
+// resize that attachment before the model sees it. Pin the wording in all the
+// places that describe the conversion, so the click description, the screenshot
+// description, and the skill cannot drift back into that contradiction.
+const indexSource = await readFile(new URL('../lib/index.js', import.meta.url), 'utf8')
+const skillSource = await readFile(new URL('../skills/chrome-browser/SKILL.md', import.meta.url), 'utf8')
+
+describe('stored-image coordinate wording', () => {
+  function toolDescription(name) {
+    const start = indexSource.indexOf("name: '" + name + "',")
+    assert.ok(start >= 0, name + ' is defined in lib/index.js')
+    const match = /description: '([^']*)'/u.exec(indexSource.slice(start))
+    assert.ok(match, name + ' has a single-quoted description')
+    return match[1]
+  }
+
+  function skillLine(marker) {
+    const line = skillSource.split(/\r?\n/u).find(candidate => candidate.includes(marker))
+    assert.ok(line !== undefined, marker + ' is documented in SKILL.md')
+    return line
+  }
+
+  it('names the stored image and the resize formula in the click description', () => {
+    const description = toolDescription('dsh_browser_click')
+    assert.match(description, /for the stored image it names/u)
+    assert.match(description, /formula in that text if the image you received differs in size/u)
+    assert.doesNotMatch(description, /for the image you received/u)
+  })
+
+  it('names the stored image and the resize formula in the screenshot description', () => {
+    const description = toolDescription('dsh_browser_screenshot')
+    assert.match(description, /coordinates on that stored image/u)
+    assert.match(description, /formula to use when the image you received differs in size/u)
+  })
+
+  it('says the same thing in both skill rows', () => {
+    assert.match(skillLine('| `dsh_browser_screenshot` |'), /stored image's size/u)
+    assert.match(skillLine('| `dsh_browser_screenshot` |'), /another size \(an image can be resized before you receive it\)/u)
+    assert.match(skillLine('- `dsh_browser_click` takes'), /stored-image ratios and the resize formula/u)
+  })
+
+  it('keeps the scale note itself honest about which image holds the stated ratios', () => {
+    const note = screenshotScaleNote({ viewport: { width: 1022, height: 1252 }, image: { width: 1850, height: 2266 } })
+    assert.match(note, /^This image is 1850×2266 px/u)
+    assert.match(note, /\(DSH may resize the image before you see it\)/u)
+    assert.match(note, /If the image you see is not 1850×2266 px, use CSS x = image x × 1022 \/ image width/u)
+  })
+})

@@ -464,7 +464,7 @@ const CAPTURE_FUNCTION_NAMES = [
   'confirmCaptureDownloads', 'confirmCaptureTab', 'claimCaptureDownload', 'claimProvenPageBlobDownloads',
   'isPageBlobKey', 'pageBlobPendingItems', 'hasPendingPageBlob', 'settleCaptureDownloads',
   'markAmbiguousCaptureDownloads', 'holdCaptureDownloads', 'finishCaptureDownload',
-  'loadCaptureDownloadResponseBody', 'armCaptureDownloadSources', 'disarmCaptureDownloadSources',
+  'loadCaptureDownloadResponseBody', 'armCaptureDownloadSources', 'disarmCaptureDownloadSources', 'captureOwnsDomain',
   'collectCaptureDownloadBlobs', 'collectCaptureDownloadBlob', 'collectCaptureDownloadResponse', 'readCaptureDownloadResponseBytes', 'collectCaptureDownloadTabs',
   'collectCaptureDownloadCandidates', 'chooseCapturedDownload',
   'capturedDownloadResult', 'captureDownload', 'unsafeDownloadsAllowed', 'withUnsafeDownloads',
@@ -476,7 +476,7 @@ const CAPTURE_FUNCTION_NAMES = [
 // change how often the loop looks, not what it decides.
 const SHIPPED_CAPTURE_CONSTANTS = [
   'DEFAULT_CAPTURE_DOWNLOAD_TIMEOUT_MS', 'MAX_CAPTURE_DOWNLOAD_TIMEOUT_MS', 'CAPTURE_DOWNLOAD_POLL_MS',
-  'CAPTURE_DOWNLOAD_SPY_READ_MS',
+  'CAPTURE_DOWNLOAD_SPY_READ_MS', 'MAX_NETWORK_BODY_CHARS',
   'MAX_CAPTURE_DOWNLOAD_CANDIDATES', 'MAX_CAPTURE_DOWNLOAD_RESPONSE_BODIES', 'MAX_CAPTURE_DOWNLOAD_NETWORK_BYTES',
   'MAX_CAPTURE_DOWNLOAD_ALSO', 'MAX_FETCH_FILE_BYTES', 'CAPTURE_DOWNLOAD_CLEANUP_WAIT_MS', 'CAPTURE_DOWNLOAD_TAIL_MS',
   'CAPTURE_CLEANUP_KEY', 'CAPTURE_CLEANUP_ALARM', 'UNSAFE_DOWNLOADS_SETTINGS_KEY',
@@ -503,7 +503,7 @@ function extractCaptureFunction(name) {
 }
 
 /** Evaluate the capture orchestration with injected Chrome stubs. */
-function loadCaptureDownload({ chrome, debuggerCommand, runInFrame, dispatchClick, byteBudget, spyReadMs }) {
+function loadCaptureDownload({ chrome, debuggerCommand, runInFrame, dispatchClick, byteBudget, spyReadMs, captureSessions }) {
   const constants = (byteBudget === undefined
     ? CAPTURE_CONSTANTS
     // A tiny budget, so a budget test does not have to move 20 MiB around.
@@ -520,7 +520,8 @@ function loadCaptureDownload({ chrome, debuggerCommand, runInFrame, dispatchClic
   return new Function(
     'chrome', 'withDebugger', 'requireTabId', 'requireClickTarget', 'resolveClickPoint',
     'visualCursorMove', 'dispatchClickAt', 'runInFrame', 'isRecord', 'delay', 'debuggerCommand',
-    'matchesAccept', 'selectDownloadCandidate', 'requireAcceptList', 'fetchFileAsBase64', 'CAPTURE_MIME_POLICY', body,
+    'matchesAccept', 'selectDownloadCandidate', 'requireAcceptList', 'fetchFileAsBase64', 'CAPTURE_MIME_POLICY',
+    'captureSessions', body,
   )(
     chrome,
     async (_tabId, operation) => operation({ tabId: 7 }),
@@ -539,13 +540,14 @@ function loadCaptureDownload({ chrome, debuggerCommand, runInFrame, dispatchClic
     // The real injection is never run here: runInFrame recognizes this marker name.
     async function fetchFileAsBase64() { return undefined },
     CAPTURE_MIME_POLICY,
+    captureSessions ?? new Map(),
   )
 }
 
 /** A fake chrome namespace plus the scripting and CDP stubs the capture calls. */
 function createCaptureEnvironment({ click = () => {}, tab = { id: 7, url: 'https://example.com/page' }, byteBudget, spyReadMs } = {}) {
   const listeners = { downloads: new Set(), tabs: new Set(), tabUpdates: new Set(), debugger: new Set() }
-  const calls = { cancelled: [], erased: [], paused: [], resumed: [], removedFiles: [], removedTabs: [], commands: [], responseBodies: [] }
+  const calls = { cancelled: [], erased: [], paused: [], resumed: [], removedFiles: [], removedTabs: [], commands: [], commandParams: [], responseBodies: [] }
   const openedTabs = new Map()
   const environment = {
     calls,
@@ -561,6 +563,9 @@ function createCaptureEnvironment({ click = () => {}, tab = { id: 7, url: 'https
   environment.session = session
   environment.local = local
   environment.alarms = alarms
+  // The service worker's per-tab started-capture registry. A capture download
+  // must not disable the Network domain a started capture owns.
+  environment.captureSessions = new Map()
   // The cleanup store is chrome.storage.local: it must survive a browser
   // restart and an extension reload, which clear session storage and alarms.
   const makeStore = map => ({
@@ -648,8 +653,9 @@ function createCaptureEnvironment({ click = () => {}, tab = { id: 7, url: 'https
       },
     },
   }
-  const debuggerCommand = async (_target, method) => {
+  const debuggerCommand = async (_target, method, params) => {
     calls.commands.push(method)
+    calls.commandParams.push({ method, params })
     if (method === 'Network.getResponseBody') {
       const body = calls.responseBodies.shift()
       if (body === undefined) throw new Error('No response body retained')
@@ -700,12 +706,33 @@ function createCaptureEnvironment({ click = () => {}, tab = { id: 7, url: 'https
     runInFrame,
     byteBudget: environment.byteBudget,
     spyReadMs,
+    captureSessions: environment.captureSessions,
     dispatchClick: async () => { await click(environment) },
   })
   return environment
 }
 
 describe('capture download orchestration', () => {
+  it('keeps the Network domain enabled when a started capture owns it', async () => {
+    const environment = createCaptureEnvironment()
+    environment.captureSessions.set(7, { network: { armed: true } })
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 20 })
+    assert.equal(result.captured, false)
+    assert.ok(!environment.calls.commands.includes('Network.disable'), 'the started capture keeps the domain')
+    const enable = environment.calls.commandParams.find(call => call.method === 'Network.enable')
+    assert.ok(enable, 'the download capture still arms its own network listener')
+    assert.equal(enable.params.maxPostDataSize, 20_000, 'the started capture post-data setting survives the merge')
+  })
+
+  it('disables the Network domain after a download capture when no started capture owns it', async () => {
+    const environment = createCaptureEnvironment()
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 20 })
+    assert.equal(result.captured, false)
+    assert.ok(environment.calls.commands.includes('Network.disable'))
+    const enable = environment.calls.commandParams.find(call => call.method === 'Network.enable')
+    assert.equal(enable.params.maxPostDataSize, undefined)
+  })
+
   it('pauses a download the clicked tab started and erases it only after the save is confirmed', async () => {
     const environment = createCaptureEnvironment({
       click: env => env.tabDownload({
