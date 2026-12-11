@@ -733,6 +733,24 @@ describe('capture download orchestration', () => {
     assert.equal(enable.params.maxPostDataSize, undefined)
   })
 
+  it('suppresses Chrome Save As for the clicked page and restores the normal behavior', async () => {
+    const environment = createCaptureEnvironment()
+    const result = await environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 20 })
+    assert.equal(result.captured, false)
+    const behavior = environment.calls.commandParams.filter(call => call.method === 'Page.setDownloadBehavior')
+    assert.deepEqual(behavior.map(call => call.params.behavior), ['allow', 'default'])
+  })
+
+  it('restores Chrome Save As behavior when the click throws', async () => {
+    const environment = createCaptureEnvironment({ click: () => { throw new Error('click blocked') } })
+    await assert.rejects(
+      environment.api.captureDownload({ tabId: 7, selector: '#download', timeoutMs: 20 }),
+      /click blocked/u,
+    )
+    const behavior = environment.calls.commandParams.filter(call => call.method === 'Page.setDownloadBehavior')
+    assert.deepEqual(behavior.map(call => call.params.behavior), ['allow', 'default'])
+  })
+
   it('pauses a download the clicked tab started and erases it only after the save is confirmed', async () => {
     const environment = createCaptureEnvironment({
       click: env => env.tabDownload({

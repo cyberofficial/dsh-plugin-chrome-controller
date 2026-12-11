@@ -826,9 +826,15 @@ describe('capture lifecycle wiring', () => {
     const arm = extractFunction('armCaptureDownloadSources')
     assert.match(arm, /captureOwnsDomain\(state\.tabId, 'network'\)/u)
     assert.match(arm, /maxPostDataSize: MAX_NETWORK_BODY_CHARS/u)
+    assert.match(arm, /'Page\.setDownloadBehavior', \{ behavior: 'allow' \}/u)
     const disarm = extractFunction('disarmCaptureDownloadSources')
     assert.match(disarm, /if \(!captureOwnsDomain\(state\.tabId, 'network'\)\) \{/u)
     assert.match(disarm, /await debuggerCommand\(state\.target, 'Network\.disable'\)/u)
+    assert.match(disarm, /'Page\.setDownloadBehavior', \{ behavior: 'default' \}/u)
+    assert.ok(
+      disarm.indexOf('state.downloadBehaviorArmed') < disarm.indexOf("'Network.disable'"),
+      'the download behavior is restored before the network domain is released',
+    )
     assert.ok(
       disarm.indexOf('captureOwnsDomain(state.tabId') < disarm.indexOf("'Network.disable'"),
       'the ownership check comes before the disable',

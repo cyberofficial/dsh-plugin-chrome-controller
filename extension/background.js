@@ -10373,6 +10373,17 @@ async function armCaptureDownloadSources(state, target) {
     ...(captureArmed ? { maxPostDataSize: MAX_NETWORK_BODY_CHARS } : {}),
   })
   await debuggerCommand(target, 'Page.enable')
+  // A page-initiated download would otherwise honour Chrome's own "Ask where
+  // to save each file" preference and block on a native Save As dialog, so the
+  // click would produce no download for the capture to claim. Suppress that
+  // dialog for this tab while armed and restore the normal behaviour in disarm.
+  try {
+    await debuggerCommand(target, 'Page.setDownloadBehavior', { behavior: 'allow' })
+    state.downloadBehaviorArmed = true
+  } catch {
+    // Older or locked-down Chrome may not expose the deprecated Page method;
+    // the capture still works when Chrome does not prompt.
+  }
 }
 
 /**
@@ -10395,6 +10406,10 @@ async function disarmCaptureDownloadSources(state) {
     try { await runInFrame(state.tabId, 0, uninstallCaptureDownloadSpy, [], 'MAIN') } catch {}
   }
   if (state.pendingPauses.size > 0) await Promise.allSettled([...state.pendingPauses])
+  if (state.downloadBehaviorArmed) {
+    state.downloadBehaviorArmed = false
+    try { await debuggerCommand(state.target, 'Page.setDownloadBehavior', { behavior: 'default' }) } catch {}
+  }
   // A started network capture owns the domain now: disabling it here would
   // silently end that capture while its armed flag still reports it as active.
   if (!captureOwnsDomain(state.tabId, 'network')) {
