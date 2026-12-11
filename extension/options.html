@@ -56,7 +56,7 @@
 
           <section class="panel" id="domain-filter" role="tabpanel" aria-labelledby="tab-domain-filter" tabindex="0" hidden>
             <h2>Site access rules</h2>
-            <p class="panel-intro">Choose which main tab URLs DSH can open and operate on. Your own browsing and embedded frames are unaffected.</p>
+            <p class="panel-intro">Choose which main tab URLs DSH can open and operate on. Frame-scoped evaluate and upload also check the frame document's effective origin. Your own browsing and other embedded frames are unaffected.</p>
             <form id="domain-filter-form">
               <div class="settings-grid">
                 <div class="setting">
@@ -97,6 +97,18 @@
           </section>
 
           <section class="panel" id="downloads" role="tabpanel" aria-labelledby="tab-downloads" tabindex="0" hidden>
+            <h2>Save As dialog</h2>
+            <p class="panel-intro">Chrome normally asks where to save every download. Leave this on to have <code>dsh_browser_download</code> save straight to Chrome's download folder without the Save As dialog. Turn it off to have Chrome ask for each call, or pass <code>saveAs: true</code> for one call. This setting only governs <code>dsh_browser_download</code>; Chrome's own "Ask where to save each file before downloading" preference can still show the dialog.</p>
+            <form id="download-dialog-form" novalidate>
+              <div class="checks">
+                <label class="check"><input id="skip-save-as-dialog" type="checkbox" checked> Save downloads without asking where to put them</label>
+              </div>
+              <div class="actions">
+                <button type="submit" class="primary">Save download setting</button>
+                <p id="download-dialog-status" class="status" role="status" aria-live="polite"></p>
+              </div>
+            </form>
+
             <h2>Unsafe downloads</h2>
             <p class="notice warning">When enabled, dsh_browser_save_file can write a downloaded file without DSH sandbox confinement on a host where no sandbox backend is usable. Without the sandbox, a symlink or directory swapped during the save could redirect the write. The setting is off by default.</p>
             <form id="downloads-form" novalidate>

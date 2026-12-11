@@ -1,10 +1,37 @@
 import { CAPTURE_MIME_POLICY, matchesAccept, requireAcceptList, selectDownloadCandidate } from './download-capture.js'
+import {
+  ConsoleCaptureBuffer,
+  MAX_CAPTURE_CONSOLE_ENTRIES,
+  MAX_CAPTURE_REQUESTS,
+  NetworkCaptureBuffer,
+  applyNetworkEvent,
+  boundNetworkRecord,
+  buildConsoleEntry,
+  createNetworkRecord,
+  isConsoleCaptureEvent,
+  isNetworkCaptureEvent,
+} from './capture-buffer.js'
 import { DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, NOTE_CONTEXT_MATCHING_KEY, compileDomainFilter, normalizeDshOrigin } from './origin.js'
 import { clampPoiPoint, normalizePoiArea, normalizePoiText, selectPoiPoint } from './poi.js'
 import { normalizeText, selectElementTarget, validateTargetDeclaration } from './element-target.js'
 import { SENSITIVE_QUERY_KEY, elideDataUrl, sanitizeEvaluationValue } from './evaluation-sanitize.js'
 import { PAGE_ERROR_PREFIX } from './page-content.js'
-import { NAVIGATION_TIMEOUT_MS, TABS_OPEN_TIMEOUT_MS, isCommittedPage, isFailedPage } from './tab-load.js'
+import { readSkipSaveDialogEnabled } from './download-settings.js'
+import {
+  chooseFrameContext,
+  createFrameStamp,
+  frameAmbiguousError,
+  frameContextError,
+  frameNavigatedError,
+  frameProbeExpression,
+  frameProbeMatches,
+  frameSelectorCountExpression,
+  frameSelectorExpression,
+  frameStampAttribute,
+  frameStampPayload,
+  frameUnstampPayload,
+} from './frame-context.js'
+import { NAVIGATION_TIMEOUT_MS, TABS_OPEN_TIMEOUT_MS, isCommittedPage, isFailedPage, replyReportsFailedLoad } from './tab-load.js'
 
 const AUTHORIZE_PATH = '/dsh-browser-extension/authorize'
 const CONNECT_PATH = '/dsh-browser-extension/connect'
@@ -193,11 +220,40 @@ const tabOperationTails = new Map()
 const activeDebuggerTargets = new Map()
 const browserDialogs = new Map()
 const activeTabOperations = new Map()
+// Per-tab persistent capture buffers, created by dsh_browser_network or
+// dsh_browser_console action start. A buffer lives while the tab's debugger
+// session does: a detach, a tab close, a disconnect, or a service worker
+// restart discards it, and the read results report the retained index range so
+// a caller can tell a continued buffer from a fresh or reset one.
+const captureSessions = new Map()
+/** Event options for the buffer path: bodies are never stored, so redaction is always on. */
+const CAPTURE_BUFFER_EVENT_OPTIONS = {
+  includeSensitiveData: false,
+  redactUrl: redactNetworkUrl,
+  redactHeaders: redactNetworkHeaders,
+  // The window capture keeps the redactors' own limits; the buffer is long
+  // lived, so it stores smaller header maps and redirect chains.
+  maxHeaderEntries: 40,
+  maxHeaderChars: 200,
+  maxRedirects: 20,
+}
 const JAVASCRIPT_DIALOG_TYPES = new Set(['alert', 'confirm', 'prompt', 'beforeunload'])
 const MAX_DIALOG_MESSAGE_CHARS = 1_000
 const MAX_DIALOG_PROMPT_CHARS = 1_000
 const debuggerTargetsNeedingFreshCoordinates = new WeakSet()
 const dragTraceByTab = new Map()
+// Frame execution contexts resolved over the debugger. Flat child debugger
+// sessions (addressed by putting a sessionId on the debugger target) are used
+// for out-of-process frames; the minimum Chrome version supports them.
+const frameChildSessions = new Map() // tabId -> Map<sessionId, { contexts: Map<uniqueId, context>, enabled: boolean }>
+const frameChildSessionSupport = new Map() // tabId -> boolean
+const frameTabContexts = new Map() // tabId -> Map<uniqueId, context>
+const frameProbeWorlds = new Map() // tabId -> Map<session:frameId, isolatedWorldContextId>
+const FRAME_CONTEXT_SETTLE_MS = 150
+const FRAME_COMMAND_TIMEOUT_MS = 10_000
+const FRAME_OBJECT_GROUP = 'dsh-frame'
+// Bound one resolution's work when a page creates a large number of frames.
+const MAX_FRAME_PROBE_CONTEXTS = 500
 
 function normalizeBehaviorSettings(value) {
   const settings = { ...DEFAULT_BEHAVIOR_SETTINGS }
@@ -2553,6 +2609,47 @@ async function executeBrowserOperationNow(method, params, signal) {
     dispatchBrowserOperation(method, params, guardedSignal, policy), method === 'tabs.close')
 }
 
+/** Whether a sequence step navigates the tab, so its reply carries a load state. */
+const SEQUENCE_NAVIGATION_METHODS = new Set(['page.navigate', 'page.back', 'page.forward', 'page.reload'])
+
+
+/**
+ * Run one normalized sequence in order. A step that throws, or a navigation step
+ * that reports Chrome's error page as loaded, stops the sequence there; later
+ * steps never run against the failed page.
+ */
+async function runPageSequence(sequence, signal) {
+  const results = []
+  for (let index = 0; index < sequence.steps.length; index++) {
+    const step = sequence.steps[index]
+    try {
+      signal?.throwIfAborted()
+      if (index > 0 && sequence.interActionDelayMs > 0) {
+        await delay(sequence.interActionDelayMs, signal ?? new AbortController().signal)
+      }
+      signal?.throwIfAborted()
+      const result = await executeBrowserOperationNow(step.method, step.params, signal)
+      // A navigation step that lands on Chrome's error document has not landed.
+      // Stop the sequence here instead of reporting the error page as the result.
+      if (SEQUENCE_NAVIGATION_METHODS.has(step.method) && replyReportsFailedLoad(result)) {
+        throw new Error('Chrome showed its error page instead of loading the requested URL')
+      }
+      results.push({ index: index + 1, action: step.action, result })
+    } catch (error) {
+      if (signal?.aborted) throw error
+      return {
+        ok: false,
+        completedSteps: results.length,
+        failedStep: index + 1,
+        failedAction: step.action,
+        error: error instanceof Error ? error.message : String(error),
+        results,
+      }
+    }
+  }
+  return { ok: true, completedSteps: results.length, results }
+}
+
 async function dispatchBrowserOperation(method, params, signal, policy) {
   switch (method) {
     case 'page.formReviewPrepare':
@@ -2560,40 +2657,16 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
       return runFormReview(method, params, signal, policy)
     case 'page.sequence': {
       const settings = await getBehaviorSettings()
-      const sequence = normalizeSequenceCommand(params, settings.sequenceDelayMs)
-      const results = []
-      for (let index = 0; index < sequence.steps.length; index++) {
-        const step = sequence.steps[index]
-        try {
-          signal?.throwIfAborted()
-          if (index > 0 && sequence.interActionDelayMs > 0) {
-            await delay(sequence.interActionDelayMs, signal ?? new AbortController().signal)
-          }
-          signal?.throwIfAborted()
-          const result = await executeBrowserOperationNow(step.method, step.params, signal)
-          results.push({ index: index + 1, action: step.action, result })
-        } catch (error) {
-          if (signal?.aborted) throw error
-          return {
-            ok: false,
-            completedSteps: results.length,
-            failedStep: index + 1,
-            failedAction: step.action,
-            error: error instanceof Error ? error.message : String(error),
-            results,
-          }
-        }
-      }
-      return { ok: true, completedSteps: results.length, results }
+      return runPageSequence(normalizeSequenceCommand(params, settings.sequenceDelayMs), signal)
     }
     case 'page.networkCapture':
-      return captureNetwork(params, signal)
+      return captureNetworkCommand(params, signal)
     case 'page.captureDownload':
       return captureDownload(params, signal)
     case 'page.captureDownloadFinish':
       return finishCaptureDownload(params)
     case 'page.consoleCapture':
-      return captureConsole(params, signal)
+      return captureConsoleCommand(params, signal)
     case 'page.extract':
       return extractPage(params)
     case 'page.extractPaginatedTable':
@@ -2654,26 +2727,27 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         return { tabId, selector, selected: result }
       })
     }
-    case 'page.uploadFiles': {
+    case 'page.uploadFiles':
+    case 'page.frameUpload': {
       const tabId = requireTabId(params.tabId)
       const selector = requireCssSelector(params.selector)
+      const frameId = params.frameId === undefined ? undefined : requireFrameId(params.frameId)
       const paths = params.paths
       if (!Array.isArray(paths) || paths.length < 1 || paths.length > 10
         || paths.some(path => typeof path !== 'string' || path.length > 4_096
           || !(/^[A-Za-z]:[\\/]/u.test(path) || /^\\\\/u.test(path) || /^\//u.test(path)))) {
         throw new Error('paths must contain 1 to 10 absolute file paths')
       }
+      if (method === 'page.frameUpload' && frameId === undefined) {
+        throw new Error('A frameId from dsh_browser_frames is required for a frame upload')
+      }
+      if (frameId !== undefined) return uploadToFrameFileInput(tabId, frameId, selector, paths, policy)
       return withDebugger(tabId, async target => {
         const nodeId = await querySelectorNode(target, selector)
-        const metadata = await callNodeFunction(target, nodeId, 'function () { return { tag: this.tagName, type: this.type, multiple: this.multiple === true } }')
-        if (metadata?.tag !== 'INPUT' || metadata.type !== 'file') {
-          throw new Error('The selected element is not a file input')
-        }
-        if (paths.length > 1 && metadata.multiple !== true) {
-          throw new Error('The file input does not allow multiple files')
-        }
+        const metadata = await callNodeFunction(target, nodeId, FILE_INPUT_METADATA_FUNCTION)
+        requireAttachableFileInput(metadata, paths, 'The selected element')
         await debuggerCommand(target, 'DOM.setFileInputFiles', { nodeId, files: paths })
-        const files = await callNodeFunction(target, nodeId, 'function () { return Array.from(this.files || [], file => ({ name: file.name, size: file.size, type: file.type })) }')
+        const files = await callNodeFunction(target, nodeId, FILE_INPUT_FILES_FUNCTION)
         return { tabId, selector, selectedCount: Array.isArray(files) ? files.length : 0, files }
       })
     }
@@ -3437,7 +3511,8 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         }
       })
     }
-    case 'page.evaluate': {
+    case 'page.evaluate':
+    case 'page.frameEvaluate': {
       const tabId = requireTabId(params.tabId)
       if (typeof params.expression !== 'string' || params.expression.trim() === ''
         || params.expression.length > MAX_EVALUATION_CHARS) {
@@ -3451,8 +3526,11 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         : DEFAULT_EVALUATION_RESULT_CHARS
       if (params.frameId !== undefined) {
         const frameId = requireFrameId(params.frameId)
-        const payload = await evaluateInFrame(tabId, frameId, params.expression, maxChars)
-        return { tabId, frameId, ...payload }
+        const payload = await evaluateInFrame(tabId, frameId, params.expression, maxChars, timeoutMs, policy)
+        return { tabId, ...payload }
+      }
+      if (method === 'page.frameEvaluate') {
+        throw new Error('A frameId from dsh_browser_frames is required for a frame evaluation')
       }
       return withDebugger(tabId, async target => {
         const response = await debuggerCommand(target, 'Runtime.evaluate', {
@@ -3467,17 +3545,7 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
             ?? 'JavaScript evaluation failed'
           throw new Error(PAGE_ERROR_PREFIX + String(detail))
         }
-        const remote = response.result ?? {}
-        if (remote.value !== undefined) {
-          return { tabId, type: remote.type ?? typeof remote.value, ...sanitizeEvaluationValue(remote.value, { maxChars }) }
-        }
-        if (remote.unserializableValue !== undefined) {
-          return { tabId, type: remote.type ?? 'undefined', value: remote.unserializableValue }
-        }
-        if (remote.description !== undefined) {
-          return { tabId, type: remote.type ?? 'object', description: remote.description }
-        }
-        return { tabId, type: remote.type ?? 'undefined', undefined: true }
+        return { tabId, ...shapeEvaluationRemote(response.result, maxChars) }
       })
     }
     case 'page.source': {
@@ -4301,6 +4369,11 @@ async function detachAllDebuggerTargets() {
   const targets = [...activeDebuggerTargets.values()]
   activeDebuggerTargets.clear()
   browserDialogs.clear()
+  captureSessions.clear()
+  frameChildSessions.clear()
+  frameChildSessionSupport.clear()
+  frameTabContexts.clear()
+  frameProbeWorlds.clear()
   await Promise.all(targets.map(target => chrome.debugger.detach(target).catch(() => {})))
 }
 
@@ -4533,6 +4606,547 @@ async function runInFrame(tabId, frameId, func, args, world = 'ISOLATED') {
   const first = results[0]
   if (first === undefined) throw new Error('The frame returned no result')
   return first.result
+}
+
+/** The isolated world used to read the frame stamp, out of page script's reach. */
+const FRAME_PROBE_WORLD = 'dsh-frame-probe'
+/** CDP function bodies shared by the main-document and frame file-input paths. */
+const FILE_INPUT_METADATA_FUNCTION = 'function () { return { tag: this.tagName, type: this.type, multiple: this.multiple === true } }'
+const FILE_INPUT_FILES_FUNCTION = 'function () { return Array.from(this.files || [], file => ({ name: file.name, size: file.size, type: file.type })) }'
+
+/** Validate a file-input metadata object shared by the main-document and frame paths. */
+function requireAttachableFileInput(info, paths, description) {
+  if (info?.tag !== 'INPUT' || info.type !== 'file') throw new Error(description + ' is not a file input')
+  if (paths.length > 1 && info.multiple !== true) throw new Error('The file input does not allow multiple files')
+}
+
+/**
+ * Send one CDP command to the tab target, or to an attached child target. For a
+ * child, the session id is a property of the debugger target object, not a
+ * separate argument. Every command is bounded so a stuck target cannot hold the
+ * tab's serialized operation queue; an evaluation passes the caller's timeout
+ * plus margin, because CDP itself aborts the expression at that timeout.
+ */
+async function debuggerSessionCommand(target, sessionId, method, params = {}, timeoutMs = FRAME_COMMAND_TIMEOUT_MS) {
+  const debuggee = sessionId === undefined ? target : { ...target, sessionId }
+  let timer
+  let timedOut = false
+  const timeout = new Promise((resolve, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true
+      reject(new Error('The frame debugger command timed out: ' + method))
+    }, Math.max(1, timeoutMs))
+  })
+  try {
+    return await Promise.race([chrome.debugger.sendCommand(debuggee, method, params), timeout])
+  } catch (error) {
+    // Only a command that actually hit this budget can have left Chrome
+    // executing it. An ordinary protocol rejection (stale context, bad
+    // parameter) must not terminate unrelated page script in the isolate.
+    if (timedOut && method === 'Runtime.evaluate') {
+      void chrome.debugger.sendCommand(debuggee, 'Runtime.terminateExecution', {}).catch(() => {})
+    }
+    throw error
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** Apply one Runtime execution-context lifecycle event to a context map. */
+function applyFrameContextEvent(contexts, method, eventParams) {
+  if (method === 'Runtime.executionContextCreated' && isRecord(eventParams.context)) {
+    if (typeof eventParams.context.uniqueId === 'string') contexts.set(eventParams.context.uniqueId, eventParams.context)
+  } else if (method === 'Runtime.executionContextDestroyed') {
+    for (const key of [eventParams.executionContextUniqueId, eventParams.executionContextId]) {
+      if (key !== undefined) contexts.delete(key)
+    }
+  } else if (method === 'Runtime.executionContextsCleared') {
+    contexts.clear()
+  }
+}
+
+/**
+ * Record child target attachment and the execution contexts of attached child
+ * sessions. A session entry appears when the target attaches and keeps its
+ * contexts plus an enabled flag, so a later frame operation can retry enabling
+ * a session whose first enable failed instead of losing it.
+ */
+function recordFrameChildEvent(source, method, eventParams = {}) {
+  const tabId = source?.tabId
+  if (!Number.isSafeInteger(tabId)) return
+  if (method === 'Target.attachedToTarget') {
+    const sessionId = eventParams.sessionId
+    if (typeof sessionId !== 'string') return
+    let sessions = frameChildSessions.get(tabId)
+    if (sessions === undefined) {
+      sessions = new Map()
+      frameChildSessions.set(tabId, sessions)
+    }
+    sessions.set(sessionId, { contexts: new Map(), enabled: false })
+    void enableFrameChildTarget(tabId, sessionId)
+    return
+  }
+  if (method === 'Target.detachedFromTarget') {
+    frameChildSessions.get(tabId)?.delete(eventParams.sessionId)
+    frameProbeWorlds.delete(tabId)
+    return
+  }
+  const sessionId = source.sessionId
+  if (sessionId === undefined) {
+    let contexts = frameTabContexts.get(tabId)
+    if (contexts === undefined) {
+      contexts = new Map()
+      frameTabContexts.set(tabId, contexts)
+    }
+    applyFrameContextEvent(contexts, method, eventParams)
+    if (method === 'Runtime.executionContextsCleared') frameProbeWorlds.delete(tabId)
+    return
+  }
+  const contexts = frameChildSessions.get(tabId)?.get(sessionId)?.contexts
+  if (contexts === undefined) return
+  applyFrameContextEvent(contexts, method, eventParams)
+  if (method === 'Runtime.executionContextsCleared') frameProbeWorlds.delete(tabId)
+}
+
+/**
+ * Enable the domains a child target needs, and auto-attach its own children.
+ * A failure leaves the session entry with enabled:false so a later frame
+ * operation retries it; Chrome will not re-emit Target.attachedToTarget for a
+ * target that is already attached.
+ */
+async function enableFrameChildTarget(tabId, sessionId) {
+  const target = { tabId, sessionId }
+  try {
+    await debuggerSessionCommand(target, sessionId, 'Runtime.enable', {})
+    await debuggerSessionCommand(target, sessionId, 'DOM.enable', {}).catch(() => {})
+    await debuggerSessionCommand(target, sessionId, 'Page.enable', {}).catch(() => {})
+    // Auto-attach is not recursive: enabling it on the child is what reaches a
+    // nested out-of-process frame.
+    await debuggerSessionCommand(target, sessionId, 'Target.setAutoAttach', {
+      autoAttach: true,
+      waitForDebuggerOnStart: false,
+      flatten: true,
+      filter: [{ type: 'iframe', exclude: false }],
+    }).catch(() => {})
+    const entry = frameChildSessions.get(tabId)?.get(sessionId)
+    if (entry !== undefined) entry.enabled = true
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Retry enabling every child session whose first enable did not finish. */
+async function ensureChildSessionsEnabled(tabId) {
+  const sessions = frameChildSessions.get(tabId)
+  if (sessions === undefined) return
+  await Promise.all([...sessions.entries()].map(async ([sessionId, entry]) => {
+    if (entry.enabled === true) return
+    await enableFrameChildTarget(tabId, sessionId)
+  }))
+}
+
+/**
+ * Attach child targets once per successful attempt. A failure is not cached:
+ * the next frame operation retries the auto-attach instead of latching the tab.
+ */
+async function ensureFrameChildSessions(tabId, target) {
+  if (frameChildSessionSupport.get(tabId) === true) return true
+  try {
+    await debuggerSessionCommand(target, undefined, 'Target.setAutoAttach', {
+      autoAttach: true,
+      waitForDebuggerOnStart: false,
+      flatten: true,
+      filter: [{ type: 'iframe', exclude: false }],
+    })
+  } catch {
+    return false
+  }
+  frameChildSessionSupport.set(tabId, true)
+  // Let Target.attachedToTarget arrive and each child report its contexts; an
+  // out-of-process frame cannot be probed before that, so poll briefly instead
+  // of assuming a fixed delay is enough on a busy page.
+  const deadline = Date.now() + FRAME_CONTEXT_SETTLE_MS * 4
+  while (Date.now() < deadline) {
+    const sessions = frameChildSessions.get(tabId)
+    if (sessions !== undefined && [...sessions.values()].some(entry => entry.contexts.size > 0)) break
+    await delay(FRAME_CONTEXT_SETTLE_MS / 3, new AbortController().signal)
+  }
+  return true
+}
+
+/** Ensure the tab's execution contexts are recorded, then return them. */
+async function collectTabFrameContexts(tabId, target) {
+  let contexts = frameTabContexts.get(tabId)
+  if (contexts === undefined) {
+    contexts = new Map()
+    frameTabContexts.set(tabId, contexts)
+  }
+  await debuggerSessionCommand(target, undefined, 'Runtime.enable', {})
+  // Chrome replays existing contexts on enable; registered contexts also arrive
+  // from a capture that already enabled Runtime. Give both a moment to land.
+  await delay(FRAME_CONTEXT_SETTLE_MS, new AbortController().signal)
+  return [...contexts.values()]
+}
+
+/** Cached isolated-world context for one frame, recreated when Chrome drops it. */
+async function probeWorldContext(target, tabId, sessionId, frameId) {
+  let worlds = frameProbeWorlds.get(tabId)
+  if (worlds === undefined) {
+    worlds = new Map()
+    frameProbeWorlds.set(tabId, worlds)
+  }
+  const key = String(sessionId ?? 'tab') + ':' + frameId
+  const cached = worlds.get(key)
+  if (Number.isInteger(cached)) return cached
+  const world = await debuggerSessionCommand(target, sessionId, 'Page.createIsolatedWorld', {
+    frameId,
+    worldName: FRAME_PROBE_WORLD,
+  })
+  const contextId = world?.executionContextId
+  if (!Number.isInteger(contextId)) throw new Error('The frame probe world could not be created')
+  worlds.set(key, contextId)
+  return contextId
+}
+
+/** Forget one cached probe world so the next evaluation recreates it. */
+function clearProbeWorld(tabId, sessionId, frameId) {
+  frameProbeWorlds.get(tabId)?.delete(String(sessionId ?? 'tab') + ':' + frameId)
+}
+
+/**
+ * Evaluate one expression in the isolated world of a frame. Page script cannot
+ * patch the DOM accessors an isolated world uses, so this is also how upload
+ * resolves the file input. A stale cached world is dropped and recreated once.
+ */
+async function evaluateInProbeWorld(target, tabId, sessionId, frameId, expression, params = {}) {
+  const run = async contextId => debuggerSessionCommand(target, sessionId, 'Runtime.evaluate', {
+    expression,
+    contextId,
+    returnByValue: true,
+    ...params,
+  })
+  const contextId = await probeWorldContext(target, tabId, sessionId, frameId)
+  try {
+    return await run(contextId)
+  } catch {
+    // Only a stale cached world is retried; a world that cannot be created
+    // fails closed on the first attempt.
+    clearProbeWorld(tabId, sessionId, frameId)
+    return run(await probeWorldContext(target, tabId, sessionId, frameId))
+  }
+}
+
+const FRAME_DOCUMENT_TOKEN_KEY = 'dshFrameDocumentToken'
+
+/** Statement that writes the per-action document token into the isolated world. */
+function frameDocumentTokenExpression(token) {
+  return 'globalThis.' + FRAME_DOCUMENT_TOKEN_KEY + ' = ' + JSON.stringify(token) + '; true'
+}
+
+/**
+ * Wrap an expression so it runs only in the isolated world instance that holds
+ * this action's token. A navigation replaces the document and its worlds, so
+ * the token disappears and the guarded expression fails closed instead of
+ * acting in the new document.
+ */
+function frameDocumentGuardExpression(expression, token) {
+  return '(function () {'
+    + ' if (globalThis.' + FRAME_DOCUMENT_TOKEN_KEY + ' !== ' + JSON.stringify(token) + ') {'
+    + ' throw new Error("The selected frame document changed, so nothing was sent");'
+    + ' }'
+    + ' return (' + expression + ');'
+    + ' })()'
+}
+
+/** Whether a Runtime.evaluate exception came from the document token guard. */
+function frameDocumentChangedException(response) {
+  const description = String(response?.exceptionDetails?.exception?.description ?? response?.exceptionDetails?.text ?? '')
+  return description.includes('frame document changed')
+}
+
+/** Re-read the frame record and fail closed when its document changed. */
+async function requireSameFrameDocument(tabId, frameId, documentId) {
+  const current = await chrome.webNavigation.getFrame({ tabId, frameId }).catch(() => undefined)
+  if (!isRecord(current) || current.documentId !== documentId) throw new Error(frameNavigatedError())
+}
+
+/** Mark the resolved document, then require it is still the resolved document. */
+async function bindFrameDocument(target, tabId, resolution, token) {
+  await evaluateInProbeWorld(target, tabId, resolution.sessionId, resolution.cdpFrameId, frameDocumentTokenExpression(token))
+  await requireSameFrameDocument(tabId, resolution.frameId, resolution.documentId)
+}
+
+/**
+ * Probe each context for the stamp and the frame URL. The probe runs in the
+ * frame's isolated world, so page script cannot forge the attribute lookup or
+ * the location; the main-world context chosen for the action is the one whose
+ * isolated probe matched. A context whose isolated world cannot be created
+ * fails closed.
+ */
+async function probeFrameContexts(target, tabId, attribute, expectedUrl, contexts) {
+  if (contexts.length > MAX_FRAME_PROBE_CONTEXTS) {
+    throw new Error('The tab has too many frame contexts to resolve safely; close some frames and retry')
+  }
+  return Promise.all(contexts.map(async context => {
+    if (typeof context?.uniqueId !== 'string' || context.auxData?.isDefault !== true) return false
+    const frameId = context.auxData?.frameId
+    if (typeof frameId !== 'string' || frameId === '') return false
+    try {
+      const response = await evaluateInProbeWorld(target, tabId, context.sessionId, frameId, frameProbeExpression(attribute))
+      return frameProbeMatches(response?.result?.value, expectedUrl)
+    } catch {
+      return false
+    }
+  }))
+}
+
+/**
+ * Find the execution context (tab target or child session) that owns the frame.
+ * More than one matching document fails closed: the stamp is unique per
+ * attempt, so two matches mean a page copied it.
+ */
+async function findFrameContext(tabId, target, attribute, expectedUrl) {
+  const tabContexts = await collectTabFrameContexts(tabId, target)
+  const tabProbeContexts = tabContexts.map(context => ({ ...context, sessionId: undefined }))
+  const tabMatched = await probeFrameContexts(target, tabId, attribute, expectedUrl, tabProbeContexts)
+  if (tabMatched.filter(Boolean).length > 1) throw new Error(frameAmbiguousError())
+  const tabChoice = chooseFrameContext(tabProbeContexts, tabMatched)
+  if (tabChoice !== undefined) {
+    return { uniqueContextId: tabChoice.uniqueId, sessionId: undefined, cdpFrameId: tabChoice.auxData?.frameId }
+  }
+  if (!(await ensureFrameChildSessions(tabId, target))) return undefined
+  await ensureChildSessionsEnabled(tabId)
+  const childContexts = []
+  for (const [sessionId, entry] of frameChildSessions.get(tabId) ?? new Map()) {
+    for (const context of entry.contexts.values()) childContexts.push({ ...context, sessionId })
+  }
+  const childMatched = await probeFrameContexts(target, tabId, attribute, expectedUrl, childContexts)
+  if (childMatched.filter(Boolean).length > 1) throw new Error(frameAmbiguousError())
+  const childChoice = chooseFrameContext(childContexts, childMatched)
+  if (childChoice === undefined) return undefined
+  return { uniqueContextId: childChoice.uniqueId, sessionId: childChoice.sessionId, cdpFrameId: childChoice.auxData?.frameId }
+}
+
+/**
+ * Resolve one Chrome frame id to the CDP execution context that renders it.
+ * Site access is checked against the same frame record this function stamps and
+ * probes, so the checked document and the acted-on document are the same one.
+ * The stamp is set through a content script (CSP-safe), the candidate contexts
+ * are probed in isolated worlds for the stamp and the frame URL, and the
+ * frame's documentId is re-read at the end: a frame that navigated during the
+ * handshake fails closed instead of acting on a document the caller never saw.
+ */
+async function resolveFrameExecution(tabId, target, frameId, policy) {
+  const frame = await chrome.webNavigation.getFrame({ tabId, frameId })
+  if (!isRecord(frame)) throw new Error('The selected frame is no longer available; call dsh_browser_frames again')
+  await requireFrameDocumentAccess(tabId, frame, policy)
+  const attribute = frameStampAttribute(createFrameStamp())
+  try {
+    let stamped = false
+    try { stamped = (await runInFrame(tabId, frameId, frameStampPayload, [attribute])) === true } catch {}
+    if (!stamped) throw new Error(frameContextError())
+    const found = await findFrameContext(tabId, target, attribute, String(frame.url ?? ''))
+    const current = await chrome.webNavigation.getFrame({ tabId, frameId })
+    if (!isRecord(current) || current.documentId !== frame.documentId) throw new Error(frameNavigatedError())
+    if (found === undefined) throw new Error(frameContextError())
+    return { ...found, frameId, documentId: frame.documentId, url: String(frame.url ?? '') }
+  } finally {
+    try { await runInFrame(tabId, frameId, frameUnstampPayload, [attribute]) } catch {}
+  }
+}
+
+/** Forget the cached tab-target contexts; call whenever Runtime is disabled. */
+function clearFrameTabContexts(tabId) {
+  if (Number.isSafeInteger(tabId)) frameTabContexts.delete(tabId)
+}
+
+/** Forget every piece of frame state for one tab. */
+function clearTabFrameState(tabId) {
+  if (!Number.isSafeInteger(tabId)) return
+  frameChildSessions.delete(tabId)
+  frameChildSessionSupport.delete(tabId)
+  frameTabContexts.delete(tabId)
+  frameProbeWorlds.delete(tabId)
+}
+
+/** The tab URL, or fail closed when the tab cannot be read. */
+async function tabAccessUrl(tabId) {
+  const tab = await chrome.tabs.get(tabId).catch(() => undefined)
+  if (!isRecord(tab) || typeof tab.url !== 'string' || tab.url === '') {
+    throw new Error('The frame access check could not read the tab URL; call dsh_browser_tabs again and retry')
+  }
+  return tab.url
+}
+
+/**
+ * The URL Site access should check for one frame record: an http(s) frame uses
+ * its own URL, a blob: frame uses the origin encoded in it, and a document
+ * without a URL of its own (about:blank, srcdoc, data:) inherits the nearest
+ * ancestor frame's URL. The tab URL is used only when the walk reaches the top
+ * frame with no ancestor carrying a URL; a failed ancestor read or a walk
+ * deeper than the cap fails closed instead.
+ */
+async function frameEffectiveUrl(tabId, frame) {
+  let current = frame
+  for (let depth = 0; depth < 20; depth++) {
+    const url = String(current.url ?? '')
+    const blobOrigin = /^blob:(https?:\/\/[^/]+)/iu.exec(url)
+    if (blobOrigin !== null) return blobOrigin[1]
+    if (/^https?:/iu.test(url)) return url
+    const parentFrameId = current.parentFrameId
+    if (!Number.isSafeInteger(parentFrameId) || parentFrameId < 0) return tabAccessUrl(tabId)
+    const parent = await chrome.webNavigation.getFrame({ tabId, frameId: parentFrameId }).catch(() => undefined)
+    if (!isRecord(parent) || parent.parentFrameId === parentFrameId) {
+      throw new Error('The frame access check could not read an ancestor frame; call dsh_browser_frames again and retry')
+    }
+    current = parent
+  }
+  throw new Error('The frame access check could not determine the frame origin; reload the page and retry')
+}
+
+/** Check the effective origin of one already-read frame record. */
+async function requireFrameDocumentAccess(tabId, frame, policy) {
+  if (!isRecord(policy)) {
+    throw new Error('The frame access policy is unavailable; call dsh_browser_tabs again and retry')
+  }
+  if (policy.mode === 'off') return
+  requireDomainAccess(policy, await frameEffectiveUrl(tabId, frame))
+}
+
+/** Read the selected frame and check its effective origin before touching it. */
+async function frameAccessUrl(tabId, frameId) {
+  const frame = await chrome.webNavigation.getFrame({ tabId, frameId }).catch(() => undefined)
+  if (!isRecord(frame)) {
+    throw new Error('The frame access check could not read the selected frame; call dsh_browser_frames again and retry')
+  }
+  return frameEffectiveUrl(tabId, frame)
+}
+
+/** Refuse a frame action whose document's origin is outside Site access. */
+async function requireFrameAccess(tabId, frameId, policy) {
+  if (policy === undefined || policy.mode === 'off') return
+  requireDomainAccess(policy, await frameAccessUrl(tabId, frameId))
+}
+
+/** Shape one CDP Runtime.evaluate remote object the way the tools report it. */
+function shapeEvaluationRemote(remote, maxChars) {
+  const result = remote ?? {}
+  if (result.value !== undefined) {
+    return { type: result.type ?? typeof result.value, ...sanitizeEvaluationValue(result.value, { maxChars }) }
+  }
+  if (result.unserializableValue !== undefined) return { type: result.type ?? 'undefined', value: result.unserializableValue }
+  if (result.description !== undefined) return { type: result.type ?? 'object', description: result.description }
+  return { type: result.type ?? 'undefined', undefined: true }
+}
+
+/** Shape one CDP Runtime.evaluate reply the way the page evaluation tools do. */
+function frameEvaluationReply(frameId, response, maxChars) {
+  if (response?.exceptionDetails !== undefined) {
+    const detail = response.exceptionDetails.exception?.description
+      ?? response.exceptionDetails.text
+      ?? 'JavaScript evaluation failed'
+    throw new Error(PAGE_ERROR_PREFIX + String(detail))
+  }
+  return { frameId, ...shapeEvaluationRemote(response?.result, maxChars) }
+}
+
+/**
+ * Evaluate one expression inside a resolved frame context (main world). Site
+ * access is checked before the frame is stamped or probed, and the command
+ * budget covers the caller's evaluation timeout plus margin because CDP aborts
+ * the expression itself at that timeout.
+ */
+async function evaluateInFrame(tabId, frameId, expression, maxChars, timeoutMs, policy) {
+  await requireFrameAccess(tabId, frameId, policy)
+  return withDebugger(tabId, async target => {
+    const resolution = await resolveFrameExecution(tabId, target, frameId, policy)
+    const commandTimeoutMs = Math.max(FRAME_COMMAND_TIMEOUT_MS, (timeoutMs ?? DEFAULT_EVALUATION_TIMEOUT_MS) + 5_000)
+    const response = await debuggerSessionCommand(target, resolution.sessionId, 'Runtime.evaluate', {
+      expression,
+      uniqueContextId: resolution.uniqueContextId,
+      returnByValue: true,
+      awaitPromise: true,
+      ...(timeoutMs === undefined ? {} : { timeout: timeoutMs }),
+    }, commandTimeoutMs)
+    return frameEvaluationReply(frameId, response, maxChars)
+  })
+}
+
+/**
+ * Attach files to an input[type=file] inside a resolved frame. Site access is
+ * checked before the frame is touched; the selector must match exactly one
+ * element, as in the main-document path. The element becomes a remote object in
+ * the frame's main world; the DOM document is requested on the owning session
+ * so DOM.requestNode can return a real node id for it.
+ */
+async function uploadToFrameFileInput(tabId, frameId, selector, paths, policy) {
+  await requireFrameAccess(tabId, frameId, policy)
+  return withDebugger(tabId, async target => {
+    const resolution = await resolveFrameExecution(tabId, target, frameId, policy)
+    // Bind the isolated world to the document the resolver checked. A later
+    // navigation replaces the world, so every guarded lookup below fails
+    // closed instead of attaching files in the new document.
+    const token = createFrameStamp()
+    await bindFrameDocument(target, tabId, resolution, token)
+    const guarded = expression => frameDocumentGuardExpression(expression, token)
+    const count = await evaluateInProbeWorld(
+      target, tabId, resolution.sessionId, resolution.cdpFrameId, guarded(frameSelectorCountExpression(selector)),
+    )
+    if (count?.exceptionDetails !== undefined) {
+      if (frameDocumentChangedException(count)) throw new Error(frameNavigatedError())
+      throw new Error('The CSS selector is invalid')
+    }
+    const matches = count?.result?.value
+    if (matches === 0) throw new Error('The CSS selector did not match an element in the selected frame')
+    if (matches !== 1) throw new Error('The CSS selector matched more than one element in the selected frame')
+    const query = await evaluateInProbeWorld(
+      target, tabId, resolution.sessionId, resolution.cdpFrameId, guarded(frameSelectorExpression(selector)),
+      { returnByValue: false, objectGroup: FRAME_OBJECT_GROUP },
+    )
+    if (query?.exceptionDetails !== undefined) {
+      if (frameDocumentChangedException(query)) throw new Error(frameNavigatedError())
+      throw new Error(PAGE_ERROR_PREFIX + String(query.exceptionDetails.exception?.description ?? query.exceptionDetails.text ?? 'Selector evaluation failed'))
+    }
+    const objectId = query?.result?.objectId
+    if (typeof objectId !== 'string') throw new Error('The CSS selector did not match an element in the selected frame')
+    try {
+      const metadata = await debuggerSessionCommand(target, resolution.sessionId, 'Runtime.callFunctionOn', {
+        objectId,
+        functionDeclaration: FILE_INPUT_METADATA_FUNCTION,
+        returnByValue: true,
+      })
+      if (metadata?.exceptionDetails !== undefined) {
+        throw new Error(PAGE_ERROR_PREFIX + String(metadata.exceptionDetails.exception?.description ?? metadata.exceptionDetails.text ?? 'File input inspection failed'))
+      }
+      const info = metadata?.result?.value
+      requireAttachableFileInput(info, paths, 'The selected frame element')
+      // DOM.requestNode needs the session's DOM document, and node id 0 is
+      // never a usable target: request the document first and reject 0.
+      await requireSameFrameDocument(tabId, frameId, resolution.documentId)
+      await debuggerSessionCommand(target, resolution.sessionId, 'DOM.getDocument', { depth: 1, pierce: true })
+      const node = await debuggerSessionCommand(target, resolution.sessionId, 'DOM.requestNode', { objectId })
+      if (!Number.isInteger(node?.nodeId) || node.nodeId <= 0) {
+        throw new Error('The frame element could not be resolved to a DOM node')
+      }
+      // The node id belongs to the resolved document; a swap after this check
+      // invalidates it and Chrome refuses the set instead of acting elsewhere.
+      await requireSameFrameDocument(tabId, frameId, resolution.documentId)
+      await debuggerSessionCommand(target, resolution.sessionId, 'DOM.setFileInputFiles', { nodeId: node.nodeId, files: paths })
+      const reply = await debuggerSessionCommand(target, resolution.sessionId, 'Runtime.callFunctionOn', {
+        objectId,
+        functionDeclaration: FILE_INPUT_FILES_FUNCTION,
+        returnByValue: true,
+      })
+      if (reply?.exceptionDetails !== undefined) {
+        throw new Error(PAGE_ERROR_PREFIX + String(reply.exceptionDetails.exception?.description ?? reply.exceptionDetails.text ?? 'File input state could not be read'))
+      }
+      const files = Array.isArray(reply?.result?.value) ? reply.result.value : []
+      return { tabId, frameId, selector, selectedCount: files.length, files }
+    } finally {
+      await debuggerSessionCommand(target, resolution.sessionId, 'Runtime.releaseObject', { objectId }).catch(() => {})
+    }
+  })
 }
 
 /**
@@ -7240,16 +7854,6 @@ function frameHtmlPayload(selector, maxChars) {
   return { html: html.slice(0, maxChars), totalChars: html.length, truncated: html.length > maxChars }
 }
 
-/** Runs inside the target frame: evaluate one expression. MV3 CSP may block the Function constructor. */
-function frameEvalPayload(expression) {
-  try {
-    const fn = new Function('return (' + expression + ')')
-    return { ok: true, value: fn() }
-  } catch (error) {
-    return { ok: false, error: 'Frame evaluation blocked or failed: ' + String(error?.message ?? error) }
-  }
-}
-
 /** Report API shapes only, without returning workbook values or credentials. */
 async function frameWorkbookProbePayload() {
   const names = ['Ewa', '_Ewa', 'Excel', 'Office', '_ExcelJs', 'Wac']
@@ -8198,13 +8802,455 @@ function frameWopiContextPayload() {
   }
 }
 
-/** Evaluate one expression inside a specific frame via chrome.scripting (covers cross-origin frames). */
-async function evaluateInFrame(tabId, frameId, expression, maxChars = DEFAULT_EVALUATION_RESULT_CHARS) {
-  const payload = await runInFrame(tabId, frameId, frameEvalPayload, [expression])
-  if (!isRecord(payload)) throw new Error('The frame returned no result')
-  if (payload.ok !== true) throw new Error(PAGE_ERROR_PREFIX + String(payload.error ?? 'Frame evaluation failed'))
-  const value = payload.value
-  return { type: typeof value, ...sanitizeEvaluationValue(value, { maxChars }) }
+/** Attach the result-size field every capture reply reports. */
+function withCaptureResultChars(result) {
+  result.resultChars = JSON.stringify(result).length
+  return result
+}
+
+/** Enable the Network domain at the buffer sizes the capture history reads. */
+async function enableNetworkCapture(target) {
+  await debuggerCommand(target, 'Network.enable', {
+    maxTotalBufferSize: 2 * 1024 * 1024,
+    maxResourceBufferSize: 256 * 1024,
+    maxPostDataSize: MAX_NETWORK_BODY_CHARS,
+  })
+}
+
+/**
+ * Record one debugger event into the tab's started capture buffers. The
+ * listeners are global and cheap: a tab without a started capture returns
+ * immediately. Recording is armed per capture kind, so stopping one never
+ * affects the other.
+ */
+function recordCaptureEvent(source, method, eventParams = {}) {
+  const tabId = source?.tabId
+  if (!Number.isSafeInteger(tabId)) return
+  const session = captureSessions.get(tabId)
+  if (session === undefined) return
+  if (session.network?.armed === true && isNetworkCaptureEvent(method)) {
+    if (method === 'Network.requestWillBeSent') {
+      if (typeof eventParams.requestId !== 'string') return
+      const record = session.network.buffer.ensure(eventParams.requestId)
+      applyNetworkEvent(record, method, eventParams, CAPTURE_BUFFER_EVENT_OPTIONS)
+      boundNetworkRecord(record)
+      return
+    }
+    const record = session.network.buffer.get(eventParams.requestId)
+    if (record !== undefined) {
+      applyNetworkEvent(record, method, eventParams, CAPTURE_BUFFER_EVENT_OPTIONS)
+      boundNetworkRecord(record)
+    }
+  }
+  if (session.console?.armed === true && isConsoleCaptureEvent(method)) {
+    const entry = buildConsoleEntry(method, eventParams)
+    if (entry !== undefined) session.console.buffer.append(entry)
+  }
+}
+
+/** Fetch one buffered request's opted-in bodies for the get action. */
+async function attachCaptureBodies(target, requestId, record, maxBodyChars) {
+  if (record.hasPostData === true) {
+    try {
+      const body = await debuggerCommand(target, 'Network.getRequestPostData', { requestId })
+      const text = String(body.postData ?? '')
+      record.requestBody = text.slice(0, maxBodyChars)
+      record.requestBodyTruncated = text.length > maxBodyChars
+    } catch {
+      record.requestBodyUnavailable = true
+    }
+  }
+  if (record.finished === true && isTextNetworkMime(record.response?.mimeType)) {
+    if (record.encodedDataLength > MAX_NETWORK_RESPONSE_BODY_BYTES) {
+      record.responseBodySkippedLarge = true
+      return
+    }
+    try {
+      const body = await debuggerCommand(target, 'Network.getResponseBody', { requestId })
+      const text = body.base64Encoded === true ? decodeBase64Utf8(body.body) : String(body.body ?? '')
+      record.responseBody = text.slice(0, maxBodyChars)
+      record.responseBodyTruncated = text.length > maxBodyChars
+    } catch {
+      record.responseBodyUnavailable = true
+    }
+  }
+}
+
+/** Validate the list limit for a capture read. */
+function requireCaptureLimit(value, maximum) {
+  const limit = value ?? maximum
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > maximum) {
+    throw new Error('limit must be an integer between 1 and ' + String(maximum))
+  }
+  return limit
+}
+
+/** Validate the optional console level filter. */
+function requireCaptureLevels(value) {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value) || value.length < 1 || value.length > 10) {
+    throw new Error('levels must contain between 1 and 10 entries')
+  }
+  for (const level of value) {
+    if (typeof level !== 'string' || level.length === 0 || level.length > 100) {
+      throw new Error('Each levels entry must be a non-empty string of at most 100 characters')
+    }
+  }
+  return value.map(level => level.toLowerCase())
+}
+
+/** Whether a started capture of one kind owns its debugger domains for a tab. */
+function captureOwnsDomain(tabId, kind) {
+  return captureSessions.get(tabId)?.[kind]?.armed === true
+}
+
+/**
+ * The armed-domain side of one capture kind: which buffer it creates, and how
+ * to enable and disable the debugger domains that feed it. start, stop, and
+ * status are shared so the two kinds cannot drift apart.
+ */
+const CAPTURE_KINDS = {
+  network: {
+    createBuffer: () => new NetworkCaptureBuffer(MAX_CAPTURE_REQUESTS),
+    enable: target => enableNetworkCapture(target),
+    disable: async target => {
+      await debuggerCommand(target, 'Network.disable').catch(() => {})
+    },
+  },
+  console: {
+    createBuffer: () => new ConsoleCaptureBuffer(MAX_CAPTURE_CONSOLE_ENTRIES),
+    enable: async target => {
+      await debuggerCommand(target, 'Runtime.enable')
+      await debuggerCommand(target, 'Log.enable').catch(() => {})
+    },
+    disable: async (target, tabId) => {
+      await debuggerCommand(target, 'Log.disable').catch(() => {})
+      await debuggerCommand(target, 'Runtime.disable').catch(() => {})
+      // Disabling Runtime drops the execution contexts the frame resolver
+      // probes; forget the cached ones so the next frame operation replays.
+      clearFrameTabContexts(tabId)
+    },
+  },
+}
+
+/**
+ * Start or restart one capture kind. The new buffer is installed before the
+ * domain is enabled, so a request the enable already replays is kept, and a
+ * failure removes the half-started capture.
+ */
+async function startCapture(kind, params, signal) {
+  const tabId = requireTabId(params.tabId)
+  signal?.throwIfAborted()
+  return withDebugger(tabId, async target => {
+    signal?.throwIfAborted()
+    const session = captureSessions.get(tabId) ?? {}
+    captureSessions.set(tabId, session)
+    const buffer = CAPTURE_KINDS[kind].createBuffer()
+    session[kind] = { armed: true, buffer }
+    try {
+      await CAPTURE_KINDS[kind].enable(target)
+    } catch (error) {
+      session[kind] = undefined
+      if (session.network === undefined && session.console === undefined) captureSessions.delete(tabId)
+      throw error
+    }
+    return withCaptureResultChars({
+      tabId,
+      captureAction: 'start',
+      capture: kind,
+      captureActive: true,
+      bufferAvailable: true,
+      bufferId: buffer.id,
+      ...(kind === 'network' ? { sensitiveDataIncluded: false } : {}),
+      buffer: buffer.status(),
+    })
+  })
+}
+
+/** Stop recording one capture kind; its entries stay readable until the buffer is dropped. */
+async function stopCapture(kind, params, signal) {
+  const tabId = requireTabId(params.tabId)
+  signal?.throwIfAborted()
+  const capture = captureSessions.get(tabId)?.[kind]
+  if (capture === undefined) {
+    return withCaptureResultChars({
+      tabId, captureAction: 'stop', capture: kind,
+      captureActive: false, bufferAvailable: false, stopped: false, buffer: null, bufferId: null,
+    })
+  }
+  const wasArmed = capture.armed === true
+  capture.armed = false
+  if (wasArmed) {
+    try {
+      await withDebugger(tabId, async target => {
+        await CAPTURE_KINDS[kind].disable(target, tabId)
+      })
+    } catch (error) {
+      // The debugger is gone and the session was already dropped; recording has
+      // stopped either way. A cancellation still propagates.
+      signal?.throwIfAborted()
+    }
+  }
+  return withCaptureResultChars({
+    tabId, captureAction: 'stop', capture: kind,
+    captureActive: false, bufferAvailable: true, stopped: wasArmed,
+    buffer: capture.buffer.status(), bufferId: capture.buffer.id,
+  })
+}
+
+/** Report one capture kind's state for a tab without changing it. */
+function captureStatus(kind, params) {
+  const tabId = requireTabId(params.tabId)
+  const capture = captureSessions.get(tabId)?.[kind]
+  return withCaptureResultChars({
+    tabId,
+    captureAction: 'status',
+    capture: kind,
+    captureActive: capture?.armed === true,
+    bufferAvailable: capture !== undefined,
+    buffer: capture?.buffer.status() ?? null,
+    bufferId: capture?.buffer.id ?? null,
+  })
+}
+
+/**
+ * Read the shared part of a capture list reply: range metadata, ids, and the
+ * continuation index. `counts` carries the kind's count keys and payload field,
+ * so the two kinds keep their own result keys without copying the continuation
+ * arithmetic. A reset reply points the caller at the start of the current
+ * buffer, not at its end, because the index it sent named a different buffer.
+ */
+function captureListReply({ tabId, kind, captureActive, bufferAvailable = true, read, matched, returned, counts }) {
+  const last = returned[returned.length - 1]
+  const reset = read.reset === true
+  const result = {
+    tabId,
+    captureAction: 'list',
+    capture: kind,
+    captureActive,
+    bufferAvailable,
+    bufferReset: reset,
+    bufferId: read.bufferId,
+    bufferFirstIndex: read.firstIndex,
+    bufferNextIndex: read.nextIndex,
+    bufferDropped: read.dropped,
+    ...counts,
+    nextSinceIndex: reset ? 0 : last !== undefined ? last.index + 1 : read.nextIndex,
+    hasMore: reset ? false : matched.length > returned.length,
+  }
+  if (read.skipped > 0) result.skipped = read.skipped
+  return withCaptureResultChars(result)
+}
+
+/** The reply for a list read when the tab has no buffer of that kind. */
+function emptyCaptureListReply(kind, tabId) {
+  // Pass a synthetic empty read through the same builder, so the no-buffer
+  // reply cannot drift from the normal one when a field is added.
+  const read = {
+    bufferId: null, firstIndex: 0, nextIndex: 0, dropped: 0, retainedCount: 0,
+    entries: [], skipped: 0, reset: true,
+  }
+  const counts = kind === 'network'
+    ? { requestCount: 0, bufferedRequestCount: 0, requests: [] }
+    : { entryCount: 0, bufferedEntryCount: 0, entries: [] }
+  return captureListReply({ tabId, kind, captureActive: false, bufferAvailable: false, read, matched: [], returned: [], counts })
+}
+
+/** Apply the list filters that are not URL or type filters. */
+function filterBufferedRequests(requests, params) {
+  let kept = requests
+  if (params.method !== undefined) {
+    const wanted = String(params.method).toUpperCase()
+    kept = kept.filter(record => String(record.method ?? '').toUpperCase() === wanted)
+  }
+  if (params.failedOnly === true) kept = kept.filter(record => record.failed !== undefined)
+  if (params.statusMin !== undefined || params.statusMax !== undefined) {
+    kept = kept.filter(record => Number.isFinite(record.response?.status)
+      && (params.statusMin === undefined || record.response.status >= params.statusMin)
+      && (params.statusMax === undefined || record.response.status <= params.statusMax))
+  }
+  const filtered = filterNetworkRequests(kept, {
+    urlIncludes: params.urlIncludes,
+    resourceTypes: params.resourceTypes,
+    omitHeaders: params.omitHeaders === true,
+  })
+  return { requests: filtered.requests, filteredOut: requests.length - filtered.requests.length }
+}
+
+/** Read the network capture history at or after sinceIndex. */
+function listNetworkCapture(params, signal) {
+  const tabId = requireTabId(params.tabId)
+  signal?.throwIfAborted()
+  const limit = requireCaptureLimit(params.limit, MAX_CAPTURE_REQUESTS)
+  if (params.method !== undefined
+    && (typeof params.method !== 'string' || params.method.trim() === '' || params.method.length > 100)) {
+    throw new Error('method must be a non-empty HTTP method of at most 100 characters')
+  }
+  for (const [name, value] of [['statusMin', params.statusMin], ['statusMax', params.statusMax]]) {
+    if (value !== undefined && (!Number.isSafeInteger(value) || value < 100 || value > 599)) {
+      throw new Error(name + ' must be an integer between 100 and 599')
+    }
+  }
+  if (params.statusMin !== undefined && params.statusMax !== undefined && params.statusMin > params.statusMax) {
+    throw new Error('statusMin must not be greater than statusMax')
+  }
+  if (typeof params.bufferId !== 'string' || params.bufferId.length < 1 || params.bufferId.length > 100) {
+    throw new Error('list requires the bufferId the start or status result reported')
+  }
+  const network = captureSessions.get(tabId)?.network
+  if (network === undefined) return emptyCaptureListReply('network', tabId)
+  const read = network.buffer.read({ sinceIndex: params.sinceIndex, bufferId: params.bufferId })
+  const filtered = filterBufferedRequests(read.entries, params)
+  const returned = filtered.requests.slice(0, limit)
+  return captureListReply({
+    tabId,
+    kind: 'network',
+    captureActive: network.armed === true,
+    read,
+    matched: filtered.requests,
+    returned,
+    counts: {
+      requestCount: returned.length,
+      bufferedRequestCount: read.retainedCount,
+      requests: returned,
+      ...(filtered.filteredOut > 0 ? { requestsFilteredOut: filtered.filteredOut } : {}),
+    },
+  })
+}
+
+/** Read one network request, optionally fetching its bodies on explicit opt-in. */
+async function getNetworkCapture(params, signal) {
+  const tabId = requireTabId(params.tabId)
+  const index = params.index
+  if (!Number.isSafeInteger(index) || index < 0) throw new Error('index must be a non-negative integer')
+  if (typeof params.bufferId !== 'string' || params.bufferId.length < 1 || params.bufferId.length > 100) {
+    throw new Error('get requires the bufferId the start or status result reported')
+  }
+  const maxBodyChars = params.maxBodyChars ?? 5_000
+  if (!Number.isSafeInteger(maxBodyChars) || maxBodyChars < 1 || maxBodyChars > MAX_NETWORK_BODY_CHARS) {
+    throw new Error('maxBodyChars must be an integer between 1 and ' + String(MAX_NETWORK_BODY_CHARS))
+  }
+  signal?.throwIfAborted()
+  const network = captureSessions.get(tabId)?.network
+  if (network === undefined) {
+    return withCaptureResultChars({
+      tabId, captureAction: 'get', capture: 'network',
+      captureActive: false, bufferAvailable: false, bufferReset: true, bufferId: null,
+      bufferFirstIndex: 0, bufferNextIndex: 0, index, found: false, evicted: false,
+    })
+  }
+  const status = network.buffer.status()
+  // The caller must name the buffer generation it read the index from. A
+  // different id means a new start (or a lost buffer) replaced it, so that
+  // index cannot address this buffer's record.
+  if (params.bufferId !== status.bufferId) {
+    return withCaptureResultChars({
+      tabId, captureAction: 'get', capture: 'network',
+      captureActive: network.armed === true,
+      bufferAvailable: true,
+      bufferReset: true,
+      bufferId: status.bufferId,
+      bufferFirstIndex: status.firstIndex,
+      bufferNextIndex: status.nextIndex,
+      index,
+      found: false,
+      evicted: false,
+    })
+  }
+  const entry = network.buffer.getByIndex(index)
+  if (entry === undefined) {
+    // The two out-of-range sides are distinct: an index below the retained
+    // range was evicted by the record cap, and one at or above nextIndex was
+    // never assigned in this buffer (a stale index from a replaced buffer, or
+    // a caller reading ahead of the capture).
+    const evicted = index < status.firstIndex
+    return withCaptureResultChars({
+      tabId, captureAction: 'get', capture: 'network',
+      captureActive: network.armed === true,
+      bufferAvailable: true,
+      bufferReset: index >= status.nextIndex,
+      bufferId: status.bufferId,
+      bufferFirstIndex: status.firstIndex,
+      bufferNextIndex: status.nextIndex,
+      index,
+      found: false,
+      evicted,
+    })
+  }
+  if (params.includeBody === true) {
+    await withDebugger(tabId, async target => {
+      await attachCaptureBodies(target, entry.requestId, entry.record, maxBodyChars)
+    })
+  }
+  return withCaptureResultChars({
+    tabId,
+    captureAction: 'get',
+    capture: 'network',
+    captureActive: network.armed === true,
+    bufferAvailable: true,
+    bufferReset: false,
+    bufferId: status.bufferId,
+    index,
+    found: true,
+    request: entry.record,
+    bufferFirstIndex: status.firstIndex,
+    bufferNextIndex: status.nextIndex,
+  })
+}
+
+/** Read the console capture history at or after sinceIndex. */
+function listConsoleCapture(params, signal) {
+  const tabId = requireTabId(params.tabId)
+  signal?.throwIfAborted()
+  const limit = requireCaptureLimit(params.limit, MAX_CAPTURE_CONSOLE_ENTRIES)
+  const levels = requireCaptureLevels(params.levels)
+  if (typeof params.bufferId !== 'string' || params.bufferId.length < 1 || params.bufferId.length > 100) {
+    throw new Error('list requires the bufferId the start or status result reported')
+  }
+  const consoleCapture = captureSessions.get(tabId)?.console
+  if (consoleCapture === undefined) return emptyCaptureListReply('console', tabId)
+  const read = consoleCapture.buffer.read({ sinceIndex: params.sinceIndex, bufferId: params.bufferId })
+  const matched = levels === undefined
+    ? read.entries
+    : read.entries.filter(entry => levels.includes(String(entry.level ?? '').toLowerCase()))
+  const returned = matched.slice(0, limit)
+  return captureListReply({
+    tabId,
+    kind: 'console',
+    captureActive: consoleCapture.armed === true,
+    read,
+    matched,
+    returned,
+    counts: {
+      entryCount: returned.length,
+      bufferedEntryCount: read.retainedCount,
+      entries: returned,
+      ...(matched.length !== read.entries.length ? { entriesFilteredOut: read.entries.length - matched.length } : {}),
+    },
+  })
+}
+
+/** Dispatch one dsh_browser_network call by its action. */
+async function captureNetworkCommand(params, signal) {
+  const action = params.action ?? 'window'
+  if (action === 'window') return captureNetwork(params, signal)
+  if (action === 'start') return startCapture('network', params, signal)
+  if (action === 'stop') return stopCapture('network', params, signal)
+  if (action === 'status') return captureStatus('network', params)
+  if (action === 'list') return listNetworkCapture(params, signal)
+  if (action === 'get') return getNetworkCapture(params, signal)
+  throw new Error('The network capture action must be window, start, stop, status, list, or get')
+}
+
+/** Dispatch one dsh_browser_console call by its action. */
+async function captureConsoleCommand(params, signal) {
+  const action = params.action ?? 'window'
+  if (action === 'window') return captureConsole(params, signal)
+  if (action === 'start') return startCapture('console', params, signal)
+  if (action === 'stop') return stopCapture('console', params, signal)
+  if (action === 'status') return captureStatus('console', params)
+  if (action === 'list') return listConsoleCapture(params, signal)
+  throw new Error('The console capture action must be window, start, stop, status, or list')
 }
 
 async function captureNetwork(params, signal) {
@@ -8264,11 +9310,13 @@ async function captureNetwork(params, signal) {
     }, settings.sequenceDelayMs)
   }
 
+  const captureArmed = captureOwnsDomain(tabId, 'network')
   return withDebugger(tabId, async target => {
     const requests = new Map()
     let truncated = false
     let requestBodiesIncluded = 0
     let requestBodiesLimited = false
+    const networkEventOptions = { includeSensitiveData, redactUrl: redactNetworkUrl, redactHeaders: redactNetworkHeaders }
     const onEvent = (source, method, eventParams = {}) => {
       if (source.tabId !== tabId) return
       if (method === 'Network.requestWillBeSent') {
@@ -8278,24 +9326,10 @@ async function captureNetwork(params, signal) {
             truncated = true
             return
           }
-          request = { redirects: [], finished: false }
+          request = createNetworkRecord()
           requests.set(eventParams.requestId, request)
         }
-        if (eventParams.redirectResponse) {
-          request.redirects.push({
-            url: redactNetworkUrl(eventParams.redirectResponse.url, includeSensitiveData),
-            status: eventParams.redirectResponse.status,
-          })
-        }
-        request.url = redactNetworkUrl(eventParams.request.url, includeSensitiveData)
-        request.method = String(eventParams.request.method ?? '')
-        request.resourceType = String(eventParams.type ?? '')
-        request.initiatorType = String(eventParams.initiator?.type ?? '')
-        request.startedAt = Number.isFinite(eventParams.wallTime)
-          ? new Date(eventParams.wallTime * 1_000).toISOString()
-          : undefined
-        request.requestHeaders = redactNetworkHeaders(eventParams.request.headers, includeSensitiveData, request.url)
-        request.hasPostData = eventParams.request.hasPostData === true
+        applyNetworkEvent(request, method, eventParams, networkEventOptions)
         if (includeSensitiveData && typeof eventParams.request.postData === 'string') {
           if (requestBodiesIncluded < MAX_NETWORK_RESPONSE_BODIES) {
             request.requestBody = eventParams.request.postData.slice(0, maxRequestBodyChars)
@@ -8305,60 +9339,18 @@ async function captureNetwork(params, signal) {
             requestBodiesLimited = true
           }
         }
-      } else if (method === 'Network.requestWillBeSentExtraInfo') {
-        const request = requests.get(eventParams.requestId)
-        if (request) request.requestHeaders = redactNetworkHeaders(eventParams.headers, includeSensitiveData, request.url)
-      } else if (method === 'Network.responseReceived') {
-        const request = requests.get(eventParams.requestId)
-        if (!request) return
-        const response = eventParams.response ?? {}
-        request.response = {
-          url: redactNetworkUrl(response.url, includeSensitiveData),
-          status: response.status,
-          statusText: String(response.statusText ?? ''),
-          mimeType: String(response.mimeType ?? ''),
-          protocol: String(response.protocol ?? ''),
-          timing: isRecord(response.timing) ? response.timing : undefined,
-          fromCache: response.fromDiskCache === true || response.fromPrefetchCache === true,
-          fromServiceWorker: response.fromServiceWorker === true,
-          headers: redactNetworkHeaders(response.headers, includeSensitiveData, response.url),
-        }
-        if (request.pendingResponseExtraHeaders !== undefined) {
-          request.response.extraHeaders = request.pendingResponseExtraHeaders
-          delete request.pendingResponseExtraHeaders
-        }
-      } else if (method === 'Network.responseReceivedExtraInfo') {
-        const request = requests.get(eventParams.requestId)
-        if (request) {
-          const extraHeaders = redactNetworkHeaders(eventParams.headers, includeSensitiveData, request.response?.url ?? request.url)
-          if (request.response) request.response.extraHeaders = extraHeaders
-          else request.pendingResponseExtraHeaders = extraHeaders
-          if (request.response && eventParams.blockedCookies?.length) {
-            request.response.blockedCookieCount = eventParams.blockedCookies.length
-          }
-        }
-      } else if (method === 'Network.loadingFinished') {
-        const request = requests.get(eventParams.requestId)
-        if (request) {
-          request.finished = true
-          request.encodedDataLength = Number(eventParams.encodedDataLength) || 0
-        }
-      } else if (method === 'Network.loadingFailed') {
-        const request = requests.get(eventParams.requestId)
-        if (request) {
-          request.failed = String(eventParams.errorText ?? 'Network request failed').slice(0, 300)
-          request.cancelled = eventParams.canceled === true
-        }
+        return
       }
+      const request = requests.get(eventParams.requestId)
+      if (request === undefined) return
+      applyNetworkEvent(request, method, eventParams, networkEventOptions)
     }
 
     chrome.debugger.onEvent.addListener(onEvent)
     try {
-      await debuggerCommand(target, 'Network.enable', {
-        maxTotalBufferSize: 2 * 1024 * 1024,
-        maxResourceBufferSize: 256 * 1024,
-        maxPostDataSize: MAX_NETWORK_BODY_CHARS,
-      })
+      // A started capture already owns the Network domain; disabling it in this
+      // call's finally would silently end that capture.
+      if (!captureArmed) await enableNetworkCapture(target)
       const captureStartedAt = Date.now()
       let sequenceResult
       if (sequence !== undefined) {
@@ -8456,6 +9448,7 @@ async function captureNetwork(params, signal) {
       })
       const result = {
         tabId,
+        captureAction: 'window',
         capturedMs: Date.now() - captureStartedAt,
         sensitiveDataIncluded: includeSensitiveData,
         requestCount: filtered.requests.length,
@@ -8479,7 +9472,8 @@ async function captureNetwork(params, signal) {
       return result
     } finally {
       chrome.debugger.onEvent.removeListener(onEvent)
-      await debuggerCommand(target, 'Network.disable').catch(() => {})
+      // A started capture keeps the domain enabled so its buffer keeps recording.
+      if (!captureArmed) await debuggerCommand(target, 'Network.disable').catch(() => {})
     }
   })
 }
@@ -9368,19 +10362,26 @@ async function armCaptureDownloadSources(state, target) {
     // A page that cannot run injected scripts still has the download, tab, and
     // network sources.
   }
+  // A started network capture owns the Network domain, so the disarm below
+  // leaves it enabled. Keep the capture's maxPostDataSize in this enable so its
+  // opted-in request bodies stay available during the click; the larger
+  // download buffer budgets do not affect the metadata the capture records.
+  const captureArmed = captureOwnsDomain(state.tabId, 'network')
   await debuggerCommand(target, 'Network.enable', {
     maxTotalBufferSize: MAX_CAPTURE_DOWNLOAD_NETWORK_BYTES,
     maxResourceBufferSize: MAX_FETCH_FILE_BYTES,
+    ...(captureArmed ? { maxPostDataSize: MAX_NETWORK_BODY_CHARS } : {}),
   })
   await debuggerCommand(target, 'Page.enable')
 }
 
 /**
  * Disarm every capture source. Only what the capture owns is touched: its own
- * Chrome listeners, the page spy, the Network domain it enabled, and popups
- * confirmed as this click's. The Page domain stays enabled because the shared
- * debugger attachment relies on it for dialog events. Owned downloads are not
- * settled here; see settleCaptureDownloads.
+ * Chrome listeners, the page spy, the Network domain it enabled when no
+ * started capture owns it, and popups confirmed as this click's. The Page
+ * domain stays enabled because the shared debugger attachment relies on it for
+ * dialog events. Owned downloads are not settled here; see
+ * settleCaptureDownloads.
  */
 async function disarmCaptureDownloadSources(state) {
   chrome.downloads.onCreated.removeListener(state.onDownloadCreated)
@@ -9394,7 +10395,11 @@ async function disarmCaptureDownloadSources(state) {
     try { await runInFrame(state.tabId, 0, uninstallCaptureDownloadSpy, [], 'MAIN') } catch {}
   }
   if (state.pendingPauses.size > 0) await Promise.allSettled([...state.pendingPauses])
-  try { await debuggerCommand(state.target, 'Network.disable') } catch {}
+  // A started network capture owns the domain now: disabling it here would
+  // silently end that capture while its armed flag still reports it as active.
+  if (!captureOwnsDomain(state.tabId, 'network')) {
+    try { await debuggerCommand(state.target, 'Network.disable') } catch {}
+  }
 }
 
 /**
@@ -10054,6 +11059,7 @@ async function captureConsole(params, signal) {
     }, settings.sequenceDelayMs)
   }
   signal?.throwIfAborted()
+  const captureArmed = captureOwnsDomain(tabId, 'console')
   return withDebugger(tabId, async target => {
     const entries = []
     let truncated = false
@@ -10066,45 +11072,18 @@ async function captureConsole(params, signal) {
     }
     const onEvent = (source, method, eventParams = {}) => {
       if (source.tabId !== tabId) return
-      if (method === 'Runtime.consoleAPICalled') {
-        const callFrames = eventParams.stackTrace?.callFrames ?? []
-        append({
-          kind: 'console',
-          level: String(eventParams.type ?? 'log'),
-          timestamp: Number.isFinite(eventParams.timestamp) ? eventParams.timestamp : undefined,
-          url: String(callFrames[0]?.url ?? '').slice(0, 2_000),
-          line: Number.isInteger(callFrames[0]?.lineNumber) ? callFrames[0].lineNumber + 1 : undefined,
-          arguments: (eventParams.args ?? []).slice(0, 10).map(formatConsoleArgument),
-          argumentsTruncated: (eventParams.args?.length ?? 0) > 10,
-        })
-      } else if (method === 'Runtime.exceptionThrown') {
-        const details = eventParams.exceptionDetails ?? {}
-        const exception = details.exception ?? {}
-        append({
-          kind: 'exception',
-          level: 'error',
-          text: String(exception.description ?? details.text ?? 'Uncaught page exception').slice(0, 2_000),
-          url: String(details.url ?? '').slice(0, 2_000),
-          line: Number.isInteger(details.lineNumber) ? details.lineNumber + 1 : undefined,
-          column: Number.isInteger(details.columnNumber) ? details.columnNumber + 1 : undefined,
-        })
-      } else if (method === 'Log.entryAdded' && isRecord(eventParams.entry)) {
-        const entry = eventParams.entry
-        append({
-          kind: 'browser-log',
-          level: String(entry.level ?? 'info'),
-          text: String(entry.text ?? '').slice(0, 2_000),
-          source: String(entry.source ?? '').slice(0, 100),
-          url: String(entry.url ?? '').slice(0, 2_000),
-          line: Number.isInteger(entry.lineNumber) ? entry.lineNumber : undefined,
-        })
-      }
+      const entry = buildConsoleEntry(method, eventParams)
+      if (entry !== undefined) append(entry)
     }
 
     chrome.debugger.onEvent.addListener(onEvent)
     try {
-      await debuggerCommand(target, 'Runtime.enable')
-      await debuggerCommand(target, 'Log.enable').catch(() => {})
+      // A started capture already owns Runtime and Log; disabling them here
+      // would silently end that capture.
+      if (!captureArmed) {
+        await debuggerCommand(target, 'Runtime.enable')
+        await debuggerCommand(target, 'Log.enable').catch(() => {})
+      }
       const captureStartedAt = Date.now()
       let sequenceResult
       if (sequence !== undefined) {
@@ -10117,6 +11096,7 @@ async function captureConsole(params, signal) {
       if (durationMs > 0) await delay(durationMs, signal ?? new AbortController().signal)
       return {
         tabId,
+        captureAction: 'window',
         capturedMs: Date.now() - captureStartedAt,
         entryCount: entries.length,
         truncated,
@@ -10125,18 +11105,14 @@ async function captureConsole(params, signal) {
       }
     } finally {
       chrome.debugger.onEvent.removeListener(onEvent)
-      await debuggerCommand(target, 'Log.disable').catch(() => {})
-      await debuggerCommand(target, 'Runtime.disable').catch(() => {})
+      if (!captureArmed) {
+        await debuggerCommand(target, 'Log.disable').catch(() => {})
+        await debuggerCommand(target, 'Runtime.disable').catch(() => {})
+        // The frame resolver caches contexts only while Runtime is enabled.
+        clearFrameTabContexts(tabId)
+      }
     }
   })
-}
-
-function formatConsoleArgument(argument) {
-  const value = argument?.value
-  if (typeof value === 'string') return value.slice(0, 1_000)
-  if (value === null || ['number', 'boolean'].includes(typeof value)) return value
-  if (typeof argument?.unserializableValue === 'string') return argument.unserializableValue.slice(0, 1_000)
-  return String(argument?.description ?? argument?.type ?? 'unknown').slice(0, 1_000)
 }
 
 /** Reads one bounded, rectangular table and its explicitly selected pagination control. */
@@ -10637,11 +11613,28 @@ async function fetchFileAsBase64(url, maxBytes, via, redirect = 'follow') {
   }
 }
 
+/**
+ * Whether Chrome should skip its Save As dialog for a download. On by default:
+ * downloads land in Chrome's download folder without a prompt. The extension
+ * Settings Downloads panel can turn it off, and an explicit saveAs on one call
+ * still wins over this setting.
+ */
+async function skipDownloadSaveDialog() {
+  // The shared reader decides the unreadable-storage fallback once, for both the
+  // worker and the Settings page.
+  return readSkipSaveDialogEnabled(chrome.storage)
+}
+
 async function startDownload(params) {
   const url = httpUrl(params.url)
   const parsedUrl = new URL(url)
   if (parsedUrl.username || parsedUrl.password) throw new Error('Download URLs cannot contain embedded credentials')
-  const options = { url, saveAs: params.saveAs !== false }
+  if (params.saveAs !== undefined && typeof params.saveAs !== 'boolean') throw new Error('saveAs must be a boolean')
+  // An explicit saveAs wins; otherwise the Downloads setting decides, and it
+  // skips the dialog by default.
+  const skipSaveDialog = await skipDownloadSaveDialog()
+  const saveAs = params.saveAs === true ? true : params.saveAs === false ? false : !skipSaveDialog
+  const options = { url, saveAs }
   if (params.filename !== undefined) {
     if (typeof params.filename !== 'string' || params.filename.trim() === ''
       || params.filename.length > 255 || /[\\/:*?"<>|]/u.test(params.filename)
@@ -10850,12 +11843,18 @@ chrome.tabs.onRemoved.addListener(tabId => {
   overlayTabs.delete(tabId)
   activeDebuggerTargets.delete(tabId)
   browserDialogs.delete(tabId)
+  captureSessions.delete(tabId)
+  clearTabFrameState(tabId)
 })
 chrome.debugger.onEvent.addListener(onBrowserDialogEvent)
+chrome.debugger.onEvent.addListener(recordCaptureEvent)
+chrome.debugger.onEvent.addListener(recordFrameChildEvent)
 chrome.debugger.onDetach.addListener(source => {
   if (Number.isInteger(source.tabId)) {
     activeDebuggerTargets.delete(source.tabId)
     browserDialogs.delete(source.tabId)
+    captureSessions.delete(source.tabId)
+    clearTabFrameState(source.tabId)
   }
 })
 chrome.webNavigation.onCommitted.addListener(({ tabId, frameId, documentLifecycle, url }) => {

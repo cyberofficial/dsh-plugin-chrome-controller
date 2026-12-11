@@ -1,10 +1,46 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
 import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { chooseFileName, fileNameFromDisposition, isSimpleFileName, MAX_FILE_NAME_CHARS, requireBlobFileName, sanitizeFileName, saveWorkspaceFile } from '../lib/workspace-file.js'
+
+/**
+ * What kind of link this host can plant. A Windows host without the developer
+ * privilege refuses a file symlink with EPERM (#39), but a directory junction
+ * needs no privilege and resolves through realpath like a symlink does.
+ */
+const linkKind = probeLinkKind()
+const NO_LINK_REASON = 'this host cannot create a symbolic link or a directory junction'
+
+function probeLinkKind() {
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-chrome-link-probe-'))
+  try {
+    const target = join(directory, 'target')
+    mkdirSync(target)
+    try {
+      symlinkSync(target, join(directory, 'symlink'))
+      return 'symlink'
+    } catch {}
+    try {
+      symlinkSync(target, join(directory, 'junction'), 'junction')
+      return 'junction'
+    } catch {}
+    return 'none'
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+}
+
+/** Plant a link that resolves to `target`, using the kind this host permits. */
+async function plantLink(target, path) {
+  if (linkKind === 'symlink') return symlink(target, path)
+  if (linkKind === 'junction') return symlink(target, path, 'junction')
+  throw new Error('This host cannot create a symbolic link or a directory junction')
+}
 
 describe('blob: file names', () => {
   const blobUrl = 'blob:https://e.test/3f1c2b7e-9a41-4c52-8d6a-0b7f6f6a1c11'
@@ -160,22 +196,25 @@ describe('saveWorkspaceFile', () => {
     assert.equal(saved.relativePath, '../.tmp/downloads/a.pdf')
   })
 
-  it('refuses a download directory that is a symlink, and writes nothing through it', async () => {
+  it('refuses a download directory that is a symlink, and writes nothing through it', { skip: linkKind === 'none' && NO_LINK_REASON }, async () => {
     await mkdir(join(root, '.tmp'))
-    await symlink(outside, join(root, '.tmp', 'downloads'))
+    await plantLink(outside, join(root, '.tmp', 'downloads'))
     await assert.rejects(
       saveWorkspaceFile({ sandbox: passthroughSandbox(), workspaceRoot: root, cwd: root, fileName: 'a.pdf', data: Buffer.from('x') }),
       /must not be a symlink/u)
     assert.deepEqual(await readdir(outside), [])
   })
 
-  it('does not follow a planted symlink at the target name', async () => {
+  it('does not follow a planted symlink at the target name', { skip: linkKind === 'none' && NO_LINK_REASON }, async () => {
     await mkdir(join(root, '.tmp', 'downloads'), { recursive: true })
     await writeFile(join(outside, 'victim'), 'keep')
-    await symlink(join(outside, 'victim'), join(root, '.tmp', 'downloads', 'a.pdf'))
+    // A junction can only point at a directory, so it is planted at the file
+    // name itself: the writer must refuse to open through that reparse point.
+    await plantLink(linkKind === 'symlink' ? join(outside, 'victim') : outside, join(root, '.tmp', 'downloads', 'a.pdf'))
     const saved = await saveWorkspaceFile({ sandbox: passthroughSandbox(), workspaceRoot: root, cwd: root, fileName: 'a.pdf', data: Buffer.from('x') })
     assert.equal(saved.path, join(root, '.tmp', 'downloads', 'a (1).pdf'))
     assert.equal(await readFile(join(outside, 'victim'), 'utf8'), 'keep')
+    assert.deepEqual(await readdir(outside), ['victim'])
   })
 
   it('fails closed without a sandbox provider, and when the sandbox cannot confine', async () => {
@@ -230,9 +269,9 @@ describe('saveWorkspaceFile', () => {
     await assert.rejects(readdir(join(root, '.tmp')), { code: 'ENOENT' })
   })
 
-  it('keeps the download-directory symlink refusal on the unconfined path', async () => {
+  it('keeps the download-directory symlink refusal on the unconfined path', { skip: linkKind === 'none' && NO_LINK_REASON }, async () => {
     await mkdir(join(root, '.tmp'))
-    await symlink(outside, join(root, '.tmp', 'downloads'))
+    await plantLink(outside, join(root, '.tmp', 'downloads'))
     await assert.rejects(
       saveWorkspaceFile({ sandbox: unavailableSandbox(), workspaceRoot: root, cwd: root, fileName: 'a.pdf', data: Buffer.from('x'), allowUnconfined: true }),
       /must not be a symlink/u)
@@ -276,5 +315,34 @@ describe('saveWorkspaceFile', () => {
       saveWorkspaceFile({ sandbox, workspaceRoot: root, cwd: root, fileName: 'a.pdf', data: Buffer.from('x') }),
       /download directory changed/u)
     assert.deepEqual(await readdir(downloads), [])
+  })
+})
+
+// Issue #39: the symlink cases above are environmental, but a DSH file-writer
+// staging directory left in the checkout would still be a commit hazard. Pin
+// the ignore rule that keeps `git add -A` from sweeping one in.
+describe('checkout hygiene', () => {
+  it('ignores DSH atomic-write staging directories under lib/ and test/', async t => {
+    const repoRoot = fileURLToPath(new URL('..', import.meta.url))
+    const rules = await readFile(join(repoRoot, '.gitignore'), 'utf8')
+    assert.match(rules, /^\*\.tmpdir\/$/mu)
+    const checkIgnore = path => spawnSync('git', ['check-ignore', '--no-index', '--quiet', path], { cwd: repoRoot })
+    // A host without git, without the --no-index option, or outside a checkout
+    // cannot run the behavioral check; the ignore rule itself is still pinned above.
+    const unavailable = result => result.error !== undefined || result.status === 128 || result.status === 129
+    const stagedUnderLib = checkIgnore(join('lib', '.index.js.4242.6f1e2d4a.tmpdir', 'index.js.tmp'))
+    if (unavailable(stagedUnderLib)) {
+      t.skip('git check-ignore --no-index is not available here')
+      return
+    }
+    assert.equal(stagedUnderLib.status, 0, '.gitignore must ignore a staging directory left under lib/')
+    const stagedUnderTest = checkIgnore(join('test', '.workspace-file.test.js.7.0a1b.tmpdir', 'workspace-file.test.js.tmp'))
+    assert.equal(stagedUnderTest.status, 0)
+    const source = checkIgnore(join('lib', 'index.js'))
+    if (source.status === 128 || source.status === 129) {
+      t.skip('git check-ignore --no-index is not available here')
+      return
+    }
+    assert.equal(source.status, 1, '.gitignore must not ignore ordinary source files')
   })
 })

@@ -421,8 +421,16 @@ describe('page errors', () => {
     const fileType = await readFile(new URL('../lib/file-type.js', import.meta.url), 'utf8')
     assert.equal(worker.includes('throw new Error(String(detail))'), false, 'no page-exception throw skips the prefix')
     assert.ok(countMatches(worker, /PAGE_ERROR_PREFIX \+ String\(/gu) >= 7, 'every page-exception site is prefixed')
-    assert.ok(worker.includes('PAGE_ERROR_PREFIX + String(payload.error'), 'frame evaluation errors are marked')
-    assert.ok(worker.includes('PAGE_ERROR_PREFIX + payload.error'), 'frame payload errors are marked')
+    assert.match(
+      worker,
+      /function frameEvaluationReply\(frameId, response, maxChars\) \{[\s\S]*?throw new Error\(PAGE_ERROR_PREFIX \+ String\(detail\)\)/u,
+      'frame evaluation errors are marked',
+    )
+    assert.match(
+      worker,
+      /async function uploadToFrameFileInput\([\s\S]*?PAGE_ERROR_PREFIX \+ String\(query\.exceptionDetails/u,
+      'frame selector and upload errors are marked',
+    )
     assert.ok(worker.includes('PAGE_ERROR_PREFIX + wopi.error'), 'wopi payload errors are marked')
     assert.ok(worker.includes('PAGE_ERROR_PREFIX + error.message'), 'target resolution errors are marked')
     assert.ok(fileType.includes('PAGE_ERROR_PREFIX +'), 'the page-derived save error is marked')

@@ -1,1 +1,9 @@
 *.pem
+
+# DSH stages an atomic file replacement in a sibling directory named
+# .<file>.<pid>.<uuid>.tmpdir and removes it after the replace. On Windows a
+# refused replace can leave that directory in the checkout (a concurrent reader
+# of the target is one cause), where `git add -A` would sweep it into a commit.
+# Ignore the staging directories themselves so the guarantee does not depend on
+# the editor succeeding (#39).
+*.tmpdir/
