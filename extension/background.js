@@ -10373,10 +10373,14 @@ async function armCaptureDownloadSources(state, target) {
     ...(captureArmed ? { maxPostDataSize: MAX_NETWORK_BODY_CHARS } : {}),
   })
   await debuggerCommand(target, 'Page.enable')
-  // A page-initiated download would otherwise honour Chrome's own "Ask where
-  // to save each file" preference and block on a native Save As dialog, so the
-  // click would produce no download for the capture to claim. Suppress that
-  // dialog for this tab while armed and restore the normal behaviour in disarm.
+  // WIP: this call cannot work from a chrome.debugger extension session.
+  // Chrome refuses Page.setDownloadBehavior for an extension DevTools client
+  // (such clients may not write local files) and requires downloadPath for
+  // 'allow', so the command fails silently and Chrome's own "Ask where to save
+  // each file" preference can still block the click. It is kept, behind the
+  // catch, for the next attempt; the docs and tool description mark the
+  // Save As suppression as WIP. Until a fetch-based capture fallback lands,
+  // turn off Chrome's ask-where preference before using the capture tool.
   try {
     await debuggerCommand(target, 'Page.setDownloadBehavior', { behavior: 'allow' })
     state.downloadBehaviorArmed = true
