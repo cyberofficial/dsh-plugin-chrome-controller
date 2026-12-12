@@ -1,5 +1,5 @@
 import { applyDownloadDialogSetting, readSkipSaveDialogEnabled, saveDownloadDialogSetting } from './download-settings.js'
-import { applyTypeFastSetting, readTypeFastEnabled, saveTypeFastEnabled } from './type-fast-settings.js'
+import { applyTypeFastSetting, readTypeFastSetting, saveTypeFastEnabled } from './type-fast-settings.js'
 import { DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, NOTE_CONTEXT_MATCHING_KEY, normalizeDshOrigin, parseDomainFilterEntries } from './origin.js'
 import './overlay.js'
 
@@ -206,6 +206,7 @@ const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)')
 const { buildCursorPath, cursorTravelDurationMs, cursorPointAt } = globalThis.__dshCursorMotion
 let savedPairingCode = ''
 let activeTypingPreview
+let typeFastSettingLoaded = false
 
 const tabs = [...document.querySelectorAll('.settings-tabs [role="tab"]')]
 const panels = tabs.map(tab => document.getElementById(tab.getAttribute('aria-controls')))
@@ -751,9 +752,17 @@ async function initialize() {
     showStatus(error instanceof Error ? error.message : String(error), true)
   }
   try {
-    applyTypeFastSetting(allowTypeFastInput, await readTypeFastEnabled(chrome.storage))
+    const setting = await readTypeFastSetting(chrome.storage)
+    applyTypeFastSetting(allowTypeFastInput, setting.enabled)
+    typeFastSettingLoaded = setting.available
+    allowTypeFastInput.disabled = !setting.available
+    if (!setting.available) {
+      showStatus('Could not load the fast typing setting. Reload this page before changing it.', true)
+    }
   } catch {
     applyTypeFastSetting(allowTypeFastInput, false)
+    typeFastSettingLoaded = false
+    allowTypeFastInput.disabled = true
   }
   try {
     const connection = await chrome.storage.local.get(CONNECTION_SETTINGS_KEY)
@@ -965,8 +974,12 @@ form.addEventListener('submit', async event => {
   if (settings === undefined) return
   try {
     await chrome.storage.local.set({ [SETTINGS_KEY]: settings })
-    await saveTypeFastEnabled(chrome.storage, allowTypeFastInput.checked)
-    showStatus('Settings saved. They take effect on the next browser action.')
+    if (typeFastSettingLoaded) {
+      await saveTypeFastEnabled(chrome.storage, allowTypeFastInput.checked)
+      showStatus('Settings saved. They take effect on the next browser action.')
+    } else {
+      showStatus('Timing settings saved. The fast typing setting was not changed because it could not be loaded; reload this page to try again.', true)
+    }
   } catch (error) {
     showStatus(error instanceof Error ? error.message : String(error), true)
   }
@@ -977,6 +990,8 @@ resetButton.addEventListener('click', async () => {
     await chrome.storage.local.set({ [SETTINGS_KEY]: { ...DEFAULTS } })
     await saveTypeFastEnabled(chrome.storage, false)
     applyTypeFastSetting(allowTypeFastInput, false)
+    typeFastSettingLoaded = true
+    allowTypeFastInput.disabled = false
     activeTypingPreview?.abort()
     populate(DEFAULTS)
     showStatus('Restored the tested default settings.')

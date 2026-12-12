@@ -658,14 +658,37 @@ async function typeFastIntoTarget(target, text, signal) {
 }
 
 /**
+ * Type text at human keystroke pace into the focused field or a selector.
+ * Shared by page.typeHuman and the disabled type_fast fallback so the two
+ * paths cannot drift apart.
+ */
+async function typeHumanIntoField(tabId, text, selector, requestedDelayMs, signal) {
+  const settings = await getBehaviorSettings()
+  const delayMs = Number.isInteger(requestedDelayMs)
+    ? Math.max(0, Math.min(MAX_TYPE_DELAY_MS, requestedDelayMs))
+    : settings.baseFlightDelayMs
+  return withDebugger(tabId, async target => {
+    if (selector !== undefined) {
+      requireCssSelector(selector)
+      const nodeId = await querySelectorNode(target, selector)
+      await debuggerCommand(target, 'DOM.focus', { nodeId })
+    }
+    let prevChar = ''
+    for (const char of text) {
+      signal?.throwIfAborted()
+      await typeCharacter(target, char, prevChar, delayMs, settings, signal)
+      prevChar = char
+    }
+    return { tabId, typedCharacters: text.length, human: true, delayMs }
+  })
+}
+
+/**
  * Run a type_fast request. Fast typing is opt-in; when the setting is off,
  * fall back to the same per-character human timing as page.typeHuman.
  *
- * Maintenance note: the disabled branch duplicates the per-character loop in
- * page.typeHuman and page.fill, but the handlers resolve delay differently
- * (typeHuman accepts a per-call delayMs override). Keep the fallback
- * behaviourally identical to page.typeHuman until a shared helper is
- * extracted.
+ * Maintenance note: the disabled branch shares typeHumanIntoField, so it cannot
+ * drift from page.typeHuman. The enabled branch stays the unchanged hyper path.
  */
 async function typeFastOrHumanIntoField(tabId, params, signal) {
   const text = params.text
@@ -674,26 +697,8 @@ async function typeFastOrHumanIntoField(tabId, params, signal) {
     if (text.length > MAX_HUMAN_TEXT_CHARS) {
       throw new Error('Text must be a non-empty string of at most ' + String(MAX_HUMAN_TEXT_CHARS) + ' characters when fast typing is disabled')
     }
-    const settings = await getBehaviorSettings()
-    return withDebugger(tabId, async target => {
-      if (selector !== undefined) {
-        const nodeId = await querySelectorNode(target, selector)
-        await debuggerCommand(target, 'DOM.focus', { nodeId })
-      }
-      let prevChar = ''
-      for (const char of text) {
-        signal?.throwIfAborted()
-        await typeCharacter(target, char, prevChar, settings.baseFlightDelayMs, settings, signal)
-        prevChar = char
-      }
-      return {
-        tabId,
-        typedCharacters: text.length,
-        human: true,
-        delayMs: settings.baseFlightDelayMs,
-        ...(selector !== undefined ? { selector } : {}),
-      }
-    })
+    const result = await typeHumanIntoField(tabId, text, selector, undefined, signal)
+    return selector !== undefined ? { ...result, selector } : result
   }
   return withDebugger(tabId, async target => {
     if (selector !== undefined) {
@@ -3819,24 +3824,7 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
       if (typeof params.text !== 'string' || params.text.length === 0 || params.text.length > MAX_HUMAN_TEXT_CHARS) {
         throw new Error('Text must be a non-empty string of at most ' + String(MAX_HUMAN_TEXT_CHARS) + ' characters')
       }
-      const settings = await getBehaviorSettings()
-      const delayMs = Number.isInteger(params.delayMs)
-        ? Math.max(0, Math.min(MAX_TYPE_DELAY_MS, params.delayMs))
-        : settings.baseFlightDelayMs
-      return withDebugger(tabId, async target => {
-        if (params.selector !== undefined) {
-          requireCssSelector(params.selector)
-          const nodeId = await querySelectorNode(target, params.selector)
-          await debuggerCommand(target, 'DOM.focus', { nodeId })
-        }
-        let prevChar = ''
-        for (const char of params.text) {
-          signal?.throwIfAborted()
-          await typeCharacter(target, char, prevChar, delayMs, settings, signal)
-          prevChar = char
-        }
-        return { tabId, typedCharacters: params.text.length, human: true, delayMs }
-      })
+      return typeHumanIntoField(tabId, params.text, params.selector, params.delayMs, signal)
     }
     case 'page.mouseMove': {
       const tabId = requireTabId(params.tabId)

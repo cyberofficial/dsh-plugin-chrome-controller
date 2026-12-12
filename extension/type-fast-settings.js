@@ -20,14 +20,23 @@ export function typeFastEnabled(stored) {
  * Read the setting through extension storage. A storage failure is treated as
  * disabled, the same as an absent setting, so fast typing never becomes
  * available because storage could not be read.
+ *
+ * `available` distinguishes "stored off" from "could not read" so the Settings
+ * page can avoid writing a default over a value it could not load.
  */
-export async function readTypeFastEnabled(storage) {
+export async function readTypeFastSetting(storage) {
   try {
     const stored = (await storage.local.get(TYPE_FAST_SETTINGS_KEY))[TYPE_FAST_SETTINGS_KEY]
-    return typeFastEnabled(stored)
+    return { enabled: typeFastEnabled(stored), available: true }
   } catch {
-    return false
+    return { enabled: false, available: false }
   }
+}
+
+/** Read only the effective setting; an unreadable value is disabled. */
+export async function readTypeFastEnabled(storage) {
+  const setting = await readTypeFastSetting(storage)
+  return setting.enabled
 }
 
 /** Show the stored setting on a Settings-page checkbox. */

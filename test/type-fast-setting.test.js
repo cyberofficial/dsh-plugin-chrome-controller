@@ -5,6 +5,7 @@ import {
   TYPE_FAST_SETTINGS_KEY,
   applyTypeFastSetting,
   readTypeFastEnabled,
+  readTypeFastSetting,
   saveTypeFastEnabled,
   typeFastEnabled,
 } from '../extension/type-fast-settings.js'
@@ -13,6 +14,12 @@ const backgroundSource = await readFile(new URL('../extension/background.js', im
 const maxHumanMatch = /const MAX_HUMAN_TEXT_CHARS = ([\d_]+)/u.exec(backgroundSource)
 assert.ok(maxHumanMatch, 'MAX_HUMAN_TEXT_CHARS is present in background.js')
 const MAX_HUMAN_TEXT_CHARS = Number(maxHumanMatch[1].replaceAll('_', ''))
+const maxClipboardMatch = /const MAX_CLIPBOARD_TEXT_CHARS = ([\d_]+)/u.exec(backgroundSource)
+assert.ok(maxClipboardMatch, 'MAX_CLIPBOARD_TEXT_CHARS is present in background.js')
+const MAX_CLIPBOARD_TEXT_CHARS = Number(maxClipboardMatch[1].replaceAll('_', ''))
+const maxTypeDelayMatch = /const MAX_TYPE_DELAY_MS = ([\d_]+)/u.exec(backgroundSource)
+assert.ok(maxTypeDelayMatch, 'MAX_TYPE_DELAY_MS is present in background.js')
+const MAX_TYPE_DELAY_MS = Number(maxTypeDelayMatch[1].replaceAll('_', ''))
 
 function fakeStorage({ stored, rejects = false } = {}) {
   const calls = { get: [], set: [] }
@@ -64,12 +71,14 @@ function extractSwitchCase(source, marker) {
 }
 
 async function loadTypeFastField() {
+  const humanSource = extractFunction(backgroundSource, 'typeHumanIntoField')
   const fnSource = extractFunction(backgroundSource, 'typeFastOrHumanIntoField')
   return (dependencies, text, selector, signal) => {
     const factory = new Function(
       'chrome', 'withDebugger', 'querySelectorNode', 'debuggerCommand', 'typeCharacter',
-      'typeFastIntoTarget', 'readTypeFastEnabled', 'getBehaviorSettings', 'MAX_HUMAN_TEXT_CHARS',
-      fnSource + '\nreturn typeFastOrHumanIntoField',
+      'typeFastIntoTarget', 'readTypeFastEnabled', 'getBehaviorSettings', 'requireCssSelector',
+      'MAX_HUMAN_TEXT_CHARS', 'MAX_CLIPBOARD_TEXT_CHARS', 'MAX_TYPE_DELAY_MS',
+      humanSource + '\n' + fnSource + '\nreturn typeFastOrHumanIntoField',
     )
     return factory(
       { storage: {} },
@@ -80,7 +89,10 @@ async function loadTypeFastField() {
       dependencies.typeFastIntoTarget,
       dependencies.readTypeFastEnabled,
       dependencies.getBehaviorSettings,
+      () => {},
       MAX_HUMAN_TEXT_CHARS,
+      MAX_CLIPBOARD_TEXT_CHARS,
+      MAX_TYPE_DELAY_MS,
     )(42, { text, selector }, signal)
   }
 }
@@ -125,6 +137,15 @@ describe('type fast setting storage', () => {
   it('reads off when storage is empty', async () => {
     const { storage } = fakeStorage()
     assert.equal(await readTypeFastEnabled(storage), false)
+  })
+
+  it('distinguishes stored off from an unreadable setting', async () => {
+    const empty = await readTypeFastSetting(fakeStorage().storage)
+    assert.deepEqual(empty, { enabled: false, available: true })
+    const unreadable = await readTypeFastSetting(fakeStorage({ rejects: true }).storage)
+    assert.deepEqual(unreadable, { enabled: false, available: false })
+    const enabled = await readTypeFastSetting(fakeStorage({ stored: { enabled: true } }).storage)
+    assert.deepEqual(enabled, { enabled: true, available: true })
   })
 
   it('reads the stored enabled value', async () => {
@@ -210,6 +231,17 @@ describe('type fast fallback behavior', () => {
     assert.deepEqual(fixture.calls.characters, [])
   })
 
+  it('keeps the enabled fast path up to the clipboard limit', async () => {
+    assert.equal(MAX_CLIPBOARD_TEXT_CHARS, 1_000_000)
+    const fixture = typingFixture(true)
+    const text = 'a'.repeat(MAX_CLIPBOARD_TEXT_CHARS)
+    const result = await runTypeFast(fixture.dependencies, text, undefined)
+    assert.equal(result.hyper, true)
+    assert.equal(result.typedCharacters, MAX_CLIPBOARD_TEXT_CHARS)
+    assert.equal(fixture.calls.fast, 1)
+    assert.deepEqual(fixture.calls.characters, [])
+  })
+
   it('honors the abort signal between fallback characters', async () => {
     const fixture = typingFixture(false)
     let checks = 0
@@ -242,21 +274,37 @@ describe('type fast setting surface', () => {
   it('loads, saves, and resets the toggle through the shared helper', async () => {
     const options = await read('extension/options.js')
     assert.match(options, /from '\.\/type-fast-settings\.js'/u)
-    assert.match(options, /applyTypeFastSetting\(allowTypeFastInput, await readTypeFastEnabled\(chrome\.storage\)\)/u)
+    assert.match(options, /const setting = await readTypeFastSetting\(chrome\.storage\)/u)
+    assert.match(options, /typeFastSettingLoaded = setting\.available/u)
+    assert.match(options, /allowTypeFastInput\.disabled = !setting\.available/u)
+    assert.match(options, /if \(typeFastSettingLoaded\) \{/u)
     assert.match(options, /await saveTypeFastEnabled\(chrome\.storage, allowTypeFastInput\.checked\)/u)
     assert.match(options, /await saveTypeFastEnabled\(chrome\.storage, false\)/u)
     assert.match(options, /applyTypeFastSetting\(allowTypeFastInput, false\)/u)
+  })
+
+  it('refuses to overwrite a setting it could not load until reset is explicit', async () => {
+    const options = await read('extension/options.js')
+    assert.match(options, /The fast typing setting was not changed because it could not be loaded/u)
+    assert.match(options, /typeFastSettingLoaded = true/u)
   })
 
   it('gates the service worker typeFast handler and falls back to human typing', async () => {
     assert.equal(MAX_HUMAN_TEXT_CHARS, 2000)
     assert.match(backgroundSource, /import \{ readTypeFastEnabled \} from '\.\/type-fast-settings\.js'/u)
     assert.match(backgroundSource, /if \(!\(await readTypeFastEnabled\(chrome\.storage\)\)\)/u)
-    assert.match(backgroundSource, /await typeCharacter\(target, char, prevChar, settings\.baseFlightDelayMs, settings, signal\)/u)
-    assert.match(backgroundSource, /human: true,\s*\n\s*delayMs: settings\.baseFlightDelayMs/u)
+    assert.match(backgroundSource, /await typeCharacter\(target, char, prevChar, delayMs, settings, signal\)/u)
+    const humanHelper = extractFunction(backgroundSource, 'typeHumanIntoField')
+    assert.match(humanHelper, /human: true, delayMs/u)
     const typeFastCase = extractSwitchCase(backgroundSource, "case 'page.typeFast': {")
     assert.match(typeFastCase, /return typeFastOrHumanIntoField\(tabId, params, signal\)/u)
     assert.doesNotMatch(typeFastCase, /typeFastIntoTarget|typeCharacter/u)
+    const helper = extractFunction(backgroundSource, 'typeFastOrHumanIntoField')
+    assert.match(helper, /await typeHumanIntoField\(tabId, text, selector, undefined, signal\)/u)
+    assert.doesNotMatch(helper, /typeCharacter/u)
+    const humanCase = extractSwitchCase(backgroundSource, "case 'page.typeHuman': {")
+    assert.match(humanCase, /return typeHumanIntoField\(tabId, params\.text, params\.selector, params\.delayMs, signal\)/u)
+    assert.doesNotMatch(humanCase, /typeCharacter|withDebugger/u)
   })
 
   it('documents that the setting defaults off and silently falls back', async () => {
