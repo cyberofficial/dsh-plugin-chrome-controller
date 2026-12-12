@@ -17,6 +17,7 @@ import { normalizeText, selectElementTarget, validateTargetDeclaration } from '.
 import { SENSITIVE_QUERY_KEY, elideDataUrl, sanitizeEvaluationValue } from './evaluation-sanitize.js'
 import { PAGE_ERROR_PREFIX } from './page-content.js'
 import { readSkipSaveDialogEnabled } from './download-settings.js'
+import { readTypeFastEnabled } from './type-fast-settings.js'
 import {
   chooseFrameContext,
   createFrameStamp,
@@ -654,6 +655,54 @@ async function typeFastIntoTarget(target, text, signal) {
     await typeCharacter(target, char, prevChar, 0, FAST_TYPE_SETTINGS, signal)
     prevChar = char
   }
+}
+
+/**
+ * Run a type_fast request. Fast typing is opt-in; when the setting is off,
+ * fall back to the same per-character human timing as page.typeHuman.
+ *
+ * Maintenance note: the disabled branch duplicates the per-character loop in
+ * page.typeHuman and page.fill, but the handlers resolve delay differently
+ * (typeHuman accepts a per-call delayMs override). Keep the fallback
+ * behaviourally identical to page.typeHuman until a shared helper is
+ * extracted.
+ */
+async function typeFastOrHumanIntoField(tabId, params, signal) {
+  const text = params.text
+  const selector = params.selector
+  if (!(await readTypeFastEnabled(chrome.storage))) {
+    if (text.length > MAX_HUMAN_TEXT_CHARS) {
+      throw new Error('Text must be a non-empty string of at most ' + String(MAX_HUMAN_TEXT_CHARS) + ' characters when fast typing is disabled')
+    }
+    const settings = await getBehaviorSettings()
+    return withDebugger(tabId, async target => {
+      if (selector !== undefined) {
+        const nodeId = await querySelectorNode(target, selector)
+        await debuggerCommand(target, 'DOM.focus', { nodeId })
+      }
+      let prevChar = ''
+      for (const char of text) {
+        signal?.throwIfAborted()
+        await typeCharacter(target, char, prevChar, settings.baseFlightDelayMs, settings, signal)
+        prevChar = char
+      }
+      return {
+        tabId,
+        typedCharacters: text.length,
+        human: true,
+        delayMs: settings.baseFlightDelayMs,
+        ...(selector !== undefined ? { selector } : {}),
+      }
+    })
+  }
+  return withDebugger(tabId, async target => {
+    if (selector !== undefined) {
+      const nodeId = await querySelectorNode(target, selector)
+      await debuggerCommand(target, 'DOM.focus', { nodeId })
+    }
+    await typeFastIntoTarget(target, text, signal)
+    return { tabId, typedCharacters: text.length, hyper: true, ...(selector !== undefined ? { selector } : {}) }
+  })
 }
 
 /**
@@ -3346,6 +3395,10 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         }
         // Hyper fallback: type the preloaded text as fast as possible (per-keystroke),
         // then verify the written text and retry once after clearing on mismatch.
+        // Scope note: this paste recovery path deliberately ignores the
+        // dshBrowserTypeFastSettings opt-in. The setting governs model-requested
+        // dsh_browser_type_fast and type_fast sequence steps, not paste's
+        // no-clipboard fallback; keep the options copy explicit about that.
         await focusTarget()
         await typeFastIntoTarget(target, text, signal)
         let verified = fieldTextOf(await readFieldText(target, params.selector)).includes(text)
@@ -3371,14 +3424,7 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         throw new Error('Text must be a non-empty string of at most ' + String(MAX_CLIPBOARD_TEXT_CHARS) + ' characters')
       }
       if (params.selector !== undefined) requireCssSelector(params.selector, 'The type_fast CSS selector')
-      return withDebugger(tabId, async target => {
-        if (params.selector !== undefined) {
-          const nodeId = await querySelectorNode(target, params.selector)
-          await debuggerCommand(target, 'DOM.focus', { nodeId })
-        }
-        await typeFastIntoTarget(target, params.text, signal)
-        return { tabId, typedCharacters: params.text.length, hyper: true, ...(params.selector !== undefined ? { selector: params.selector } : {}) }
-      })
+      return typeFastOrHumanIntoField(tabId, params, signal)
     }
     case 'page.snapshot': {
       const tabId = requireTabId(params.tabId)

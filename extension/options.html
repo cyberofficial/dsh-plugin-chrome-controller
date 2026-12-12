@@ -139,6 +139,12 @@
             <h2>Interaction timing</h2>
             <p class="panel-intro">Adjust how the extension types, moves the cursor, and spaces out actions. The defaults are the tested baseline.</p>
             <form id="settings-form" novalidate>
+              <section class="settings-group" aria-labelledby="type-fast-title">
+                <h3 id="type-fast-title">Fast typing</h3>
+                <p class="group-intro"><code>Allow dsh_browser_type_fast</code> stays off unless you turn it on. When it is off, <code>dsh_browser_type_fast</code> requests and <code>type_fast</code> sequence steps silently use the human keystroke timing settings below, up to 2,000 characters. The paste tool's own fast fallback is separate.</p>
+                <label class="check"><input id="allow-type-fast" type="checkbox" aria-describedby="allow-type-fast-help"> Allow <code>dsh_browser_type_fast</code></label>
+                <p id="allow-type-fast-help" class="group-intro">When allowed, DSH can enter text with typing delays set to zero. This is faster but less human-like.</p>
+              </section>
               <section class="typing-preview" aria-labelledby="typing-preview-title">
                 <h3 id="typing-preview-title">Typing preview</h3>
                 <p>Watch the same sentence typed three times using your current typing settings, including unsaved changes.</p>

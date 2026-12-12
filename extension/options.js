@@ -1,4 +1,5 @@
 import { applyDownloadDialogSetting, readSkipSaveDialogEnabled, saveDownloadDialogSetting } from './download-settings.js'
+import { applyTypeFastSetting, readTypeFastEnabled, saveTypeFastEnabled } from './type-fast-settings.js'
 import { DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, NOTE_CONTEXT_MATCHING_KEY, normalizeDshOrigin, parseDomainFilterEntries } from './origin.js'
 import './overlay.js'
 
@@ -198,6 +199,7 @@ const previewOutput = document.querySelector('#typing-preview-output')
 const previewStatus = document.querySelector('#typing-preview-status')
 const previewKey = document.querySelector('#typing-preview-key')
 const previewProgress = document.querySelector('#typing-preview-progress')
+const allowTypeFastInput = document.querySelector('#allow-type-fast')
 const inputs = new Map()
 const refreshComparisons = []
 const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)')
@@ -749,6 +751,11 @@ async function initialize() {
     showStatus(error instanceof Error ? error.message : String(error), true)
   }
   try {
+    applyTypeFastSetting(allowTypeFastInput, await readTypeFastEnabled(chrome.storage))
+  } catch {
+    applyTypeFastSetting(allowTypeFastInput, false)
+  }
+  try {
     const connection = await chrome.storage.local.get(CONNECTION_SETTINGS_KEY)
     originInput.value = connection?.[CONNECTION_SETTINGS_KEY]?.origin ?? DEFAULT_DSH_ORIGIN
     const code = connection?.[CONNECTION_SETTINGS_KEY]?.pairingCode
@@ -958,6 +965,7 @@ form.addEventListener('submit', async event => {
   if (settings === undefined) return
   try {
     await chrome.storage.local.set({ [SETTINGS_KEY]: settings })
+    await saveTypeFastEnabled(chrome.storage, allowTypeFastInput.checked)
     showStatus('Settings saved. They take effect on the next browser action.')
   } catch (error) {
     showStatus(error instanceof Error ? error.message : String(error), true)
@@ -967,6 +975,8 @@ form.addEventListener('submit', async event => {
 resetButton.addEventListener('click', async () => {
   try {
     await chrome.storage.local.set({ [SETTINGS_KEY]: { ...DEFAULTS } })
+    await saveTypeFastEnabled(chrome.storage, false)
+    applyTypeFastSetting(allowTypeFastInput, false)
     activeTypingPreview?.abort()
     populate(DEFAULTS)
     showStatus('Restored the tested default settings.')
