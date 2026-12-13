@@ -13,8 +13,10 @@ import { call, fakePluginContext, pairAndAnswer } from './helpers/plugin-harness
 // The service worker registers Chrome listeners at load, so it cannot be
 // imported here. frameSnapshotPayload is injected into frames as a
 // self-contained function, so its source can be evaluated with a fake DOM.
+// The pattern accepts CRLF so a Windows checkout (core.autocrlf) still loads it.
+const extractFrameSnapshotPayload = text => /function frameSnapshotPayload\([\s\S]*?\r?\n\}\r?\n/u.exec(text)
 const source = await readFile(new URL('../extension/background.js', import.meta.url), 'utf8')
-const match = /function frameSnapshotPayload\([\s\S]*?\n\}\n/u.exec(source)
+const match = extractFrameSnapshotPayload(source)
 assert.ok(match, 'frameSnapshotPayload is present in background.js')
 
 function fakeFrame({ anchors = [], href = 'https://shop.test/account' } = {}) {
@@ -39,6 +41,13 @@ function link(text, url) {
 const LONG_TEXT = 'x'.repeat(200)
 
 describe('frameSnapshotPayload behavior', () => {
+  it('is extracted from a CRLF checkout of background.js', () => {
+    const crlf = source.replace(/\r?\n/gu, '\r\n')
+    const extracted = extractFrameSnapshotPayload(crlf)
+    assert.ok(extracted, 'frameSnapshotPayload is found in a CRLF copy')
+    assert.equal(extracted[0].replace(/\r\n/gu, '\n'), match[0].replace(/\r\n/gu, '\n'))
+  })
+
   const run = (anchors, maxChars, maxLinks, includeLinks) => {
     return loadFrameSnapshotPayload(fakeFrame({ anchors }))(
     maxChars, maxLinks, includeLinks, TOKEN_MASK_RULES, TOKEN_MASK_REPLACEMENT,
