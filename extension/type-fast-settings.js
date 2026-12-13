@@ -4,9 +4,12 @@
  * both read and write the stored value the same way.
  *
  * Scope: this setting governs dsh_browser_type_fast and type_fast sequence
- * steps only. The paste tool has its own pre-existing hyper fallback for the
- * no-clipboard case, and that fallback intentionally stays fast while this
- * setting is off. Keep that boundary stated in the options copy and docs.
+ * steps only. The paste tool has its own pre-existing hyper fallback, which
+ * runs when clipboard access is disabled, when the clipboard write fails, and
+ * when the pasted text does not verify. That fallback intentionally stays fast
+ * while this setting is off. dsh_browser_type_human is also outside this
+ * setting, including its delayMs: 0 option. Keep that boundary stated in the
+ * options copy and docs.
  */
 export const TYPE_FAST_SETTINGS_KEY = 'dshBrowserTypeFastSettings'
 
@@ -47,4 +50,33 @@ export function applyTypeFastSetting(checkbox, enabled) {
 /** Persist the Settings-page checkbox as the stored setting. */
 export async function saveTypeFastEnabled(storage, enabled) {
   await storage.local.set({ [TYPE_FAST_SETTINGS_KEY]: { enabled: enabled === true } })
+}
+
+/**
+ * Load the stored setting into the Settings-page checkbox. When the value
+ * could not be read, the checkbox is disabled so a submit cannot silently
+ * write a default over an enabled choice that was not visible.
+ *
+ * @returns {Promise<{ enabled: boolean, available: boolean }>}
+ */
+export async function loadTypeFastSettingInto(storage, checkbox) {
+  const setting = await readTypeFastSetting(storage)
+  applyTypeFastSetting(checkbox, setting.enabled)
+  checkbox.disabled = !setting.available
+  return setting
+}
+
+/**
+ * Persist the checkbox on submit only when the page loaded the stored value.
+ * Returns whether a write happened, so the caller can keep the existing
+ * warning for the unreadable case instead of overwriting it. Only `saved` is
+ * reported: `loaded` is false both when storage could not be read and when the
+ * page declined to load it, so an availability result here would be ambiguous.
+ *
+ * @returns {Promise<{ saved: boolean }>}
+ */
+export async function saveTypeFastSettingOnSubmit(storage, checkbox, loaded) {
+  if (loaded !== true) return { saved: false }
+  await saveTypeFastEnabled(storage, checkbox?.checked === true)
+  return { saved: true }
 }

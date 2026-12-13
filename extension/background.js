@@ -660,7 +660,8 @@ async function typeFastIntoTarget(target, text, signal) {
 /**
  * Type text at human keystroke pace into the focused field or a selector.
  * Shared by page.typeHuman and the disabled type_fast fallback so the two
- * paths cannot drift apart.
+ * paths cannot drift apart. Callers enforce the MAX_HUMAN_TEXT_CHARS limit
+ * before calling; this helper types whatever text it is given.
  */
 async function typeHumanIntoField(tabId, text, selector, requestedDelayMs, signal) {
   const settings = await getBehaviorSettings()
@@ -695,7 +696,9 @@ async function typeFastOrHumanIntoField(tabId, params, signal) {
   const selector = params.selector
   if (!(await readTypeFastEnabled(chrome.storage))) {
     if (text.length > MAX_HUMAN_TEXT_CHARS) {
-      throw new Error('Text must be a non-empty string of at most ' + String(MAX_HUMAN_TEXT_CHARS) + ' characters when fast typing is disabled')
+      throw new Error('Text must be a non-empty string of at most ' + String(MAX_HUMAN_TEXT_CHARS)
+        + ' characters when fast typing is disabled. Enable Allow dsh_browser_type_fast in the extension Settings'
+        + ' to type more than ' + String(MAX_HUMAN_TEXT_CHARS) + ' characters, or split the text.')
     }
     const result = await typeHumanIntoField(tabId, text, selector, undefined, signal)
     return selector !== undefined ? { ...result, selector } : result
@@ -3401,9 +3404,11 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         // Hyper fallback: type the preloaded text as fast as possible (per-keystroke),
         // then verify the written text and retry once after clearing on mismatch.
         // Scope note: this paste recovery path deliberately ignores the
-        // dshBrowserTypeFastSettings opt-in. The setting governs model-requested
-        // dsh_browser_type_fast and type_fast sequence steps, not paste's
-        // no-clipboard fallback; keep the options copy explicit about that.
+        // dshBrowserTypeFastSettings opt-in. It runs when clipboard access is
+        // disabled, when the clipboard write fails, and when the pasted text
+        // does not verify; the setting governs model-requested
+        // dsh_browser_type_fast and type_fast sequence steps instead. Keep the
+        // options copy and docs explicit about that boundary.
         await focusTarget()
         await typeFastIntoTarget(target, text, signal)
         let verified = fieldTextOf(await readFieldText(target, params.selector)).includes(text)

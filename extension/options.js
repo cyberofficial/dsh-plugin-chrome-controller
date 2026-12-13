@@ -1,5 +1,5 @@
 import { applyDownloadDialogSetting, readSkipSaveDialogEnabled, saveDownloadDialogSetting } from './download-settings.js'
-import { applyTypeFastSetting, readTypeFastSetting, saveTypeFastEnabled } from './type-fast-settings.js'
+import { applyTypeFastSetting, loadTypeFastSettingInto, saveTypeFastEnabled, saveTypeFastSettingOnSubmit } from './type-fast-settings.js'
 import { DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, NOTE_CONTEXT_MATCHING_KEY, normalizeDshOrigin, parseDomainFilterEntries } from './origin.js'
 import './overlay.js'
 
@@ -9,6 +9,7 @@ const CLIPBOARD_SETTINGS_KEY = 'dshBrowserClipboardSettings'
 const UNSAFE_DOWNLOADS_SETTINGS_KEY = 'dshBrowserUnsafeDownloadsSettings'
 const PAIRING_SETTINGS_PATH = '/api/dsh-browser-extension/pairing'
 const PAIRING_CODE_PATTERN = /^[A-Za-z0-9_-]{24}$/u
+const TYPE_FAST_UNREADABLE_MESSAGE = 'Could not load the fast typing setting. Reload this page before changing it.'
 
 const DEFAULTS = {
   baseFlightDelayMs: 110,
@@ -738,10 +739,33 @@ bindPreviewButton(previewButton, previewStatus, 'Play preview', 'Stop preview', 
 })
 
 async function initialize() {
+  // Load the fast typing setting before anything that can return early, so a
+  // storage access-level failure cannot leave the checkbox showing a default
+  // over an enabled stored value.
+  let fastTypingWarning = ''
+  try {
+    const setting = await loadTypeFastSettingInto(chrome.storage, allowTypeFastInput)
+    typeFastSettingLoaded = setting.available
+    if (!setting.available) fastTypingWarning = TYPE_FAST_UNREADABLE_MESSAGE
+  } catch {
+    // readTypeFastSetting already turns a storage failure into an unavailable
+    // setting; this branch only covers an unexpected page fault and must not
+    // throw again while reporting it.
+    typeFastSettingLoaded = false
+    fastTypingWarning = TYPE_FAST_UNREADABLE_MESSAGE
+    if (allowTypeFastInput !== null) {
+      applyTypeFastSetting(allowTypeFastInput, false)
+      allowTypeFastInput.disabled = true
+    }
+  }
+  const showInitializeError = message => {
+    showStatus(fastTypingWarning === '' ? message : fastTypingWarning + ' ' + message, true)
+  }
+  if (fastTypingWarning !== '') showStatus(fastTypingWarning, true)
   try {
     await chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' })
   } catch (error) {
-    showStatus(error instanceof Error ? error.message : String(error), true)
+    showInitializeError(error instanceof Error ? error.message : String(error))
     return
   }
   try {
@@ -749,20 +773,7 @@ async function initialize() {
     populate({ ...DEFAULTS, ...(stored[SETTINGS_KEY] ?? {}) })
   } catch (error) {
     populate(DEFAULTS)
-    showStatus(error instanceof Error ? error.message : String(error), true)
-  }
-  try {
-    const setting = await readTypeFastSetting(chrome.storage)
-    applyTypeFastSetting(allowTypeFastInput, setting.enabled)
-    typeFastSettingLoaded = setting.available
-    allowTypeFastInput.disabled = !setting.available
-    if (!setting.available) {
-      showStatus('Could not load the fast typing setting. Reload this page before changing it.', true)
-    }
-  } catch {
-    applyTypeFastSetting(allowTypeFastInput, false)
-    typeFastSettingLoaded = false
-    allowTypeFastInput.disabled = true
+    showInitializeError(error instanceof Error ? error.message : String(error))
   }
   try {
     const connection = await chrome.storage.local.get(CONNECTION_SETTINGS_KEY)
@@ -974,12 +985,10 @@ form.addEventListener('submit', async event => {
   if (settings === undefined) return
   try {
     await chrome.storage.local.set({ [SETTINGS_KEY]: settings })
-    if (typeFastSettingLoaded) {
-      await saveTypeFastEnabled(chrome.storage, allowTypeFastInput.checked)
-      showStatus('Settings saved. They take effect on the next browser action.')
-    } else {
-      showStatus('Timing settings saved. The fast typing setting was not changed because it could not be loaded; reload this page to try again.', true)
-    }
+    const fastTyping = await saveTypeFastSettingOnSubmit(chrome.storage, allowTypeFastInput, typeFastSettingLoaded)
+    showStatus(fastTyping.saved
+      ? 'Settings saved. They take effect on the next browser action.'
+      : 'Timing settings saved. The fast typing setting was not changed because it could not be loaded; reload this page to try again.', !fastTyping.saved)
   } catch (error) {
     showStatus(error instanceof Error ? error.message : String(error), true)
   }

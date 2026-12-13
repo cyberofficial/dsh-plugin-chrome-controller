@@ -141,7 +141,7 @@
             <form id="settings-form" novalidate>
               <section class="settings-group" aria-labelledby="type-fast-title">
                 <h3 id="type-fast-title">Fast typing</h3>
-                <p class="group-intro"><code>Allow dsh_browser_type_fast</code> stays off unless you turn it on. When it is off, <code>dsh_browser_type_fast</code> requests and <code>type_fast</code> sequence steps silently use the human keystroke timing settings below, up to 2,000 characters. The paste tool's own fast fallback is separate.</p>
+                <p class="group-intro"><code>Allow dsh_browser_type_fast</code> stays off unless you turn it on. When it is off, <code>dsh_browser_type_fast</code> requests and <code>type_fast</code> sequence steps silently use the human keystroke timing settings below, up to 2,000 characters. That fallback runs at human pace, so a long one can exceed DSH's 30-second default operation timeout; raise <code>operationTimeoutMs</code> for it. This setting governs only those two paths. The paste tool's own fast fallback still types at zero delay while this is off, including when clipboard access is on but the paste does not verify. <code>dsh_browser_type_human</code> with <code>delayMs: 0</code> is also separate.</p>
                 <label class="check"><input id="allow-type-fast" type="checkbox" aria-describedby="allow-type-fast-help"> Allow <code>dsh_browser_type_fast</code></label>
                 <p id="allow-type-fast-help" class="group-intro">When allowed, DSH can enter text with typing delays set to zero. This is faster but less human-like.</p>
               </section>

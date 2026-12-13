@@ -144,13 +144,21 @@
 
   function scheduleIdleHide() {
     clearIdleHide()
-    idleHideTimer = setTimeout(() => {
+    // Compare the handle inside the callback: a callback that was already
+    // queued when a new movement cleared its timer must not hide the cursor
+    // early or drop the handle of the newer timer.
+    const id = setTimeout(() => {
+      if (idleHideTimer !== id) return
       idleHideTimer = undefined
       setVisible(false)
     }, CURSOR_IDLE_HIDE_MS)
+    idleHideTimer = id
   }
 
-  /** Show the cursor for new activity and restart the idle-hide countdown. */
+  /**
+   * Show the cursor for new activity and restart the idle-hide countdown. An
+   * explicit hide is not sticky: the next movement or show brings it back.
+   */
   function wakeCursor() {
     setVisible(true)
     scheduleIdleHide()
@@ -205,7 +213,7 @@
       return
     }
     wakeCursor()
-    if (!animate || !visible) {
+    if (!animate) {
       setCursorPosition(x, y)
       sendArrival(moveSequence)
       activeMoveSequence = undefined

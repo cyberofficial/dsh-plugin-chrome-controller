@@ -22,6 +22,21 @@ function extractFunction(source, name) {
   throw new Error('could not extract ' + name)
 }
 
+function extractArrow(source, marker) {
+  const markerAt = source.indexOf(marker)
+  assert.ok(markerAt >= 0, marker + ' is present in overlay.js')
+  let index = source.indexOf('{', markerAt + marker.length)
+  let depth = 0
+  for (; index < source.length; index += 1) {
+    if (source[index] === '{') depth += 1
+    if (source[index] === '}') {
+      depth -= 1
+      if (depth === 0) return '() => ' + source.slice(source.indexOf('{', markerAt + marker.length), index + 1)
+    }
+  }
+  throw new Error('could not extract the arrow after ' + marker)
+}
+
 function loadIdleHideModel() {
   const timers = new Map()
   let nextTimerId = 0
@@ -39,6 +54,7 @@ function loadIdleHideModel() {
         wake: wakeCursor,
         clear: clearIdleHide,
         visible: () => visible,
+        handle: () => idleHideTimer,
         states,
       }
     `,
@@ -71,15 +87,47 @@ describe('virtual cursor idle hide', () => {
   it('restarts the countdown on new activity and clears it on explicit hide', () => {
     const model = loadIdleHideModel()
     model.wake()
+    const [{ callback }] = [...model.timers.values()]
     model.wake()
     assert.equal(model.timers.size, 1, 'the first timer was cleared')
     model.clear()
     assert.equal(model.timers.size, 0)
-    assert.equal(model.visible(), true, 'clearing the timer does not emit a state change')
+    callback()
+    assert.equal(model.visible(), true, 'a queued callback cannot hide the cursor after an explicit hide')
+    assert.equal(model.handle(), undefined)
+  })
+
+  it('ignores a timer callback that was already queued when movement restarted it', () => {
+    const model = loadIdleHideModel()
+    model.wake()
+    const firstId = [...model.timers.keys()][0]
+    const firstCallback = model.timers.get(firstId).callback
+    model.wake()
+    const secondId = [...model.timers.keys()][0]
+    assert.notEqual(firstId, secondId)
+    firstCallback()
+    assert.equal(model.visible(), true, 'the stale callback must not hide the cursor')
+    assert.equal(model.handle(), secondId, 'the newer timer keeps its handle')
+    model.timers.get(secondId).callback()
+    assert.equal(model.handle(), undefined)
+    assert.equal(model.visible(), false)
+  })
+
+  it('reschedules the countdown on pageshow only while the cursor is visible', () => {
+    const arrow = extractArrow(overlaySource, "window.addEventListener('pageshow', ")
+    const build = new Function('host', 'install', 'visible', 'scheduleIdleHide', 'return (' + arrow + ')')
+    const calls = { install: 0, schedule: 0 }
+    const run = (host, visible) => build(host, () => { calls.install += 1 }, visible, () => { calls.schedule += 1 })()
+    run(null, true)
+    assert.deepEqual(calls, { install: 0, schedule: 0 })
+    run({}, true)
+    assert.deepEqual(calls, { install: 1, schedule: 1 })
+    run({}, false)
+    assert.deepEqual(calls, { install: 2, schedule: 1 })
   })
 
   it('wires wake into movement and show, and clear into explicit hide', () => {
-    assert.match(overlaySource, /wakeCursor\(\)\s*\n\s*if \(!animate \|\| !visible\)/u)
+    assert.match(overlaySource, /wakeCursor\(\)\s*\n\s*if \(!animate\)/u)
     assert.match(overlaySource, /message\?\.type === 'DSH_CURSOR_SHOW'\) \{\s*\n\s*wakeCursor\(\)/u)
     assert.match(overlaySource, /message\?\.type === 'DSH_CURSOR_HIDE'\) \{\s*\n\s*clearIdleHide\(\)\s*\n\s*setVisible\(false\)/u)
   })

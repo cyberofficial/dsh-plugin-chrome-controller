@@ -4,9 +4,11 @@ import { describe, it } from 'node:test'
 import {
   TYPE_FAST_SETTINGS_KEY,
   applyTypeFastSetting,
+  loadTypeFastSettingInto,
   readTypeFastEnabled,
   readTypeFastSetting,
   saveTypeFastEnabled,
+  saveTypeFastSettingOnSubmit,
   typeFastEnabled,
 } from '../extension/type-fast-settings.js'
 
@@ -176,6 +178,43 @@ describe('type fast setting storage', () => {
     applyTypeFastSetting(checkbox, true)
     assert.equal(checkbox.checked, true)
   })
+
+  it('loads the stored value into the checkbox and disables it when unreadable', async () => {
+    const checkbox = { checked: false, disabled: false }
+    const enabled = await loadTypeFastSettingInto(fakeStorage({ stored: { enabled: true } }).storage, checkbox)
+    assert.deepEqual(enabled, { enabled: true, available: true })
+    assert.equal(checkbox.checked, true)
+    assert.equal(checkbox.disabled, false)
+    const unreadable = await loadTypeFastSettingInto(fakeStorage({ rejects: true }).storage, checkbox)
+    assert.deepEqual(unreadable, { enabled: false, available: false })
+    assert.equal(checkbox.checked, false)
+    assert.equal(checkbox.disabled, true)
+  })
+
+  it('loads a default-off or stored-off setting as available and unchecked', async () => {
+    const empty = { checked: true, disabled: true }
+    assert.deepEqual(await loadTypeFastSettingInto(fakeStorage().storage, empty), { enabled: false, available: true })
+    assert.equal(empty.checked, false)
+    assert.equal(empty.disabled, false)
+    const checkbox = { checked: true, disabled: true }
+    const setting = await loadTypeFastSettingInto(fakeStorage({ stored: { enabled: false } }).storage, checkbox)
+    assert.deepEqual(setting, { enabled: false, available: true })
+    assert.equal(checkbox.checked, false)
+    assert.equal(checkbox.disabled, false)
+  })
+
+  it('never writes the setting on submit when it could not be loaded', async () => {
+    const { storage, calls } = fakeStorage()
+    const refused = await saveTypeFastSettingOnSubmit(storage, { checked: true }, false)
+    assert.deepEqual(refused, { saved: false })
+    assert.deepEqual(calls.set, [])
+    const saved = await saveTypeFastSettingOnSubmit(storage, { checked: true }, true)
+    assert.deepEqual(saved, { saved: true })
+    assert.deepEqual(calls.set, [{ [TYPE_FAST_SETTINGS_KEY]: { enabled: true } }])
+    const unchecked = await saveTypeFastSettingOnSubmit(storage, { checked: false }, true)
+    assert.deepEqual(unchecked, { saved: true })
+    assert.deepEqual(calls.set[1], { [TYPE_FAST_SETTINGS_KEY]: { enabled: false } })
+  })
 })
 
 const runTypeFast = await loadTypeFastField()
@@ -195,7 +234,7 @@ describe('type fast fallback behavior', () => {
     const fixture = typingFixture(false)
     await assert.rejects(
       () => runTypeFast(fixture.dependencies, 'a'.repeat(MAX_HUMAN_TEXT_CHARS + 1), undefined),
-      /at most 2000 characters when fast typing is disabled/u,
+      /at most 2000 characters when fast typing is disabled\. Enable Allow dsh_browser_type_fast/u,
     )
     assert.deepEqual(fixture.calls.characters, [])
     assert.deepEqual(fixture.calls.focus, [])
@@ -242,6 +281,24 @@ describe('type fast fallback behavior', () => {
     assert.deepEqual(fixture.calls.characters, [])
   })
 
+  it('pins the page.typeFast entry cap at the clipboard limit', async () => {
+    const caseSource = extractSwitchCase(backgroundSource, "case 'page.typeFast': {")
+    const body = caseSource.replace(/^case 'page\.typeFast': \{/u, '').replace(/\}\s*$/u, '')
+    const handler = params => new Function(
+      'params', 'requireTabId', 'requireCssSelector', 'typeFastOrHumanIntoField', 'MAX_CLIPBOARD_TEXT_CHARS', 'signal',
+      'return (() => {' + body + '})()',
+    )(
+      params, () => 42, () => {}, async () => ({ hyper: true, typedCharacters: params.text.length }),
+      MAX_CLIPBOARD_TEXT_CHARS, undefined,
+    )
+    const accepted = await handler({ text: 'a'.repeat(MAX_CLIPBOARD_TEXT_CHARS) })
+    assert.equal(accepted.typedCharacters, MAX_CLIPBOARD_TEXT_CHARS)
+    await assert.rejects(
+      async () => handler({ text: 'a'.repeat(MAX_CLIPBOARD_TEXT_CHARS + 1) }),
+      /at most 1000000 characters/u,
+    )
+  })
+
   it('honors the abort signal between fallback characters', async () => {
     const fixture = typingFixture(false)
     let checks = 0
@@ -271,22 +328,44 @@ describe('type fast setting surface', () => {
     assert.match(html, /silently use the human keystroke timing settings below/u)
   })
 
-  it('loads, saves, and resets the toggle through the shared helper', async () => {
+  it('loads the setting before the storage access level can return early, and saves through the helper', async () => {
     const options = await read('extension/options.js')
     assert.match(options, /from '\.\/type-fast-settings\.js'/u)
-    assert.match(options, /const setting = await readTypeFastSetting\(chrome\.storage\)/u)
-    assert.match(options, /typeFastSettingLoaded = setting\.available/u)
-    assert.match(options, /allowTypeFastInput\.disabled = !setting\.available/u)
-    assert.match(options, /if \(typeFastSettingLoaded\) \{/u)
-    assert.match(options, /await saveTypeFastEnabled\(chrome\.storage, allowTypeFastInput\.checked\)/u)
+    const initialize = extractFunction(options, 'initialize')
+    const loadAt = initialize.indexOf('loadTypeFastSettingInto(chrome.storage, allowTypeFastInput)')
+    const accessAt = initialize.indexOf("setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' })")
+    assert.ok(loadAt >= 0, 'initialize loads the fast typing setting')
+    assert.ok(accessAt >= 0, 'initialize sets the storage access level')
+    assert.ok(loadAt < accessAt, 'the setting loads before the early-returning storage call')
+    assert.match(initialize, /typeFastSettingLoaded = setting\.available/u)
+    assert.match(options, /saveTypeFastSettingOnSubmit\(chrome\.storage, allowTypeFastInput, typeFastSettingLoaded\)/u)
     assert.match(options, /await saveTypeFastEnabled\(chrome\.storage, false\)/u)
-    assert.match(options, /applyTypeFastSetting\(allowTypeFastInput, false\)/u)
+  })
+
+  it('warns when the setting cannot be read and does not let a later error hide it', async () => {
+    const options = await read('extension/options.js')
+    assert.match(options, /const TYPE_FAST_UNREADABLE_MESSAGE = 'Could not load the fast typing setting\. Reload this page before changing it\.'/u)
+    const initialize = extractFunction(options, 'initialize')
+    assert.match(initialize, /fastTypingWarning = TYPE_FAST_UNREADABLE_MESSAGE/u)
+    assert.match(initialize, /showStatus\(fastTypingWarning, true\)/u)
+    assert.match(initialize, /fastTypingWarning \+ ' ' \+ message/u)
+    assert.match(initialize, /if \(allowTypeFastInput !== null\)/u)
   })
 
   it('refuses to overwrite a setting it could not load until reset is explicit', async () => {
     const options = await read('extension/options.js')
     assert.match(options, /The fast typing setting was not changed because it could not be loaded/u)
-    assert.match(options, /typeFastSettingLoaded = true/u)
+    assert.match(options,
+      /await saveTypeFastEnabled\(chrome\.storage, false\)\s*\n\s*applyTypeFastSetting\(allowTypeFastInput, false\)\s*\n\s*typeFastSettingLoaded = true\s*\n\s*allowTypeFastInput\.disabled = false/u)
+  })
+
+  it('routes sequence type_fast steps through page.typeFast on both sides', async () => {
+    const lib = await read('lib/index.js')
+    const spec = /type_fast: \{ method: 'page\.typeFast', required: \['text'\], allowed: \['text', 'selector'\] \}/u
+    assert.match(lib, spec)
+    assert.match(backgroundSource, spec)
+    const typeFastCase = extractSwitchCase(backgroundSource, "case 'page.typeFast': {")
+    assert.match(typeFastCase, /return typeFastOrHumanIntoField\(tabId, params, signal\)/u)
   })
 
   it('gates the service worker typeFast handler and falls back to human typing', async () => {
@@ -311,6 +390,7 @@ describe('type fast setting surface', () => {
     const lib = await read('lib/index.js')
     const skill = await read('skills/chrome-browser/SKILL.md')
     const readme = await read('README.md')
+    const html = await read('extension/options.html')
     assert.match(lib, /Allow dsh_browser_type_fast must be enabled/u)
     assert.match(lib, /silently use human keystroke timing instead/u)
     assert.match(lib, /at most 2,000 characters/u)
@@ -319,5 +399,23 @@ describe('type fast setting surface', () => {
     assert.match(skill, /at most 2,000 characters/u)
     assert.match(readme, /\*\*Allow dsh_browser_type_fast\*\* governs/u)
     assert.match(readme, /at most 2,000 characters/u)
+    // The paste fallback boundary and the out-of-scope typing paths are stated
+    // on every surface, not only in the tool descriptions.
+    assert.match(lib, /If the clipboard is disabled, the clipboard write fails, or the paste does not land/u)
+    assert.match(lib, /That fallback is independent of Allow dsh_browser_type_fast and still types at zero delay while that setting is off\./u)
+    assert.match(lib, /The paste tool has its own separate fast fallback, which still types at zero delay while this setting is off\./u)
+    assert.match(lib, /Setting delayMs to 0 is separate from Allow dsh_browser_type_fast/u)
+    assert.match(lib, /may need a raised operationTimeoutMs because they type at human pace/u)
+    assert.match(skill, /still types at zero delay while the setting is off/u)
+    assert.match(skill, /`delayMs: 0` does not require \*\*Allow dsh_browser_type_fast\*\*/u)
+    assert.match(skill, /raise `operationTimeoutMs` for more than a short paragraph/u)
+    assert.match(readme, /still types at zero delay while this is off/u)
+    assert.match(readme, /`delayMs: 0` is separate/u)
+    assert.match(readme, /may need a raised `operationTimeoutMs`/u)
+    assert.match(html, /still types at zero delay while this is off/u)
+    assert.match(html, /with <code>delayMs: 0<\/code> is also separate/u)
+    assert.match(html, /raise <code>operationTimeoutMs<\/code> for it/u)
+    assert.match(skill, /an explicit hide lasts until the next movement or show/u)
+    assert.match(readme, /an explicit hide lasts until the next movement or show/u)
   })
 })
