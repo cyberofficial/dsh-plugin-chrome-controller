@@ -116,16 +116,22 @@ function sanitizeString(text, counts) {
 
 /**
  * Compact placeholder for a data: URL: the MIME type and the length survive,
- * the bytes never do. Shared by evaluation results and network capture.
+ * the bytes never do. Shared by evaluation results, snapshots, and network
+ * capture. The page controls the MIME label, so it is cut at
+ * MAX_DATA_URL_MIME_CHARS to keep the placeholder short.
  */
 export function elideDataUrl(dataUrl) {
   const text = String(dataUrl)
   const metadata = /^data:([^,]*),/iu.exec(text)?.[1] ?? ''
   const isBase64 = /(?:^|;)base64(?:;|$)/iu.test(metadata)
-  const mime = /^([^;]+)/u.exec(metadata)?.[1]?.trim()
+  const label = /^([^;]+)/u.exec(metadata)?.[1]?.trim()
     || (isBase64 ? 'application/octet-stream' : 'data')
+  const mime = label.length > MAX_DATA_URL_MIME_CHARS ? label.slice(0, MAX_DATA_URL_MIME_CHARS) + '…' : label
   return 'data:' + mime + (isBase64 ? ';base64,' : ',') + '…[' + String(text.length) + ' chars elided]'
 }
+
+// Longest MIME label an elided data: URL keeps. Real MIME types are far shorter.
+export const MAX_DATA_URL_MIME_CHARS = 100
 
 // Longest link URL a snapshot returns. Matches the href cap dsh_browser_find
 // and network capture use.
@@ -133,10 +139,12 @@ export const MAX_LINK_URL_CHARS = 2_048
 
 /**
  * Bound one already-masked link URL for a snapshot. A data: URL longer than
- * the evaluation threshold is elided like an evaluation string (MIME type and
- * length only); any other URL longer than MAX_LINK_URL_CHARS is cut. A changed
- * URL carries `urlElided` or `urlTruncated` and the original `urlChars`, so the
- * agent knows to inspect that anchor again before using its destination.
+ * the evaluation threshold is elided like an evaluation string (a capped MIME
+ * type and the length only); any other URL longer than MAX_LINK_URL_CHARS is
+ * cut. Either way the returned URL is at most MAX_LINK_URL_CHARS long. A
+ * changed URL carries `urlElided` or `urlTruncated` and `urlChars`, the length
+ * of the masked URL before it was bounded, so the agent knows to inspect that
+ * anchor again before using its destination.
  *
  * @param {unknown} url
  * @returns {{ url: string, urlElided?: true, urlTruncated?: true, urlChars?: number }}
@@ -144,7 +152,7 @@ export const MAX_LINK_URL_CHARS = 2_048
 export function boundLinkUrl(url) {
   const text = String(url ?? '')
   if (/^data:/iu.test(text) && text.length > DATA_URL_MIN_CHARS) {
-    return { url: elideDataUrl(text), urlElided: true, urlChars: text.length }
+    return { url: elideDataUrl(text).slice(0, MAX_LINK_URL_CHARS), urlElided: true, urlChars: text.length }
   }
   if (text.length > MAX_LINK_URL_CHARS) {
     return { url: text.slice(0, MAX_LINK_URL_CHARS), urlTruncated: true, urlChars: text.length }
