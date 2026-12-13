@@ -39,6 +39,9 @@
   const CURSOR_SPEED_PX_PER_MS = 1.4
   const CURSOR_MIN_DURATION_MS = 120
   const CURSOR_MAX_DURATION_MS = 700
+  // Leave the virtual cursor visible long enough to follow an action, then hide
+  // it so an idle tab does not keep a fake pointer on screen forever.
+  const CURSOR_IDLE_HIDE_MS = 5_000
 
   /**
    * Build a cubic Bezier path from `from` to `to`, bulging perpendicular to the
@@ -121,6 +124,7 @@
   let position = { x: 0, y: 0 }
   let animationFrame = 0
   let activeMoveSequence
+  let idleHideTimer
 
   function setCursorPosition(x, y) {
     position = { x, y }
@@ -130,6 +134,26 @@
   function setVisible(next) {
     visible = next
     if (cursor !== null) cursor.style.display = next ? 'block' : 'none'
+  }
+
+  function clearIdleHide() {
+    if (idleHideTimer === undefined) return
+    clearTimeout(idleHideTimer)
+    idleHideTimer = undefined
+  }
+
+  function scheduleIdleHide() {
+    clearIdleHide()
+    idleHideTimer = setTimeout(() => {
+      idleHideTimer = undefined
+      setVisible(false)
+    }, CURSOR_IDLE_HIDE_MS)
+  }
+
+  /** Show the cursor for new activity and restart the idle-hide countdown. */
+  function wakeCursor() {
+    setVisible(true)
+    scheduleIdleHide()
   }
 
   function install() {
@@ -180,6 +204,7 @@
       activeMoveSequence = undefined
       return
     }
+    wakeCursor()
     if (!animate || !visible) {
       setCursorPosition(x, y)
       sendArrival(moveSequence)
@@ -222,12 +247,17 @@
         message.cursorSettings !== null && typeof message.cursorSettings === 'object' ? message.cursorSettings : {},
       )
     } else if (message?.type === 'DSH_CURSOR_HIDE') {
+      clearIdleHide()
       setVisible(false)
     } else if (message?.type === 'DSH_CURSOR_SHOW') {
-      setVisible(true)
+      wakeCursor()
     }
     return false
   })
 
-  window.addEventListener('pageshow', () => { if (host !== null) install() })
+  window.addEventListener('pageshow', () => {
+    if (host === null) return
+    install()
+    if (visible) scheduleIdleHide()
+  })
 })()
