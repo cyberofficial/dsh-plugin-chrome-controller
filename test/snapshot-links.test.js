@@ -19,10 +19,10 @@ const source = await readFile(new URL('../extension/background.js', import.meta.
 const match = extractFrameSnapshotPayload(source)
 assert.ok(match, 'frameSnapshotPayload is present in background.js')
 
-function fakeFrame({ anchors = [], href = 'https://shop.test/account' } = {}) {
+function fakeFrame({ anchors = [], href = 'https://shop.test/account', title = 'Billing', text = 'visible text' } = {}) {
   const document = {
-    title: 'Billing',
-    body: { innerText: 'visible text' },
+    title,
+    body: { innerText: text },
     querySelectorAll(selector) { return selector === 'a[href]' ? anchors : [] },
     querySelector() { return null },
   }
@@ -69,8 +69,15 @@ describe('frameSnapshotPayload behavior', () => {
     ]
     const payload = run(anchors, 1_000, 100, true)
     assert.equal(payload.links[0].url, 'https://shop.test/inv?access_token=<redacted>&x=1')
+    assert.equal(payload.links[0].urlMasked, true)
     assert.equal(payload.links[0].text, 'Authorization: Bearer <redacted>')
     assert.equal(payload.url, 'https://shop.test/account')
+    assert.equal(payload.pageUrlMasked, undefined)
+  })
+
+  it('leaves an ordinary query key usable and unflagged', () => {
+    const payload = run([link('cats', 'https://shop.test/search?keyword=cats&page=2')], 1_000, 100, true)
+    assert.deepEqual(payload.links[0], { text: 'cats', url: 'https://shop.test/search?keyword=cats&page=2' })
   })
 
   it('masks the same sensitive query keys as dsh_browser_evaluate', () => {
@@ -94,7 +101,7 @@ describe('frameSnapshotPayload behavior', () => {
     const payload = run(anchors, 1_000, 100, false)
     assert.deepEqual(payload.links, [])
     assert.equal(payload.totalLinks, 2)
-    assert.equal(payload.linksTruncated, true)
+    assert.equal(payload.linksTruncated, false)
     assert.equal(payload.text, 'visible text')
   })
 
@@ -156,6 +163,7 @@ describe('dsh_browser_snapshot link bounds', () => {
 const NORMAL_URL = 'https://shop.test/invoices/42?page=2'
 const LONG_URL = 'https://shop.test/report?q=' + 'a'.repeat(5_000)
 const DATA_URL = 'data:application/pdf;base64,' + 'A'.repeat(40_000)
+const LONG_MIME_DATA_URL = 'data:' + 'x'.repeat(5_000) + ';base64,AAAA'
 
 describe('boundLinkUrl', () => {
   it('keeps a normal URL and a short data: URL unchanged', () => {
@@ -172,6 +180,16 @@ describe('boundLinkUrl', () => {
 
   it('elides a data: URL with the shared evaluation rule', () => {
     assert.deepEqual(boundLinkUrl(DATA_URL), { url: elideDataUrl(DATA_URL), urlElided: true, urlChars: DATA_URL.length })
+  })
+
+  it('keeps an elided data: URL with page-controlled metadata within the cap', () => {
+    for (const url of [LONG_MIME_DATA_URL, 'data:' + 'x'.repeat(MAX_LINK_URL_CHARS * 3) + ',AAAA']) {
+      const bounded = boundLinkUrl(url)
+      assert.equal(bounded.urlElided, true)
+      assert.equal(bounded.urlChars, url.length)
+      assert.ok(bounded.url.length <= MAX_LINK_URL_CHARS, String(bounded.url.length))
+      assert.ok(bounded.url.length < url.length)
+    }
   })
 
   it('bounds the page URL itself and flags it', () => {
@@ -201,8 +219,9 @@ async function browserWorkerSource() {
 // Runs page.snapshot through the service worker with a fake page. The main
 // document path evaluates the worker's expression in the page context; the
 // frame path injects frameSnapshotPayload the way chrome.scripting does.
-async function snapshotWorker(anchors) {
-  const page = createContext({ document: fakeFrame({ anchors }).document, location: { href: 'https://shop.test/account' } })
+async function snapshotWorker(anchors, frameOptions = {}, injections = []) {
+  const pageFrame = fakeFrame({ anchors, ...frameOptions })
+  const page = createContext({ document: pageFrame.document, location: pageFrame.location })
   const context = createContext({
     SENSITIVE_QUERY_KEY, TOKEN_MASK_RULES, TOKEN_MASK_REPLACEMENT, boundSnapshotLinks, elideDataUrl,
     AbortController, AbortSignal, URL, performance, setTimeout, clearTimeout, DOMAIN_FILTER_KEY, compileDomainFilter,
@@ -211,7 +230,8 @@ async function snapshotWorker(anchors) {
       tabs: { async get() { return { id: 42, url: 'https://shop.test/account' } } },
       scripting: {
         async executeScript({ func, args }) {
-          const frame = fakeFrame({ anchors })
+          injections.push(args)
+          const frame = fakeFrame({ anchors, ...frameOptions })
           const injected = new Function('document', 'location', 'window', 'return (' + func.toString() + ')')(
             frame.document, frame.location, frame.window)
           return [{ result: injected(...args) }]
@@ -258,7 +278,74 @@ for (const [path, extra] of [['main document', {}], ['frame', { frameId: 3 }]]) 
       const snapshot = await (await snapshotWorker(anchors))({ ...extra, includeLinks: false })
       assert.deepEqual(snapshot.links, [])
       assert.equal(snapshot.totalLinks, 3)
+      assert.equal(snapshot.linksTruncated, false)
+    })
+
+    it('reports a capped list as truncated', async () => {
+      const five = Array.from({ length: 5 }, (_, index) => link('item ' + String(index), 'https://shop.test/i/' + String(index)))
+      const snapshot = await (await snapshotWorker(five))({ ...extra, maxLinks: 2 })
+      assert.deepEqual(snapshot.links.map(item => item.url), ['https://shop.test/i/0', 'https://shop.test/i/1'])
+      assert.equal(snapshot.totalLinks, 5)
       assert.equal(snapshot.linksTruncated, true)
+    })
+
+    it('masks tokens in the title, text, page URL, and links, and flags masked URLs', async () => {
+      const page = {
+        href: 'https://shop.test/account?session=PAGESECRET&tab=billing',
+        title: 'Billing Bearer TITLESECRET',
+        text: 'Use access_token=BODYSECRET to call the API',
+      }
+      const tokenLinks = [
+        link('Authorization: Bearer TEXTSECRET', 'https://shop.test/inv?access_token=LINKSECRET&x=1'),
+        link('API', 'https://shop.test/api?apiKey=KEYSECRET&lang=fr'),
+        link('cats', 'https://shop.test/search?keyword=cats&page=2'),
+      ]
+      const snapshot = await (await snapshotWorker(tokenLinks, page))(extra)
+      assert.doesNotMatch(JSON.stringify(snapshot), /SECRET/u)
+      assert.equal(snapshot.title, 'Billing Bearer <redacted>')
+      assert.equal(snapshot.text, 'Use access_token=<redacted> to call the API')
+      assert.equal(snapshot.url, 'https://shop.test/account?session=<redacted>&tab=billing')
+      assert.equal(snapshot.pageUrlMasked, true)
+      assert.deepEqual(snapshot.links, [
+        { text: 'Authorization: Bearer <redacted>', url: 'https://shop.test/inv?access_token=<redacted>&x=1', urlMasked: true },
+        { text: 'API', url: 'https://shop.test/api?apiKey=<redacted>&lang=fr', urlMasked: true },
+        { text: 'cats', url: 'https://shop.test/search?keyword=cats&page=2' },
+      ])
+    })
+
+    it('masks a token before cutting a long URL', async () => {
+      // The token straddles the 2,048-character cut: masking first leaves none of it.
+      const straddling = 'https://shop.test/r?q=' + 'a'.repeat(2_000) + '&token=' + 'S'.repeat(200) + '&x=' + 'b'.repeat(1_000)
+      const snapshot = await (await snapshotWorker([link('report', straddling)]))(extra)
+      const [bounded] = snapshot.links
+      assert.doesNotMatch(bounded.url, /SS/u)
+      assert.equal(bounded.urlMasked, true)
+      assert.equal(bounded.urlTruncated, true)
+      assert.equal(bounded.url.length, MAX_LINK_URL_CHARS)
+      assert.equal(bounded.urlChars, straddling.length - 200 + '<redacted>'.length)
+    })
+
+    it('bounds a data: link and page URL whose metadata the page controls', async () => {
+      const snapshot = await (await snapshotWorker([link('file', LONG_MIME_DATA_URL)], { href: LONG_MIME_DATA_URL }))(extra)
+      assert.equal(snapshot.links[0].urlElided, true)
+      assert.ok(snapshot.links[0].url.length <= MAX_LINK_URL_CHARS)
+      assert.equal(snapshot.pageUrlElided, true)
+      assert.ok(snapshot.url.length <= MAX_LINK_URL_CHARS)
+      assert.ok(JSON.stringify(snapshot).length < 1_000)
     })
   })
 }
+
+describe('page.snapshot frame injection', () => {
+  it('passes the shared mask rules and replacement to the frame', async () => {
+    const injections = []
+    await (await snapshotWorker([link('one', NORMAL_URL)], {}, injections))({ frameId: 3, maxLinks: 7, includeLinks: false })
+    assert.equal(injections.length, 1)
+    const [maxChars, maxLinks, includeLinks, rules, replacement] = injections[0]
+    assert.equal(maxChars, 20_000)
+    assert.equal(maxLinks, 7)
+    assert.equal(includeLinks, false)
+    assert.deepEqual(rules, TOKEN_MASK_RULES)
+    assert.equal(replacement, TOKEN_MASK_REPLACEMENT)
+  })
+})

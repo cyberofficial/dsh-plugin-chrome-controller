@@ -637,6 +637,13 @@ it('accepts the snapshot link options on a worker sequence step', { timeout: 2_0
   )
   await assert.rejects(run('page.sequence', { tabId: 42, steps: [snapshotStep({ includeLinks: 'no' })] }), /Sequence step 1 has invalid includeLinks/u)
   await assert.rejects(run('page.sequence', { tabId: 42, steps: [snapshotStep({ maxLinks: 1.5 })] }), /Sequence step 1 has invalid maxLinks/u)
+  // Out-of-range values are rejected like the plugin does, not clamped.
+  for (const maxLinks of [0, 101]) {
+    await assert.rejects(
+      run('page.sequence', { tabId: 42, steps: [snapshotStep({ maxLinks })] }),
+      /Sequence snapshot maxLinks must be between 1 and 100/u,
+    )
+  }
 })
 
 /** Minimal page and debugger for exercising real injected functions and pointer input. */

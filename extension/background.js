@@ -2161,6 +2161,11 @@ function normalizeSequenceCommand(params, defaultDelayMs = DEFAULT_BEHAVIOR_SETT
           : typeof value === expected
       if (!valid) throw new Error('Sequence step ' + String(index + 1) + ' has invalid ' + key)
     }
+    // Reject what page.snapshot would otherwise clamp, as the plugin does.
+    if (step.action === 'snapshot' && stepParams.maxLinks !== undefined
+      && (stepParams.maxLinks < 1 || stepParams.maxLinks > 100)) {
+      throw new Error('Sequence snapshot maxLinks must be between 1 and 100')
+    }
     if (step.action === 'click' || step.action === 'mouse_move') {
       const mode = requireTargetDeclaration(stepParams)
       const hasElement = mode !== undefined
@@ -3469,18 +3474,24 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
           (text, [source, flags]) => text.replace(new RegExp(source, flags), maskReplacement),
           String(value),
         )
+        // A masked URL is flagged, so the agent knows its destination changed.
+        const maskUrl = (value, flag) => {
+          const url = redact(value)
+          return url === String(value) ? { url } : { url, [flag]: true }
+        }
         const anchors = Array.from(document.querySelectorAll('a[href]'))
         const links = ${includeLinks} ? anchors.slice(0, ${maxLinks}).map(link => ({
           text: redact(link.innerText || link.getAttribute('aria-label') || '').trim().slice(0, 120),
-          url: redact(link.href),
+          ...maskUrl(link.href, 'urlMasked'),
         })) : []
+        const page = maskUrl(location.href, 'pageUrlMasked')
         return {
-          title: document.title,
-          url: redact(location.href),
-          text: (document.body?.innerText ?? '').slice(0, ${maxChars}),
+          title: redact(document.title),
+          ...page,
+          text: redact(document.body?.innerText ?? '').slice(0, ${maxChars}),
           links,
           totalLinks: anchors.length,
-          linksTruncated: anchors.length > links.length,
+          linksTruncated: ${includeLinks} && anchors.length > links.length,
         }
       })()`
       return withDebugger(tabId, async target => {
@@ -7841,12 +7852,17 @@ function frameSnapshotPayload(maxChars, maxLinks, includeLinks, maskRules, maskR
     (text, [source, flags]) => text.replace(new RegExp(source, flags), replacement),
     String(value),
   )
+  // A masked URL is flagged, so the agent knows its destination changed.
+  const maskUrl = (value, flag) => {
+    const url = redact(value)
+    return url === String(value) ? { url } : { url, [flag]: true }
+  }
   const text = redact(document.body?.innerText ?? '').slice(0, maxChars)
   const limit = Number.isSafeInteger(maxLinks) ? Math.max(1, Math.min(100, maxLinks)) : 100
   const anchors = Array.from(document.querySelectorAll('a[href]'))
   const links = includeLinks === false ? [] : anchors.slice(0, limit).map(link => ({
     text: redact(link.innerText || link.getAttribute('aria-label') || '').trim().slice(0, 120),
-    url: redact(link.href),
+    ...maskUrl(link.href, 'urlMasked'),
   }))
   const cells = Array.from(document.querySelectorAll('[role="gridcell"],[role="rowheader"],[role="columnheader"],[aria-rowindex]'))
     .slice(0, 2000)
@@ -7895,11 +7911,11 @@ function frameSnapshotPayload(maxChars, maxLinks, includeLinks, maskRules, maskR
     .map(c => ({ cls: redact(c.className).slice(0, 60), ...rectOf(c) }))
   return {
     title: redact(document.title),
-    url: redact(location.href),
+    ...maskUrl(location.href, 'pageUrlMasked'),
     text,
     links,
     totalLinks: anchors.length,
-    linksTruncated: anchors.length > links.length,
+    linksTruncated: includeLinks !== false && anchors.length > links.length,
     inputs,
     usedRange,
     rects,
