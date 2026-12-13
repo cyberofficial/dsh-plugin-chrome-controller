@@ -143,3 +143,34 @@ describe('shared redaction rules', () => {
     assert.ok(elided.length < 200)
   })
 })
+
+describe('sensitive query keys', () => {
+  const mask = key => {
+    let text = 'https://shop.test/p?lang=fr&' + key + '=v1&page=2'
+    for (const [source, flags] of TOKEN_MASK_RULES) text = text.replace(new RegExp(source, flags), TOKEN_MASK_REPLACEMENT)
+    return text
+  }
+
+  it('masks credential keys, including camelCase, separated, and run-together names', () => {
+    for (const key of [
+      'access_token', 'api_key', 'apiKey', 'x-api-key', 'X-API-Key', 'API_KEY', 'apikey', 'APIKEY', 'key', 'keys', 'key[]',
+      'token', 'accessToken', 'oauth_token', 'secret', 'password', 'userPassword', 'passwd', 'pwd', 'pass',
+      'auth', 'x_auth', 'AUTH', 'session', 'sessionid', 'PHPSESSID', 'jsessionid', 'cookie', 'csrf', 'csrftoken',
+      'signature', 'sig', 'credential', 'expires', 'email', 'X-Amz-Signature', 'X-Amz-Credential', 'X-Amz-Security-Token',
+    ]) {
+      assert.equal(mask(key), 'https://shop.test/p?lang=fr&' + key + '=<redacted>&page=2', key)
+    }
+  })
+
+  it('leaves ordinary keys that merely contain a short sensitive word usable', () => {
+    for (const key of ['keyword', 'KEYWORD', 'monkey', 'hockey', 'author', 'Author', 'authority', 'keynote', 'passage', 'page', 'q']) {
+      assert.equal(mask(key), 'https://shop.test/p?lang=fr&' + key + '=v1&page=2', key)
+    }
+  })
+
+  it('applies the same key rule to dsh_browser_evaluate results', () => {
+    const result = sanitizeEvaluationValue({ url: 'https://shop.test/search?keyword=cats&apiKey=k1&page=2' })
+    assert.equal(result.value.url, 'https://shop.test/search?keyword=cats&apiKey=<redacted>&page=2')
+    assert.equal(result.redacted, 1)
+  })
+})

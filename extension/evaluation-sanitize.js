@@ -20,19 +20,46 @@ const DATA_URL_PATTERN = /data:[^\s"'<>`]+/giu
 // characters without whitespace or punctuation.
 const BASE64_RUN_PATTERN = new RegExp('[A-Za-z0-9+/=_-]{' + String(BASE64_RUN_MIN_CHARS) + ',}', 'gu')
 
-// Query parameters whose value is a credential or a short-lived signed value.
-// Exported so snapshot and network redaction use this exact list instead of
-// restating (and drifting from) it.
+// Query parameters whose value is a credential or a short-lived signed value,
+// matched anywhere in a key or header name. Network capture redacts request
+// query keys and headers with this broad list; text masking (evaluate and
+// snapshot) uses the boundary-aware QUERY_KEY_SOURCE below instead.
 export const SENSITIVE_QUERY_KEY = 'token|key|secret|password|passwd|auth|session|cookie|csrf|signature|credential|expires|email'
 // Object fields that are always credentials, regardless of their shape.
 const SENSITIVE_OBJECT_KEY = /^(?:access_?token|refresh_?token|id_?token|bearer|authorization|api_?key|secret|password|passwd|session_?id)$/iu
+
+// Words that mark a credential wherever they appear in a query key: no common
+// ordinary key contains them (access_token, sessionid, PHPSESSID, csrftoken).
+const QUERY_KEY_WORDS = [
+  'token', 'secret', 'password', 'passwd', 'session', 'sessid', 'cookie', 'csrf', 'xsrf', 'signature',
+  'credential', 'expires', 'email', 'authorization',
+]
+// Short words that also occur inside ordinary keys (keyword, monkey, hockey,
+// author, keynote, passage): masked only when they are a whole word of the
+// key, split at _, -, ., [, ], a digit, or a camelCase boundary (api_key,
+// apiKey, X-API-Key, auth, x_auth, sig).
+const QUERY_KEY_BOUNDED_WORDS = ['keys', 'key', 'auth', 'sig', 'pwd', 'pass']
+// Run-together credential names with no separator to split on.
+const QUERY_KEY_COMPOUNDS = [
+  'apikey', 'accesskey', 'privatekey', 'secretkey', 'clientkey', 'authkey', 'signingkey', 'subscriptionkey',
+]
+// The rule runs without the i flag so it can see camelCase, so each word
+// spells out both cases of every letter instead.
+const anyCase = word => word.replace(/[a-z]/gu, letter => '[' + letter.toUpperCase() + letter + ']')
+const QUERY_KEY_CHAR = '[^=&#\\s"\'`]'
+const QUERY_WORD_START = '(?:(?<=[?&_\\-.\\[\\]\\d])|(?<=[a-z])(?=[A-Z]))'
+const QUERY_WORD_END = '(?=[=_\\-.\\[\\]\\d]|(?<=[a-z])[A-Z])'
+const QUERY_KEY_SOURCE = '(?:'
+  + [...QUERY_KEY_WORDS, ...QUERY_KEY_COMPOUNDS].map(anyCase).join('|')
+  + '|' + QUERY_WORD_START + '(?:' + QUERY_KEY_BOUNDED_WORDS.map(anyCase).join('|') + ')' + QUERY_WORD_END
+  + ')'
 
 // The text patterns that mask a token shape: [source, flags] pairs whose two
 // capture groups are the prefix and the secret value. Exported as plain data so
 // the extension can pass them into injected page code, which cannot import this
 // module, and both places apply the same rules.
 export const TOKEN_MASK_RULES = Object.freeze([
-  ['([?&][^=&#\\s"\'`]*?(?:' + SENSITIVE_QUERY_KEY + ')[^=&#\\s"\'`]*=)([^&#\\s"\'`]*)', 'gi'],
+  ['([?&]' + QUERY_KEY_CHAR + '*?' + QUERY_KEY_SOURCE + QUERY_KEY_CHAR + '*=)([^&#\\s"\'`]*)', 'g'],
   ['(access_token(?:=|%3D))([^&"\'\\s]+)', 'gi'],
   ['(["\']access_token["\']\\s*:\\s*["\'])([^"\']+)', 'gi'],
   ['(authorization["\']?\\s*[:=]\\s*["\']?bearer\\s+)([^"\'\\s]+)', 'gi'],
