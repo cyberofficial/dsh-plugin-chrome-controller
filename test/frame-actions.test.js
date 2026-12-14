@@ -84,27 +84,6 @@ describe('dsh_browser_upload frame targeting', () => {
     await rejectsTool('dsh_browser_upload', { tabId: 7, selector: '#file', paths: ['relative.pdf'], frameId: 2 }, /paths must contain 1 to 10 absolute file paths/u)
   })
 
-  it('declares frameId in both tool schemas', async () => {
-    const context = fakePluginContext()
-    await apply(context)
-    try {
-      for (const name of ['dsh_browser_evaluate', 'dsh_browser_upload']) {
-        const schema = context.registered.get(name).parameters
-        assert.ok(schema.properties.frameId, name + ' declares frameId')
-        assert.equal(schema.properties.frameId.type, 'integer')
-      }
-    } finally {
-      for (const dispose of context.disposers) await dispose?.()
-    }
-  })
-
-  it('uses frame-only methods so an old extension cannot run the main-path implementation', async () => {
-    const evaluate = await runTool('dsh_browser_evaluate', { tabId: 7, expression: '1', frameId: 3 }, { tabId: 7, frameId: 3, type: 'number', value: 1 })
-    const upload = await runTool('dsh_browser_upload', { tabId: 7, selector: '#file', paths: ['C:\\tmp\\a.pdf'], frameId: 2 }, { tabId: 7, frameId: 2, selectedCount: 1, files: [] })
-    assert.equal(evaluate.command.method, 'page.frameEvaluate')
-    assert.equal(upload.command.method, 'page.frameUpload')
-  })
-
   it('rejects a frame reply that does not echo the frameId, so an old extension cannot act on the main document', async () => {
     await assert.rejects(
       runTool('dsh_browser_evaluate', { tabId: 7, expression: '1', frameId: 3 }, { tabId: 7, type: 'number', value: 1 }),

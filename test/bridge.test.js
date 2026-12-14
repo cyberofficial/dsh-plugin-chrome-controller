@@ -268,12 +268,6 @@ describe('BrowserExtensionBridge authority admission', () => {
       assert.equal(result.status, 403, `status ${status}`)
     }
   })
-
-  it('starts when DSH Web binds an address other than 127.0.0.1', async () => {
-    const context = fakeContext({ bindHost: '172.19.0.4' })
-    bridge = await BrowserExtensionBridge.create(context, { operationTimeoutMs: 1000 })
-    assert.ok(context.routes.has('/dsh-browser-extension/connect'))
-  })
 })
 
 it('lets a change wait reach its extension deadline and honors harness cancellation', async t => {

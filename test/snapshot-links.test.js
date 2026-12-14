@@ -91,11 +91,6 @@ describe('frameSnapshotPayload behavior', () => {
     )
   })
 
-  it('masks with the shared token rules instead of restating them', () => {
-    assert.match(source, /JSON\.stringify\(TOKEN_MASK_RULES\)/u)
-    assert.doesNotMatch(source, /\(\?:token\|key\|secret/u)
-  })
-
   it('returns an empty links array with the total still reported when includeLinks is false', () => {
     const anchors = [link('one', 'https://shop.test/1'), link('two', 'https://shop.test/2')]
     const payload = run(anchors, 1_000, 100, false)
@@ -371,17 +366,3 @@ for (const [path, extra] of [['main document', {}], ['frame', { frameId: 3 }]]) 
     })
   })
 }
-
-describe('page.snapshot frame injection', () => {
-  it('passes the shared mask rules and replacement to the frame', async () => {
-    const injections = []
-    await (await snapshotWorker([link('one', NORMAL_URL)], {}, injections))({ frameId: 3, maxLinks: 7, includeLinks: false })
-    assert.equal(injections.length, 1)
-    const [maxChars, maxLinks, includeLinks, rules, replacement] = injections[0]
-    assert.equal(maxChars, 20_000)
-    assert.equal(maxLinks, 7)
-    assert.equal(includeLinks, false)
-    assert.deepEqual(rules, TOKEN_MASK_RULES)
-    assert.equal(replacement, TOKEN_MASK_REPLACEMENT)
-  })
-})

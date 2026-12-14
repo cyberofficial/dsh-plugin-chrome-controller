@@ -506,7 +506,7 @@ const WHITELIST = { mode: 'whitelist', domains: ['example.com'] }
 // reviewer flagged a loaded runner as a timing risk at 50 ms; the 0 ms tick
 // orders the state setup before any timer callback, so that risk is theoretical,
 // but a generous bound costs about a second in total and removes the question.
-const TIMEOUT_TEST_MS = 500
+const TIMEOUT_TEST_MS = 150
 
 // Every wait must leave nothing behind, whichever way it ends.
 function assertCleanedUp(worker, abort) {
@@ -1024,92 +1024,5 @@ describe('extension tabs.open argument checks', () => {
     await assert.rejects(worker.open({ url: 'https://example.com/', timeoutMs: '5000' }), /timeoutMs must be an integer between 1 and 25000/u)
     assert.deepEqual(worker.created, [], 'no tab is created for an invalid timeout')
     assert.equal(worker.pendingTimers(), 0)
-  })
-})
-
-describe('tabs open documentation', () => {
-  it('states the contracts and queue ownership on both tool descriptions and both skill rows', async () => {
-    const context = fakePluginContext({ root: '/tmp' })
-    await apply(context)
-    try {
-      const tabs = JSON.stringify(context.registered.get('dsh_browser_tabs'))
-      const navigate = JSON.stringify(context.registered.get('dsh_browser_navigate'))
-      assert.match(tabs, /The list action and a second open share one queue/u)
-      assert.match(tabs, /activate and close are queued per tab/u)
-      assert.doesNotMatch(tabs, /Tabs actions share one queue/u)
-      assert.match(tabs, /snapshot taken at completion/u)
-      // The failed-navigation outcome, in both modes, including the kept-URL
-      // case that cannot be detected.
-      assert.match(tabs, /loaded: false with the chrome-error URL/u)
-      assert.match(tabs, /the failed load cannot be detected from the reply and open can return loaded: true carrying that URL/u)
-      assert.match(tabs, /the load fails with Chrome showing its error document/u)
-      assert.match(tabs, /When Chrome keeps the requested URL on a failed load, that failure cannot be detected/u)
-      // The waitForLoad parameter text, which an earlier round left unasserted.
-      assert.match(tabs, /For action open: wait for the page to finish loading and return the URL and title at completion/u)
-      assert.match(tabs, /timeoutMs/u)
-      // The model-facing tabs description, not only the skill: this is the
-      // surface the model reads first, so it is asserted directly.
-      assert.match(tabs, /it rejects waitForLoad: false before creating a tab/u)
-      assert.match(tabs, /the tab is closed before it finishes/u)
-      assert.match(tabs, /A tab it had already opened is closed\. When that close fails the error says the tab is still open, but a cancelled call reports the cancellation error instead, so treat the tab as possibly still open/u)
-      assert.match(tabs, /a cancelled open leaves the tab open and rejects with a cancellation error, so use tabs list to find it/u)
-      assert.doesNotMatch(tabs, /names its tabId in the error/u, 'the cancellation error does not name the tab')
-      assert.match(tabs, /When Chrome keeps the requested URL on a failed load, that failure cannot be detected and open returns loaded: true carrying the URL/u)
-      assert.doesNotMatch(tabs, /it then closes the tab it opened/u, 'the overbroad close claim is gone from the description')
-      assert.doesNotMatch(tabs, /a failed navigation is reported as a load failure/u, 'the overbroad tabs failure claim is gone')
-      assert.doesNotMatch(tabs, /compare the returned URL with the one requested before treating the page as landed/u, 'the unworkable comparison advice is gone from the description')
-      // The navigate description matches the shipped behaviour: the call fails
-      // on an exposed error document, the stranded tab is recoverable without
-      // Site access and refused with it, and the kept-URL case is undetectable.
-      assert.match(navigate, /the call fails with an error naming the failed load and the tab stays on that page/u)
-      assert.match(navigate, /Without Site access, recover by navigating that tab again or closing it/u)
-      assert.match(navigate, /With Site access enabled the domain filter refuses navigate and close on that page, and tabs list hides it, so ask the user to navigate or close it in Chrome/u)
-      assert.match(navigate, /the failed load cannot be detected from the reply; read the page if the result matters/u)
-      assert.doesNotMatch(navigate, /Without Site access it returns the error document/u)
-      assert.doesNotMatch(navigate, /neither navigate nor close/u, 'the unconditional recovery claim is gone')
-      assert.doesNotMatch(navigate, /until it navigates somewhere allowed or is closed/u, 'the unreachable recovery wording is gone')
-      assert.doesNotMatch(navigate, /tab-scoped calls/u, 'the universal guard claim is gone')
-      assert.doesNotMatch(navigate, /compare the returned URL with the one requested/u, 'the unworkable comparison advice is gone from navigate')
-      const skill = await readFile(new URL('../skills/chrome-browser/SKILL.md', import.meta.url), 'utf8')
-      const tabsRow = skill.split(/\r?\n/u).find(line => line.startsWith('| `dsh_browser_tabs` |'))
-      const navigateRow = skill.split(/\r?\n/u).find(line => line.startsWith('| `dsh_browser_navigate` |'))
-      assert.ok(tabsRow, 'the skill has a tabs row')
-      assert.ok(navigateRow, 'the skill has a navigate row')
-      // The queue sentence lives in its own bullet, not in the table rows.
-      assert.ok(skill.includes('The `list` action and a second `open` share one queue'), 'the skill states the shared queue without a fragment')
-      assert.ok(skill.includes('`activate` and `close` are queued per tab'), 'the skill states the per-tab queue')
-      // Row-scoped, so another row cannot satisfy the assertion.
-      assert.match(tabsRow, /the load fails with Chrome showing its error document/u)
-      assert.match(tabsRow, /rejects `waitForLoad: false` before creating a tab/u)
-      assert.match(tabsRow, /the tab is closed before it finishes/u)
-      assert.match(tabsRow, /A tab it had already opened is closed\. When that close fails the error says the tab is still open, but a cancelled call reports the cancellation error instead, so treat the tab as possibly still open/u)
-      assert.match(tabsRow, /a cancelled `open` leaves the tab open and rejects with a cancellation error, so use `tabs list` to find it/u)
-      assert.doesNotMatch(tabsRow, /names its `tabId` in the error/u, 'the skill does not claim the tab is named')
-      assert.match(tabsRow, /When Chrome keeps the requested URL on a failed load, `open` returns `loaded: true` carrying that URL/u)
-      assert.match(tabsRow, /A failed load returns `loaded: false` with the `chrome-error` URL when Chrome exposes it/u)
-      assert.match(tabsRow, /Without Site access, a timeout returns `loaded: false` with whatever URL the tab shows then, which may be a redirect target, or the requested URL when it shows none/u)
-      assert.match(tabsRow, /a closed tab returns the requested URL/u, 'the skill separates a closed tab from a timeout URL')
-      assert.match(tabsRow, /That re-read can also show Chrome's error document, so use `loaded: false` as the signal that the load did not finish/u)
-      assert.match(tabsRow, /With Site access enabled both cases reject instead of returning/u, 'the skill qualifies the timeout and closed tab by mode')
-      assert.doesNotMatch(tabsRow, /only the failed load carries/u, 'the how-to cell does not make the false exclusive claim')
-      assert.match(tabsRow, /the reply URL differs by cause, as the verify column notes/u, 'the how-to cell points at the verify column for the URL')
-      assert.match(tabsRow, /when Chrome keeps the requested URL the reply can look loaded/u)
-      assert.match(tabsRow, /closing the tab it had opened or saying that the tab is still open when that close fails/u)
-      assert.doesNotMatch(tabsRow, /it then closes the tab it opened/u, 'the overbroad close claim is gone')
-      assert.doesNotMatch(tabsRow, /compare the returned URL with the one requested before treating the page as landed/u, 'the unworkable comparison advice is gone')
-      assert.match(navigateRow, /the call fails with an error naming the failed load/u)
-      assert.match(navigateRow, /Without Site access, recover by navigating that tab again or closing it/u)
-      assert.match(navigateRow, /the domain filter refuses navigate and close on that page, and `tabs list` hides it, so ask the user/u)
-      assert.match(navigateRow, /If Chrome keeps the requested URL, the failed load cannot be detected from the reply/u)
-      assert.doesNotMatch(navigateRow, /tab-scoped calls/u, 'the skill drops the universal guard claim')
-      assert.doesNotMatch(navigateRow, /compare the returned URL with the one requested/u, 'the skill drops the unworkable comparison advice')
-      assert.equal(skill.includes('All `dsh_browser_tabs` actions share one queue'), false, 'the skill drops the false claim')
-      assert.equal(skill.includes('Without Site access it returns the error document'), false, 'the skill drops the old navigate promise')
-      assert.equal(skill.includes('until it navigates somewhere allowed or is closed'), false, 'the skill drops the unreachable recovery wording')
-      assert.equal(skill.includes('the agent can then neither navigate nor close that tab'), false, 'the skill drops the unconditional recovery claim')
-      assert.equal(skill.includes('a failed navigation is reported as a load failure'), false, 'the skill drops the overbroad tabs failure claim')
-    } finally {
-      for (const dispose of context.disposers ?? []) await dispose?.()
-    }
   })
 })

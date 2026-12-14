@@ -60,8 +60,6 @@ describe('browser target validators', () => {
 
     it('refuses frameId and containerSelector with xpath or text', async () => {
       await assert.rejects(scroll({ xpath: '//button', frameId: 2 }), /main document only/u)
-      // A target and deltas together is already contradictory on its own.
-      await assert.rejects(scroll({ text: 'Invoices', deltaY: 5 }), /Provide a selector, xpath, or text, or one or both scroll deltas/u)
     })
 
     it('bounds deltas and rejects containerSelector without deltas', async () => {

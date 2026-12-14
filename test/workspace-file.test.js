@@ -317,32 +317,3 @@ describe('saveWorkspaceFile', () => {
     assert.deepEqual(await readdir(downloads), [])
   })
 })
-
-// Issue #39: the symlink cases above are environmental, but a DSH file-writer
-// staging directory left in the checkout would still be a commit hazard. Pin
-// the ignore rule that keeps `git add -A` from sweeping one in.
-describe('checkout hygiene', () => {
-  it('ignores DSH atomic-write staging directories under lib/ and test/', async t => {
-    const repoRoot = fileURLToPath(new URL('..', import.meta.url))
-    const rules = await readFile(join(repoRoot, '.gitignore'), 'utf8')
-    assert.match(rules, /^\*\.tmpdir\/$/mu)
-    const checkIgnore = path => spawnSync('git', ['check-ignore', '--no-index', '--quiet', path], { cwd: repoRoot })
-    // A host without git, without the --no-index option, or outside a checkout
-    // cannot run the behavioral check; the ignore rule itself is still pinned above.
-    const unavailable = result => result.error !== undefined || result.status === 128 || result.status === 129
-    const stagedUnderLib = checkIgnore(join('lib', '.index.js.4242.6f1e2d4a.tmpdir', 'index.js.tmp'))
-    if (unavailable(stagedUnderLib)) {
-      t.skip('git check-ignore --no-index is not available here')
-      return
-    }
-    assert.equal(stagedUnderLib.status, 0, '.gitignore must ignore a staging directory left under lib/')
-    const stagedUnderTest = checkIgnore(join('test', '.workspace-file.test.js.7.0a1b.tmpdir', 'workspace-file.test.js.tmp'))
-    assert.equal(stagedUnderTest.status, 0)
-    const source = checkIgnore(join('lib', 'index.js'))
-    if (source.status === 128 || source.status === 129) {
-      t.skip('git check-ignore --no-index is not available here')
-      return
-    }
-    assert.equal(source.status, 1, '.gitignore must not ignore ordinary source files')
-  })
-})

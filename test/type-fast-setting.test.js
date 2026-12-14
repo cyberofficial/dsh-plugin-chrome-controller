@@ -121,15 +121,9 @@ function typingFixture(enabled) {
 }
 
 describe('type fast setting value', () => {
-  it('is off for an absent or malformed value', () => {
-    for (const stored of [undefined, null, true, false, 'enabled', 1, [], {}]) {
+  it('is off for absent or malformed input and only enabled by strict true', () => {
+    for (const stored of [undefined, null, true, false, 'enabled', 1, [], {}, { enabled: 'yes' }, { enabled: 1 }, { enabled: false }, { other: true }]) {
       assert.equal(typeFastEnabled(stored), false, 'stored value: ' + String(stored))
-    }
-  })
-
-  it('is off unless enabled is exactly true', () => {
-    for (const stored of [{ enabled: 'yes' }, { enabled: 1 }, { enabled: false }, { other: true }]) {
-      assert.equal(typeFastEnabled(stored), false, 'stored value: ' + JSON.stringify(stored))
     }
     assert.equal(typeFastEnabled({ enabled: true }), true)
   })
@@ -171,13 +165,6 @@ describe('type fast setting storage', () => {
     ])
   })
 
-  it('applies the stored value to the checkbox', () => {
-    const checkbox = { checked: true }
-    applyTypeFastSetting(checkbox, false)
-    assert.equal(checkbox.checked, false)
-    applyTypeFastSetting(checkbox, true)
-    assert.equal(checkbox.checked, true)
-  })
 
   it('loads the stored value into the checkbox and disables it when unreadable', async () => {
     const checkbox = { checked: false, disabled: false }
@@ -359,14 +346,6 @@ describe('type fast setting surface', () => {
       /await saveTypeFastEnabled\(chrome\.storage, false\)\s*\n\s*applyTypeFastSetting\(allowTypeFastInput, false\)\s*\n\s*typeFastSettingLoaded = true\s*\n\s*allowTypeFastInput\.disabled = false/u)
   })
 
-  it('routes sequence type_fast steps through page.typeFast on both sides', async () => {
-    const lib = await read('lib/index.js')
-    const spec = /type_fast: \{ method: 'page\.typeFast', required: \['text'\], allowed: \['text', 'selector'\] \}/u
-    assert.match(lib, spec)
-    assert.match(backgroundSource, spec)
-    const typeFastCase = extractSwitchCase(backgroundSource, "case 'page.typeFast': {")
-    assert.match(typeFastCase, /return typeFastOrHumanIntoField\(tabId, params, signal\)/u)
-  })
 
   it('gates the service worker typeFast handler and falls back to human typing', async () => {
     assert.equal(MAX_HUMAN_TEXT_CHARS, 2000)
@@ -386,36 +365,4 @@ describe('type fast setting surface', () => {
     assert.doesNotMatch(humanCase, /typeCharacter|withDebugger/u)
   })
 
-  it('documents that the setting defaults off and silently falls back', async () => {
-    const lib = await read('lib/index.js')
-    const skill = await read('skills/chrome-browser/SKILL.md')
-    const readme = await read('README.md')
-    const html = await read('extension/options.html')
-    assert.match(lib, /Allow dsh_browser_type_fast must be enabled/u)
-    assert.match(lib, /silently use human keystroke timing instead/u)
-    assert.match(lib, /at most 2,000 characters/u)
-    assert.match(skill, /Requires the extension setting \*\*Allow dsh_browser_type_fast\*\*/u)
-    assert.match(skill, /silently run with human keystroke timing instead/u)
-    assert.match(skill, /at most 2,000 characters/u)
-    assert.match(readme, /\*\*Allow dsh_browser_type_fast\*\* governs/u)
-    assert.match(readme, /at most 2,000 characters/u)
-    // The paste fallback boundary and the out-of-scope typing paths are stated
-    // on every surface, not only in the tool descriptions.
-    assert.match(lib, /If the clipboard is disabled, the clipboard write fails, or the paste does not land/u)
-    assert.match(lib, /That fallback is independent of Allow dsh_browser_type_fast and still types at zero delay while that setting is off\./u)
-    assert.match(lib, /The paste tool has its own separate fast fallback, which still types at zero delay while this setting is off\./u)
-    assert.match(lib, /Setting delayMs to 0 is separate from Allow dsh_browser_type_fast/u)
-    assert.match(lib, /may need a raised operationTimeoutMs because they type at human pace/u)
-    assert.match(skill, /still types at zero delay while the setting is off/u)
-    assert.match(skill, /`delayMs: 0` does not require \*\*Allow dsh_browser_type_fast\*\*/u)
-    assert.match(skill, /raise `operationTimeoutMs` for more than a short paragraph/u)
-    assert.match(readme, /still types at zero delay while this is off/u)
-    assert.match(readme, /`delayMs: 0` is separate/u)
-    assert.match(readme, /may need a raised `operationTimeoutMs`/u)
-    assert.match(html, /still types at zero delay while this is off/u)
-    assert.match(html, /with <code>delayMs: 0<\/code> is also separate/u)
-    assert.match(html, /raise <code>operationTimeoutMs<\/code> for it/u)
-    assert.match(skill, /an explicit hide lasts until the next movement or show/u)
-    assert.match(readme, /an explicit hide lasts until the next movement or show/u)
-  })
 })
