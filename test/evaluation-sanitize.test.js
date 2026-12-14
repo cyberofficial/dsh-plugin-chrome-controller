@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
-  TOKEN_MASK_REPLACEMENT, TOKEN_MASK_RULES, elideDataUrl, sanitizeEvaluationValue,
+  MAX_DATA_URL_MIME_CHARS, TOKEN_MASK_REPLACEMENT, TOKEN_MASK_RULES, elideDataUrl, sanitizeEvaluationValue,
 } from '../extension/evaluation-sanitize.js'
 
 const base64 = length => Buffer.from('invoice '.repeat(Math.ceil(length / 8))).toString('base64').slice(0, length)
@@ -134,5 +134,43 @@ describe('shared redaction rules', () => {
     const plainUrl = 'data:text/plain,hello'
     assert.equal(elideDataUrl(base64Url), 'data:application/pdf;base64,…[' + String(base64Url.length) + ' chars elided]')
     assert.equal(elideDataUrl(plainUrl), 'data:text/plain,…[' + String(plainUrl.length) + ' chars elided]')
+  })
+
+  it('caps the page-controlled MIME label of an elided data: URL', () => {
+    const dataUrl = 'data:' + 'x'.repeat(5_000) + ';base64,AAAA'
+    const elided = elideDataUrl(dataUrl)
+    assert.equal(elided, 'data:' + 'x'.repeat(MAX_DATA_URL_MIME_CHARS) + '…;base64,…[' + String(dataUrl.length) + ' chars elided]')
+    assert.ok(elided.length < 200)
+  })
+})
+
+describe('sensitive query keys', () => {
+  const mask = key => {
+    let text = 'https://shop.test/p?lang=fr&' + key + '=v1&page=2'
+    for (const [source, flags] of TOKEN_MASK_RULES) text = text.replace(new RegExp(source, flags), TOKEN_MASK_REPLACEMENT)
+    return text
+  }
+
+  it('masks credential keys, including camelCase, separated, and run-together names', () => {
+    for (const key of [
+      'access_token', 'api_key', 'apiKey', 'x-api-key', 'X-API-Key', 'API_KEY', 'apikey', 'APIKEY', 'key', 'keys', 'key[]',
+      'token', 'accessToken', 'oauth_token', 'secret', 'password', 'userPassword', 'passwd', 'pwd', 'pass',
+      'auth', 'x_auth', 'AUTH', 'session', 'sessionid', 'PHPSESSID', 'jsessionid', 'cookie', 'csrf', 'csrftoken',
+      'signature', 'sig', 'credential', 'expires', 'email', 'X-Amz-Signature', 'X-Amz-Credential', 'X-Amz-Security-Token',
+    ]) {
+      assert.equal(mask(key), 'https://shop.test/p?lang=fr&' + key + '=<redacted>&page=2', key)
+    }
+  })
+
+  it('leaves ordinary keys that merely contain a short sensitive word usable', () => {
+    for (const key of ['keyword', 'KEYWORD', 'monkey', 'hockey', 'author', 'Author', 'authority', 'keynote', 'passage', 'page', 'q']) {
+      assert.equal(mask(key), 'https://shop.test/p?lang=fr&' + key + '=v1&page=2', key)
+    }
+  })
+
+  it('applies the same key rule to dsh_browser_evaluate results', () => {
+    const result = sanitizeEvaluationValue({ url: 'https://shop.test/search?keyword=cats&apiKey=k1&page=2' })
+    assert.equal(result.value.url, 'https://shop.test/search?keyword=cats&apiKey=<redacted>&page=2')
+    assert.equal(result.redacted, 1)
   })
 })
