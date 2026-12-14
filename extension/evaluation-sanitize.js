@@ -20,46 +20,88 @@ const DATA_URL_PATTERN = /data:[^\s"'<>`]+/giu
 // characters without whitespace or punctuation.
 const BASE64_RUN_PATTERN = new RegExp('[A-Za-z0-9+/=_-]{' + String(BASE64_RUN_MIN_CHARS) + ',}', 'gu')
 
-// Query parameters whose value is a credential or a short-lived signed value,
-// matched anywhere in a key or header name. Network capture redacts request
-// query keys and headers with this broad list; text masking (evaluate and
-// snapshot) uses the boundary-aware QUERY_KEY_SOURCE below instead.
+// Query parameters whose value is a credential or a short-lived signed value.
+// Network capture redacts request query keys and headers with this broad list;
+// text masking (evaluate and snapshot) uses maskSensitiveQueryKeys instead.
 export const SENSITIVE_QUERY_KEY = 'token|key|secret|password|passwd|auth|session|cookie|csrf|signature|credential|expires|email'
 // Object fields that are always credentials, regardless of their shape.
 const SENSITIVE_OBJECT_KEY = /^(?:access_?token|refresh_?token|id_?token|bearer|authorization|api_?key|secret|password|passwd|session_?id)$/iu
 
-// Words that mark a credential wherever they appear in a query key: no common
-// ordinary key contains them (access_token, sessionid, PHPSESSID, csrftoken).
-const QUERY_KEY_WORDS = [
-  'token', 'secret', 'password', 'passwd', 'session', 'sessid', 'cookie', 'csrf', 'xsrf', 'signature',
-  'credential', 'expires', 'email', 'authorization',
-]
-// Short words that also occur inside ordinary keys (keyword, monkey, hockey,
-// author, keynote, passage): masked only when they are a whole word of the
-// key, split at _, -, ., [, ], a digit, or a camelCase boundary (api_key,
-// apiKey, X-API-Key, auth, x_auth, sig).
-const QUERY_KEY_BOUNDED_WORDS = ['keys', 'key', 'auth', 'sig', 'pwd', 'pass']
-// Run-together credential names with no separator to split on.
-const QUERY_KEY_COMPOUNDS = [
-  'apikey', 'accesskey', 'privatekey', 'secretkey', 'clientkey', 'authkey', 'signingkey', 'subscriptionkey',
-]
-// The rule runs without the i flag so it can see camelCase, so each word
-// spells out both cases of every letter instead.
-const anyCase = word => word.replace(/[a-z]/gu, letter => '[' + letter.toUpperCase() + letter + ']')
-const QUERY_KEY_CHAR = '[^=&#\\s"\'`]'
-const QUERY_WORD_START = '(?:(?<=[?&_\\-.\\[\\]\\d])|(?<=[a-z])(?=[A-Z]))'
-const QUERY_WORD_END = '(?=[=_\\-.\\[\\]\\d]|(?<=[a-z])[A-Z])'
-const QUERY_KEY_SOURCE = '(?:'
-  + [...QUERY_KEY_WORDS, ...QUERY_KEY_COMPOUNDS].map(anyCase).join('|')
-  + '|' + QUERY_WORD_START + '(?:' + QUERY_KEY_BOUNDED_WORDS.map(anyCase).join('|') + ')' + QUERY_WORD_END
-  + ')'
+/**
+ * Mask sensitive query-string values in one pass.
+ *
+ * This intentionally scans generic `?key=value` and `&key=value` pairs and
+ * decides on each key with plain string operations. A single generic pattern
+ * keeps the scan linear on page-controlled text; the previous boundary regex
+ * backtracked quadratically on crafted input.
+ *
+ * Lowercase run-together credential names that the old broad rule caught
+ * (appkey, consumerkey, oauth, oauth_verifier, and so on) stay masked unless
+ * the whole key is in the small benign allowlist. That restores the old
+ * security coverage while keeping ordinary keys such as keyword, monkey,
+ * hockey, author, authority, keynote, and passage usable.
+ */
+export function maskSensitiveQueryKeys(value, onMask) {
+  const benign = new Set([
+    'keyword', 'keywords', 'monkey', 'hockey', 'author', 'authority', 'keynote',
+    'passage', 'keyboard', 'keycap', 'keyframe', 'keyframes', 'page', 'q',
+  ])
+  const text = String(value)
+  let output = ''
+  let index = 0
+  const isBoundary = char => char === '&' || char === '#' || char === '='
+    || char === '?' || /\s/u.test(char) || char === '"' || char === "'" || char === '`'
+  while (index < text.length) {
+    const separator = text[index]
+    if (separator !== '?' && separator !== '&') {
+      output += separator
+      index += 1
+      continue
+    }
+    let keyEnd = index + 1
+    while (keyEnd < text.length && !isBoundary(text[keyEnd])) keyEnd += 1
+    if (text[keyEnd] !== '=') {
+      output += separator
+      index += 1
+      continue
+    }
+    let valueEnd = keyEnd + 1
+    while (valueEnd < text.length) {
+      const char = text[valueEnd]
+      if (char === '&' || char === '#' || char === '?' || /\s/u.test(char) || char === '"' || char === "'" || char === '`') break
+      valueEnd += 1
+    }
+    const rawKey = text.slice(index + 1, keyEnd)
+    const secret = text.slice(keyEnd + 1, valueEnd)
+    let key = rawKey
+    try {
+      key = decodeURIComponent(rawKey)
+    } catch {
+      // Keep the raw key when percent decoding fails.
+    }
+    const normalized = key.toLowerCase()
+    const sensitive = !benign.has(normalized)
+      && /(?:token|secret|password|passwd|session|sessid|cookie|csrf|xsrf|signature|credential|expires|email|authorization|key|auth|sig|pwd|pass|oauth)/u.test(normalized)
+    if (sensitive && secret !== '<redacted>') {
+      output += separator + rawKey + '=<redacted>'
+      if (onMask !== undefined) onMask()
+    } else {
+      output += text.slice(index, valueEnd)
+    }
+    index = valueEnd
+  }
+  return output
+}
+
+// Injected page code cannot import this module, so the exact same function is
+// embedded in the snapshot expression and the frame payload.
+export const MASK_QUERY_KEYS_SOURCE = '(' + maskSensitiveQueryKeys.toString() + ')'
 
 // The text patterns that mask a token shape: [source, flags] pairs whose two
 // capture groups are the prefix and the secret value. Exported as plain data so
 // the extension can pass them into injected page code, which cannot import this
 // module, and both places apply the same rules.
 export const TOKEN_MASK_RULES = Object.freeze([
-  ['([?&]' + QUERY_KEY_CHAR + '*?' + QUERY_KEY_SOURCE + QUERY_KEY_CHAR + '*=)([^&#\\s"\'`]*)', 'g'],
   ['(access_token(?:=|%3D))([^&"\'\\s]+)', 'gi'],
   ['(["\']access_token["\']\\s*:\\s*["\'])([^"\']+)', 'gi'],
   ['(authorization["\']?\\s*[:=]\\s*["\']?bearer\\s+)([^"\'\\s]+)', 'gi'],
@@ -212,6 +254,9 @@ export function boundSnapshotLinks(payload) {
 }
 
 function maskTokens(text, counts) {
+  text = maskSensitiveQueryKeys(text, () => {
+    counts.redacted += 1
+  })
   for (const [source, flags] of TOKEN_MASK_RULES) {
     text = text.replace(new RegExp(source, flags), (match, prefix, value) => {
       if (value === REDACTED) return match

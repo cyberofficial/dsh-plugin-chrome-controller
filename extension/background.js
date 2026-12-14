@@ -15,8 +15,8 @@ import { DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, NOTE_CONTEXT_MATCHING_KEY, compi
 import { clampPoiPoint, normalizePoiArea, normalizePoiText, selectPoiPoint } from './poi.js'
 import { normalizeText, selectElementTarget, validateTargetDeclaration } from './element-target.js'
 import {
-  SENSITIVE_QUERY_KEY, TOKEN_MASK_REPLACEMENT, TOKEN_MASK_RULES, boundSnapshotLinks, elideDataUrl,
-  sanitizeEvaluationValue,
+  MASK_QUERY_KEYS_SOURCE, SENSITIVE_QUERY_KEY, TOKEN_MASK_REPLACEMENT, TOKEN_MASK_RULES, boundSnapshotLinks,
+  elideDataUrl, sanitizeEvaluationValue,
 } from './evaluation-sanitize.js'
 import { PAGE_ERROR_PREFIX } from './page-content.js'
 import { readSkipSaveDialogEnabled } from './download-settings.js'
@@ -3494,25 +3494,34 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
       const expression = `(() => {
         const maskRules = ${JSON.stringify(TOKEN_MASK_RULES)}
         const maskReplacement = ${JSON.stringify(TOKEN_MASK_REPLACEMENT)}
-        const redact = value => maskRules.reduce(
-          (text, [source, flags]) => text.replace(new RegExp(source, flags), maskReplacement),
-          String(value),
-        )
+        const maskQueryKeys = ${MASK_QUERY_KEYS_SOURCE}
+        const redact = value => {
+          const masked = maskQueryKeys(String(value))
+          return maskRules.reduce(
+            (text, [source, flags]) => text.replace(new RegExp(source, flags), maskReplacement),
+            masked,
+          )
+        }
         // A masked URL is flagged, so the agent knows its destination changed.
         const maskUrl = (value, flag) => {
-          const url = redact(value)
-          return url === String(value) ? { url } : { url, [flag]: true }
+          const text = String(value)
+          // Long data: URLs are elided by boundSnapshotLinks; masking their
+          // bytes first would scan the whole payload for no useful result.
+          if (/^data:/iu.test(text) && text.length > 256) return { url: text }
+          const url = redact(text)
+          return url === text ? { url } : { url, [flag]: true }
         }
         const anchors = Array.from(document.querySelectorAll('a[href]'))
         const links = ${includeLinks} ? anchors.slice(0, ${maxLinks}).map(link => ({
-          text: redact(link.innerText || link.getAttribute('aria-label') || '').trim().slice(0, 120),
+          text: redact((link.innerText || link.getAttribute('aria-label') || '').slice(0, 1024)).trim().slice(0, 120),
           ...maskUrl(link.href, 'urlMasked'),
         })) : []
         const page = maskUrl(location.href, 'pageUrlMasked')
+        const bodyText = (document.body?.innerText ?? '').slice(0, ${String(maxChars + 2_048)})
         return {
-          title: redact(document.title),
+          title: redact(document.title.slice(0, 4_096)),
           ...page,
-          text: redact(document.body?.innerText ?? '').slice(0, ${maxChars}),
+          text: redact(bodyText).slice(0, ${maxChars}),
           links,
           totalLinks: anchors.length,
           linksTruncated: ${includeLinks} && anchors.length > links.length,
@@ -7859,20 +7868,80 @@ function frameSnapshotPayload(maxChars, maxLinks, includeLinks, maskRules, maskR
   // rules dsh_browser_evaluate uses.
   const rules = Array.isArray(maskRules) ? maskRules : []
   const replacement = typeof maskReplacement === 'string' ? maskReplacement : '$1<redacted>'
-  const redact = value => rules.reduce(
-    (text, [source, flags]) => text.replace(new RegExp(source, flags), replacement),
-    String(value),
-  )
+  // Keep this function in sync with maskSensitiveQueryKeys in
+  // evaluation-sanitize.js. The injected function cannot import it.
+  const maskQueryKeys = value => {
+    const benign = new Set([
+      'keyword', 'keywords', 'monkey', 'hockey', 'author', 'authority', 'keynote',
+      'passage', 'keyboard', 'keycap', 'keyframe', 'keyframes', 'page', 'q',
+    ])
+    const text = String(value)
+    let output = ''
+    let index = 0
+    const isBoundary = char => char === '&' || char === '#' || char === '='
+      || char === '?' || /\s/u.test(char) || char === '"' || char === "'" || char === '`'
+    while (index < text.length) {
+      const separator = text[index]
+      if (separator !== '?' && separator !== '&') {
+        output += separator
+        index += 1
+        continue
+      }
+      let keyEnd = index + 1
+      while (keyEnd < text.length && !isBoundary(text[keyEnd])) keyEnd += 1
+      if (text[keyEnd] !== '=') {
+        output += separator
+        index += 1
+        continue
+      }
+      let valueEnd = keyEnd + 1
+      while (valueEnd < text.length) {
+        const char = text[valueEnd]
+        if (char === '&' || char === '#' || char === '?' || /\s/u.test(char) || char === '"' || char === "'" || char === '`') break
+        valueEnd += 1
+      }
+      const rawKey = text.slice(index + 1, keyEnd)
+      const secret = text.slice(keyEnd + 1, valueEnd)
+      let key = rawKey
+      try {
+        key = decodeURIComponent(rawKey)
+      } catch {
+        // Keep the raw key when percent decoding fails.
+      }
+      const normalized = key.toLowerCase()
+      const sensitive = !benign.has(normalized)
+        && /(?:token|secret|password|passwd|session|sessid|cookie|csrf|xsrf|signature|credential|expires|email|authorization|key|auth|sig|pwd|pass|oauth)/u.test(normalized)
+      if (sensitive && secret !== '<redacted>') {
+        output += separator + rawKey + '=<redacted>'
+      } else {
+        output += text.slice(index, valueEnd)
+      }
+      index = valueEnd
+    }
+    return output
+  }
+  const redact = value => {
+    const masked = maskQueryKeys(String(value))
+    return rules.reduce(
+      (text, [source, flags]) => text.replace(new RegExp(source, flags), replacement),
+      masked,
+    )
+  }
   // A masked URL is flagged, so the agent knows its destination changed.
   const maskUrl = (value, flag) => {
-    const url = redact(value)
-    return url === String(value) ? { url } : { url, [flag]: true }
+    const text = String(value)
+    // Long data: URLs are elided by boundSnapshotLinks; masking their bytes
+    // first would scan the whole payload for no useful result.
+    if (/^data:/iu.test(text) && text.length > 256) return { url: text }
+    const url = redact(text)
+    return url === text ? { url } : { url, [flag]: true }
   }
-  const text = redact(document.body?.innerText ?? '').slice(0, maxChars)
+  const bodyText = (document.body?.innerText ?? '').slice(0, maxChars + 2_048)
+  const text = redact(bodyText).slice(0, maxChars)
   const limit = Number.isSafeInteger(maxLinks) ? Math.max(1, Math.min(100, maxLinks)) : 100
   const anchors = Array.from(document.querySelectorAll('a[href]'))
   const links = includeLinks === false ? [] : anchors.slice(0, limit).map(link => ({
-    text: redact(link.innerText || link.getAttribute('aria-label') || '').trim().slice(0, 120),
+    text: redact((link.innerText || link.getAttribute('aria-label') || '').slice(0, 1_024)).trim().slice(0, 120),
     ...maskUrl(link.href, 'urlMasked'),
   }))
   const cells = Array.from(document.querySelectorAll('[role="gridcell"],[role="rowheader"],[role="columnheader"],[aria-rowindex]'))
@@ -7921,7 +7990,7 @@ function frameSnapshotPayload(maxChars, maxLinks, includeLinks, maskRules, maskR
     .slice(0, 8)
     .map(c => ({ cls: redact(c.className).slice(0, 60), ...rectOf(c) }))
   return {
-    title: redact(document.title),
+    title: redact(document.title.slice(0, 4_096)),
     ...maskUrl(location.href, 'pageUrlMasked'),
     text,
     links,

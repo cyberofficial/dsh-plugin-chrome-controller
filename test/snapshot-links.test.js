@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { afterEach, beforeEach, describe, it } from 'node:test'
 import { createContext, runInContext } from 'node:vm'
 import {
-  MAX_LINK_URL_CHARS, SENSITIVE_QUERY_KEY, TOKEN_MASK_REPLACEMENT, TOKEN_MASK_RULES, boundLinkUrl,
+  MASK_QUERY_KEYS_SOURCE, MAX_LINK_URL_CHARS, SENSITIVE_QUERY_KEY, TOKEN_MASK_REPLACEMENT, TOKEN_MASK_RULES, boundLinkUrl,
   boundSnapshotLinks, elideDataUrl,
 } from '../extension/evaluation-sanitize.js'
 import { DOMAIN_FILTER_KEY, compileDomainFilter } from '../extension/origin.js'
@@ -111,6 +111,30 @@ describe('frameSnapshotPayload behavior', () => {
     assert.equal(payload.links.length, 3)
     assert.equal(payload.totalLinks, 3)
     assert.equal(payload.linksTruncated, false)
+  })
+
+  it('pins the default cap at 100 links on a larger page', () => {
+    const anchors = Array.from({ length: 150 }, (_, index) => link('link ' + String(index), 'https://shop.test/' + String(index)))
+    const payload = run(anchors, 1_000, undefined, undefined)
+    assert.equal(payload.links.length, 100)
+    assert.equal(payload.totalLinks, 150)
+    assert.equal(payload.linksTruncated, true)
+  })
+
+  it('masks lowercase run-together credential keys in frame URLs', () => {
+    const payload = run([
+      link('app', 'https://shop.test/app?appkey=APPSECRET&oauth=OAUTHSECRET&keyword=cats'),
+    ], 1_000, 100, true)
+    assert.equal(payload.links[0].url, 'https://shop.test/app?appkey=<redacted>&oauth=<redacted>&keyword=cats')
+    assert.equal(payload.links[0].urlMasked, true)
+  })
+
+  it('masks a sensitive query nested inside another URL value', () => {
+    const payload = run([
+      link('next', 'https://shop.test/cb?next=/a?token=NESTED&appkey=APPKEY&keyword=cats'),
+    ], 1_000, 100, true)
+    assert.equal(payload.links[0].url, 'https://shop.test/cb?next=/a?token=<redacted>&appkey=<redacted>&keyword=cats')
+    assert.equal(payload.links[0].urlMasked, true)
   })
 })
 
@@ -223,7 +247,7 @@ async function snapshotWorker(anchors, frameOptions = {}, injections = []) {
   const pageFrame = fakeFrame({ anchors, ...frameOptions })
   const page = createContext({ document: pageFrame.document, location: pageFrame.location })
   const context = createContext({
-    SENSITIVE_QUERY_KEY, TOKEN_MASK_RULES, TOKEN_MASK_REPLACEMENT, boundSnapshotLinks, elideDataUrl,
+    SENSITIVE_QUERY_KEY, MASK_QUERY_KEYS_SOURCE, TOKEN_MASK_RULES, TOKEN_MASK_REPLACEMENT, boundSnapshotLinks, elideDataUrl,
     AbortController, AbortSignal, URL, performance, setTimeout, clearTimeout, DOMAIN_FILTER_KEY, compileDomainFilter,
     chrome: {
       storage: { onChanged: { addListener() {} }, local: { async setAccessLevel() {}, async get() { return {} } } },
@@ -268,6 +292,14 @@ for (const [path, extra] of [['main document', {}], ['frame', { frameId: 3 }]]) 
       assert.equal(snapshot.linksTruncated, false)
     })
 
+    it('pins the default maxLinks at 100 with 150 anchors', async () => {
+      const many = Array.from({ length: 150 }, (_, index) => link('link ' + String(index), 'https://shop.test/' + String(index)))
+      const snapshot = await (await snapshotWorker(many))(extra)
+      assert.equal(snapshot.links.length, 100)
+      assert.equal(snapshot.totalLinks, 150)
+      assert.equal(snapshot.linksTruncated, true)
+    })
+
     it('bounds a data: link even when maxLinks is 1', async () => {
       const snapshot = await (await snapshotWorker([link('file', DATA_URL)]))({ ...extra, maxLinks: 1 })
       assert.equal(snapshot.links[0].urlElided, true)
@@ -298,6 +330,8 @@ for (const [path, extra] of [['main document', {}], ['frame', { frameId: 3 }]]) 
       const tokenLinks = [
         link('Authorization: Bearer TEXTSECRET', 'https://shop.test/inv?access_token=LINKSECRET&x=1'),
         link('API', 'https://shop.test/api?apiKey=KEYSECRET&lang=fr'),
+        link('app', 'https://shop.test/app?appkey=APPSECRET&oauth=OAUTHSECRET&keyword=cats'),
+        link('next', 'https://shop.test/cb?next=/a?token=NESTEDSECRET&keyword=cats'),
         link('cats', 'https://shop.test/search?keyword=cats&page=2'),
       ]
       const snapshot = await (await snapshotWorker(tokenLinks, page))(extra)
@@ -309,6 +343,8 @@ for (const [path, extra] of [['main document', {}], ['frame', { frameId: 3 }]]) 
       assert.deepEqual(snapshot.links, [
         { text: 'Authorization: Bearer <redacted>', url: 'https://shop.test/inv?access_token=<redacted>&x=1', urlMasked: true },
         { text: 'API', url: 'https://shop.test/api?apiKey=<redacted>&lang=fr', urlMasked: true },
+        { text: 'app', url: 'https://shop.test/app?appkey=<redacted>&oauth=<redacted>&keyword=cats', urlMasked: true },
+        { text: 'next', url: 'https://shop.test/cb?next=/a?token=<redacted>&keyword=cats', urlMasked: true },
         { text: 'cats', url: 'https://shop.test/search?keyword=cats&page=2' },
       ])
     })

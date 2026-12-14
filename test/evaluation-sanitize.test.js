@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
-  MAX_DATA_URL_MIME_CHARS, TOKEN_MASK_REPLACEMENT, TOKEN_MASK_RULES, elideDataUrl, sanitizeEvaluationValue,
+  MAX_DATA_URL_MIME_CHARS, TOKEN_MASK_REPLACEMENT, TOKEN_MASK_RULES, elideDataUrl, maskSensitiveQueryKeys,
+  sanitizeEvaluationValue,
 } from '../extension/evaluation-sanitize.js'
 
 const base64 = length => Buffer.from('invoice '.repeat(Math.ceil(length / 8))).toString('base64').slice(0, length)
@@ -124,7 +125,7 @@ describe('shared redaction rules', () => {
 
   it('exports serializable mask rules that reproduce the evaluation masking', () => {
     const text = 'x?token=abc&lang=fr access_token=xyz Bearer top'
-    let masked = text
+    let masked = maskSensitiveQueryKeys(text)
     for (const [source, flags] of TOKEN_MASK_RULES) masked = masked.replace(new RegExp(source, flags), TOKEN_MASK_REPLACEMENT)
     assert.equal(masked, 'x?token=<redacted>&lang=fr access_token=<redacted> Bearer <redacted>')
   })
@@ -146,7 +147,7 @@ describe('shared redaction rules', () => {
 
 describe('sensitive query keys', () => {
   const mask = key => {
-    let text = 'https://shop.test/p?lang=fr&' + key + '=v1&page=2'
+    let text = maskSensitiveQueryKeys('https://shop.test/p?lang=fr&' + key + '=v1&page=2')
     for (const [source, flags] of TOKEN_MASK_RULES) text = text.replace(new RegExp(source, flags), TOKEN_MASK_REPLACEMENT)
     return text
   }
@@ -154,6 +155,7 @@ describe('sensitive query keys', () => {
   it('masks credential keys, including camelCase, separated, and run-together names', () => {
     for (const key of [
       'access_token', 'api_key', 'apiKey', 'x-api-key', 'X-API-Key', 'API_KEY', 'apikey', 'APIKEY', 'key', 'keys', 'key[]',
+      'appkey', 'consumerkey', 'passkey', 'userkey', 'mykey', 'oauth', 'oauth_verifier',
       'token', 'accessToken', 'oauth_token', 'secret', 'password', 'userPassword', 'passwd', 'pwd', 'pass',
       'auth', 'x_auth', 'AUTH', 'session', 'sessionid', 'PHPSESSID', 'jsessionid', 'cookie', 'csrf', 'csrftoken',
       'signature', 'sig', 'credential', 'expires', 'email', 'X-Amz-Signature', 'X-Amz-Credential', 'X-Amz-Security-Token',
@@ -172,5 +174,21 @@ describe('sensitive query keys', () => {
     const result = sanitizeEvaluationValue({ url: 'https://shop.test/search?keyword=cats&apiKey=k1&page=2' })
     assert.equal(result.value.url, 'https://shop.test/search?keyword=cats&apiKey=<redacted>&page=2')
     assert.equal(result.redacted, 1)
+  })
+
+  it('masks run-together and nested query credentials through evaluate', () => {
+    const result = sanitizeEvaluationValue({
+      url: 'https://shop.test/cb?next=/a?token=NESTED&appkey=APPKEY&oauth=OAUTH&keyword=cats',
+    })
+    assert.doesNotMatch(JSON.stringify(result.value), /NESTED|APPKEY|OAUTH/u)
+    assert.equal(result.value.url, 'https://shop.test/cb?next=/a?token=<redacted>&appkey=<redacted>&oauth=<redacted>&keyword=cats')
+  })
+
+  it('masks crafted query-key text in linear time', () => {
+    const text = 'https://shop.test/p?' + '?'.repeat(20_000)
+    const startedAt = performance.now()
+    const masked = maskSensitiveQueryKeys(text)
+    assert.equal(masked, text)
+    assert.ok(performance.now() - startedAt < 250, 'masking stays within a linear-work budget')
   })
 })
