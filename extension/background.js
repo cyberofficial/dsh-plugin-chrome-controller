@@ -17,6 +17,12 @@ import { normalizeText, selectElementTarget, validateTargetDeclaration } from '.
 import { SENSITIVE_QUERY_KEY, elideDataUrl, sanitizeEvaluationValue } from './evaluation-sanitize.js'
 import { PAGE_ERROR_PREFIX } from './page-content.js'
 import { readSkipSaveDialogEnabled } from './download-settings.js'
+import {
+  MAX_FIND_NAME_CHARS,
+  MAX_FIND_ROLE_CHARS,
+  findAccessibleLocator,
+} from './find-accessible.js'
+import { buildFindQueryExpression } from './find-query.js'
 import { readTypeFastEnabled } from './type-fast-settings.js'
 import {
   chooseFrameContext,
@@ -88,6 +94,7 @@ const MAX_FIND_QUERY_CHARS = 2_000
 const MAX_FIND_RESULTS = 50
 const MAX_FIND_TEXT_CHARS = 300
 const MAX_FIND_HREF_CHARS = 2_048
+const MAX_FIND_KEYWORD_CHARS = 200
 const DEFAULT_EVALUATION_TIMEOUT_MS = 10_000
 const MAX_EVALUATION_TIMEOUT_MS = 30_000
 const DEFAULT_ELEMENT_WAIT_TIMEOUT_MS = 10_000
@@ -841,6 +848,23 @@ function requireCssSelector(value, description = 'The CSS selector') {
 /** The shared target rule from element-target.js, applied in the worker too. */
 function requireTargetDeclaration(params) {
   return validateTargetDeclaration(params)
+}
+
+async function findPageAccessible(tabId, params, limit) {
+  return withDebugger(tabId, async target => {
+    const rootNode = await rootNodeId(target)
+    const result = await findAccessibleLocator({
+      send: (method, commandParams) => debuggerCommand(target, method, commandParams),
+      rootNodeId: rootNode,
+      role: params.role,
+      name: params.name,
+      keyword: params.keyword,
+      page: params.page ?? 1,
+      limit,
+    })
+    if (result.candidates.length > 0) debuggerTargetsNeedingFreshCoordinates.delete(target)
+    return { tabId, ...result }
+  })
 }
 
 /** Return the main document's root nodeId. */
@@ -3467,62 +3491,49 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
     }
     case 'page.find': {
       const tabId = requireTabId(params.tabId)
+      if (params.limit !== undefined && (!Number.isInteger(params.limit)
+        || params.limit < 1 || params.limit > MAX_FIND_RESULTS)) {
+        throw new Error('Find limit must be an integer between 1 and ' + String(MAX_FIND_RESULTS))
+      }
+      const limit = params.limit ?? 20
+      if (params.page !== undefined && (!Number.isInteger(params.page) || params.page < 1)) {
+        throw new Error('Find page must be a positive integer')
+      }
+      const page = params.page ?? 1
+      if (params.keyword !== undefined && (typeof params.keyword !== 'string'
+        || params.keyword.trim() === '' || params.keyword.length > MAX_FIND_KEYWORD_CHARS)) {
+        throw new Error('Find keyword must be a non-empty string of at most ' + String(MAX_FIND_KEYWORD_CHARS) + ' characters')
+      }
+      const keyword = params.keyword
+      const hasQuery = typeof params.query === 'string' && params.query.trim() !== ''
+      const hasRole = params.role !== undefined
+      const hasName = params.name !== undefined
+      if (params.query !== undefined && !hasQuery) throw new Error('Find query must be non-empty when supplied')
+      if (hasQuery && (hasRole || hasName)) {
+        throw new Error('Use query, or role/name, not both')
+      }
+      if (!hasQuery && !hasRole && !hasName) {
+        throw new Error('Find requires query, role, or name')
+      }
+      if (!hasQuery) {
+        if (params.strategy !== undefined) throw new Error('strategy is only valid with query')
+        if (hasRole && (typeof params.role !== 'string' || params.role.trim() === ''
+          || params.role.length > MAX_FIND_ROLE_CHARS)) {
+          throw new Error('Find role must be a non-empty string of at most ' + String(MAX_FIND_ROLE_CHARS) + ' characters')
+        }
+        if (hasName && (typeof params.name !== 'string' || params.name.trim() === ''
+          || params.name.length > MAX_FIND_NAME_CHARS)) {
+          throw new Error('Find name must be a non-empty string of at most ' + String(MAX_FIND_NAME_CHARS) + ' characters')
+        }
+        return findPageAccessible(tabId, params, limit)
+      }
       if (typeof params.query !== 'string' || params.query.trim() === ''
         || params.query.length > MAX_FIND_QUERY_CHARS) {
         throw new Error('Find query must be non-empty and at most ' + String(MAX_FIND_QUERY_CHARS) + ' characters')
       }
       const strategy = params.strategy ?? 'css'
       if (strategy !== 'css' && strategy !== 'xpath') throw new Error('Find strategy must be css or xpath')
-      const limit = Number.isInteger(params.limit)
-        ? Math.max(1, Math.min(MAX_FIND_RESULTS, params.limit))
-        : 20
-      const queryLiteral = JSON.stringify(params.query)
-      const expression = `(() => {
-        const query = ${queryLiteral}
-        let matches
-        if (${JSON.stringify(strategy)} === 'xpath') {
-          const result = document.evaluate(query, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null)
-          matches = []
-          for (let i = 0; i < result.snapshotLength; i++) {
-            const node = result.snapshotItem(i)
-            if (node instanceof Element) matches.push(node)
-          }
-        } else {
-          matches = Array.from(document.querySelectorAll(query))
-        }
-        const candidates = matches.slice(0, ${String(limit)}).map((element, index) => {
-          const rect = element.getBoundingClientRect()
-          const style = getComputedStyle(element)
-          const visible = style.display !== 'none' && style.visibility !== 'hidden'
-            && Number(style.opacity) !== 0 && rect.width > 0 && rect.height > 0
-            && element.getClientRects().length > 0
-          const inViewport = visible && rect.right > 0 && rect.bottom > 0
-            && rect.left < window.innerWidth && rect.top < window.innerHeight
-          const x = rect.left + rect.width / 2
-          const y = rect.top + rect.height / 2
-          const hit = inViewport ? document.elementFromPoint(x, y) : null
-          const href = element instanceof HTMLAnchorElement || element instanceof HTMLAreaElement
-            ? element.href : element.getAttribute('href')
-          const text = (element.innerText || element.textContent || '').replace(/\\s+/g, ' ').trim()
-          return {
-            index,
-            tag: element.tagName.toLowerCase(),
-            role: element.getAttribute('role'),
-            text: text.slice(0, ${String(MAX_FIND_TEXT_CHARS)}),
-            href: typeof href === 'string' ? href.slice(0, ${String(MAX_FIND_HREF_CHARS)}) : null,
-            ariaLabel: element.getAttribute('aria-label'),
-            visible,
-            inViewport,
-            enabled: element.disabled !== true && !element.matches(':disabled')
-              && element.getAttribute('aria-disabled')?.toLowerCase() !== 'true',
-            bounds: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
-            center: { x, y },
-            centerHit: hit === element || (hit !== null && element.contains(hit)),
-          }
-        })
-        return { strategy: ${JSON.stringify(strategy)}, matchCount: matches.length,
-          truncated: matches.length > candidates.length, candidates }
-      })()`
+      const expression = buildFindQueryExpression({ query: params.query, strategy, keyword, page, limit })
       return withDebugger(tabId, async target => {
         const response = await debuggerCommand(target, 'Runtime.evaluate', {
           expression,
