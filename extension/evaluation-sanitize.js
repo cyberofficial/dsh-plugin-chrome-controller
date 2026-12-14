@@ -21,18 +21,87 @@ const DATA_URL_PATTERN = /data:[^\s"'<>`]+/giu
 const BASE64_RUN_PATTERN = new RegExp('[A-Za-z0-9+/=_-]{' + String(BASE64_RUN_MIN_CHARS) + ',}', 'gu')
 
 // Query parameters whose value is a credential or a short-lived signed value.
-// Exported so snapshot and network redaction use this exact list instead of
-// restating (and drifting from) it.
+// Network capture redacts request query keys and headers with this broad list;
+// text masking (evaluate and snapshot) uses maskSensitiveQueryKeys instead.
 export const SENSITIVE_QUERY_KEY = 'token|key|secret|password|passwd|auth|session|cookie|csrf|signature|credential|expires|email'
 // Object fields that are always credentials, regardless of their shape.
 const SENSITIVE_OBJECT_KEY = /^(?:access_?token|refresh_?token|id_?token|bearer|authorization|api_?key|secret|password|passwd|session_?id)$/iu
+
+/**
+ * Mask sensitive query-string values in one pass.
+ *
+ * This intentionally scans generic `?key=value` and `&key=value` pairs and
+ * decides on each key with plain string operations. A single generic pattern
+ * keeps the scan linear on page-controlled text; the previous boundary regex
+ * backtracked quadratically on crafted input.
+ *
+ * Lowercase run-together credential names that the old broad rule caught
+ * (appkey, consumerkey, oauth, oauth_verifier, and so on) stay masked unless
+ * the whole key is in the small benign allowlist. That restores the old
+ * security coverage while keeping ordinary keys such as keyword, monkey,
+ * hockey, author, authority, keynote, and passage usable.
+ */
+export function maskSensitiveQueryKeys(value, onMask) {
+  const benign = new Set([
+    'keyword', 'keywords', 'monkey', 'hockey', 'author', 'authority', 'keynote',
+    'passage', 'keyboard', 'keycap', 'keyframe', 'keyframes', 'page', 'q',
+  ])
+  const text = String(value)
+  let output = ''
+  let index = 0
+  const isBoundary = char => char === '&' || char === '#' || char === '='
+    || char === '?' || /\s/u.test(char) || char === '"' || char === "'" || char === '`'
+  while (index < text.length) {
+    const separator = text[index]
+    if (separator !== '?' && separator !== '&') {
+      output += separator
+      index += 1
+      continue
+    }
+    let keyEnd = index + 1
+    while (keyEnd < text.length && !isBoundary(text[keyEnd])) keyEnd += 1
+    if (text[keyEnd] !== '=') {
+      output += separator
+      index += 1
+      continue
+    }
+    let valueEnd = keyEnd + 1
+    while (valueEnd < text.length) {
+      const char = text[valueEnd]
+      if (char === '&' || char === '#' || char === '?' || /\s/u.test(char) || char === '"' || char === "'" || char === '`') break
+      valueEnd += 1
+    }
+    const rawKey = text.slice(index + 1, keyEnd)
+    const secret = text.slice(keyEnd + 1, valueEnd)
+    let key = rawKey
+    try {
+      key = decodeURIComponent(rawKey)
+    } catch {
+      // Keep the raw key when percent decoding fails.
+    }
+    const normalized = key.toLowerCase()
+    const sensitive = !benign.has(normalized)
+      && /(?:token|secret|password|passwd|session|sessid|cookie|csrf|xsrf|signature|credential|expires|email|authorization|key|auth|sig|pwd|pass|oauth)/u.test(normalized)
+    if (sensitive && secret !== '<redacted>') {
+      output += separator + rawKey + '=<redacted>'
+      if (onMask !== undefined) onMask()
+    } else {
+      output += text.slice(index, valueEnd)
+    }
+    index = valueEnd
+  }
+  return output
+}
+
+// Injected page code cannot import this module, so the exact same function is
+// embedded in the snapshot expression and the frame payload.
+export const MASK_QUERY_KEYS_SOURCE = '(' + maskSensitiveQueryKeys.toString() + ')'
 
 // The text patterns that mask a token shape: [source, flags] pairs whose two
 // capture groups are the prefix and the secret value. Exported as plain data so
 // the extension can pass them into injected page code, which cannot import this
 // module, and both places apply the same rules.
 export const TOKEN_MASK_RULES = Object.freeze([
-  ['([?&][^=&#\\s"\'`]*?(?:' + SENSITIVE_QUERY_KEY + ')[^=&#\\s"\'`]*=)([^&#\\s"\'`]*)', 'gi'],
   ['(access_token(?:=|%3D))([^&"\'\\s]+)', 'gi'],
   ['(["\']access_token["\']\\s*:\\s*["\'])([^"\']+)', 'gi'],
   ['(authorization["\']?\\s*[:=]\\s*["\']?bearer\\s+)([^"\'\\s]+)', 'gi'],
@@ -116,18 +185,78 @@ function sanitizeString(text, counts) {
 
 /**
  * Compact placeholder for a data: URL: the MIME type and the length survive,
- * the bytes never do. Shared by evaluation results and network capture.
+ * the bytes never do. Shared by evaluation results, snapshots, and network
+ * capture. The page controls the MIME label, so it is cut at
+ * MAX_DATA_URL_MIME_CHARS to keep the placeholder short.
  */
 export function elideDataUrl(dataUrl) {
   const text = String(dataUrl)
   const metadata = /^data:([^,]*),/iu.exec(text)?.[1] ?? ''
   const isBase64 = /(?:^|;)base64(?:;|$)/iu.test(metadata)
-  const mime = /^([^;]+)/u.exec(metadata)?.[1]?.trim()
+  const label = /^([^;]+)/u.exec(metadata)?.[1]?.trim()
     || (isBase64 ? 'application/octet-stream' : 'data')
+  const mime = label.length > MAX_DATA_URL_MIME_CHARS ? label.slice(0, MAX_DATA_URL_MIME_CHARS) + '…' : label
   return 'data:' + mime + (isBase64 ? ';base64,' : ',') + '…[' + String(text.length) + ' chars elided]'
 }
 
+// Longest MIME label an elided data: URL keeps. Real MIME types are far shorter.
+export const MAX_DATA_URL_MIME_CHARS = 100
+
+// Longest link URL a snapshot returns. Matches the href cap dsh_browser_find
+// and network capture use.
+export const MAX_LINK_URL_CHARS = 2_048
+
+/**
+ * Bound one already-masked link URL for a snapshot. A data: URL longer than
+ * the evaluation threshold is elided like an evaluation string (a capped MIME
+ * type and the length only); any other URL longer than MAX_LINK_URL_CHARS is
+ * cut. Either way the returned URL is at most MAX_LINK_URL_CHARS long. A
+ * changed URL carries `urlElided` or `urlTruncated` and `urlChars`, the length
+ * of the masked URL before it was bounded, so the agent knows to inspect that
+ * anchor again before using its destination.
+ *
+ * @param {unknown} url
+ * @returns {{ url: string, urlElided?: true, urlTruncated?: true, urlChars?: number }}
+ */
+export function boundLinkUrl(url) {
+  const text = String(url ?? '')
+  if (/^data:/iu.test(text) && text.length > DATA_URL_MIN_CHARS) {
+    return { url: elideDataUrl(text).slice(0, MAX_LINK_URL_CHARS), urlElided: true, urlChars: text.length }
+  }
+  if (text.length > MAX_LINK_URL_CHARS) {
+    return { url: text.slice(0, MAX_LINK_URL_CHARS), urlTruncated: true, urlChars: text.length }
+  }
+  return { url: text }
+}
+
+/**
+ * Bound every link URL and the page URL in a snapshot payload, leaving the
+ * other fields, including totalLinks and linksTruncated, unchanged.
+ */
+export function boundSnapshotLinks(payload) {
+  if (payload === null || typeof payload !== 'object') return payload
+  const page = typeof payload.url === 'string' ? boundLinkUrl(payload.url) : undefined
+  return {
+    ...payload,
+    // The page's own URL (a data: document, or a very long one) is bounded the
+    // same way, flagged as pageUrlElided or pageUrlTruncated.
+    ...(page === undefined ? {} : {
+      url: page.url,
+      ...(page.urlElided ? { pageUrlElided: true, pageUrlChars: page.urlChars } : {}),
+      ...(page.urlTruncated ? { pageUrlTruncated: true, pageUrlChars: page.urlChars } : {}),
+    }),
+    ...(Array.isArray(payload.links) ? {
+      links: payload.links.map(link => (link !== null && typeof link === 'object'
+        ? { ...link, ...boundLinkUrl(link.url) }
+        : link)),
+    } : {}),
+  }
+}
+
 function maskTokens(text, counts) {
+  text = maskSensitiveQueryKeys(text, () => {
+    counts.redacted += 1
+  })
   for (const [source, flags] of TOKEN_MASK_RULES) {
     text = text.replace(new RegExp(source, flags), (match, prefix, value) => {
       if (value === REDACTED) return match

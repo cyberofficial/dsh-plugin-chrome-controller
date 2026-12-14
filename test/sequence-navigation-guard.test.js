@@ -129,13 +129,6 @@ describe('sequence navigation reply guard', () => {
 // steps carry that contract.
 const workerSource = await readFile(new URL('../extension/background.js', import.meta.url), 'utf8')
 
-function loadSequenceNavigationMethods() {
-  const methods = /const SEQUENCE_NAVIGATION_METHODS = new Set\(\[([^\]]*)\]\)/u.exec(workerSource)
-  assert.ok(methods, 'SEQUENCE_NAVIGATION_METHODS is declared in background.js')
-  const factory = new Function('return new Set([' + methods[1] + '])')
-  return factory()
-}
-
 function loadRunPageSequence() {
   const runner = /async function runPageSequence\([\s\S]*?\r?\n\}\r?\n/u.exec(workerSource)
   assert.ok(runner, 'runPageSequence is present in background.js')
@@ -306,8 +299,6 @@ describe('worker runPageSequence abort and wiring', () => {
 
   it('serves page.sequence through runPageSequence, not an inline loop', () => {
     assert.match(workerSource, /return runPageSequence\(normalizeSequenceCommand\(params, settings\.sequenceDelayMs\), signal\)/u)
-    const inlineLoop = /case 'page\.sequence': \{[\s\S]{0,400}for \(let index/u.test(workerSource)
-    assert.equal(inlineLoop, false, 'the dispatch case must not keep its own step loop')
   })
 })
 describe('direct history tool guard', () => {

@@ -115,19 +115,13 @@ describe('startDownload setting fallbacks', () => {
     assert.deepEqual(calls.downloads, [{ url: 'https://example.com/file.pdf', saveAs: false }])
   })
 
-  for (const [label, stored] of [
-    ['null', null],
-    ['a string', 'skipSaveDialog'],
-    ['an array', []],
-    ['a non-boolean skip flag', { skipSaveDialog: 'yes' }],
-    ['an object without the flag', {}],
-  ]) {
-    it('skips the dialog for malformed stored setting: ' + label, async () => {
+  it('skips the dialog for malformed stored settings', async () => {
+    for (const stored of [null, 'skipSaveDialog', [], { skipSaveDialog: 'yes' }, {}]) {
       const { api, calls } = loadStartDownload({ stored })
       await api.startDownload({ url: 'https://example.com/file.pdf' })
       assert.deepEqual(calls.downloads, [{ url: 'https://example.com/file.pdf', saveAs: false }])
-    })
-  }
+    }
+  })
 })
 describe('download setting surface', () => {
   const read = name => readFile(new URL('../' + name, import.meta.url), 'utf8')

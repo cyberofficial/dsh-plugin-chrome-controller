@@ -14,9 +14,19 @@ import {
 import { DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, NOTE_CONTEXT_MATCHING_KEY, compileDomainFilter, normalizeDshOrigin } from './origin.js'
 import { clampPoiPoint, normalizePoiArea, normalizePoiText, selectPoiPoint } from './poi.js'
 import { normalizeText, selectElementTarget, validateTargetDeclaration } from './element-target.js'
-import { SENSITIVE_QUERY_KEY, elideDataUrl, sanitizeEvaluationValue } from './evaluation-sanitize.js'
+import {
+  MASK_QUERY_KEYS_SOURCE, SENSITIVE_QUERY_KEY, TOKEN_MASK_REPLACEMENT, TOKEN_MASK_RULES, boundSnapshotLinks,
+  elideDataUrl, sanitizeEvaluationValue,
+} from './evaluation-sanitize.js'
 import { PAGE_ERROR_PREFIX } from './page-content.js'
 import { readSkipSaveDialogEnabled } from './download-settings.js'
+import {
+  MAX_FIND_NAME_CHARS,
+  MAX_FIND_ROLE_CHARS,
+  findAccessibleLocator,
+} from './find-accessible.js'
+import { buildFindQueryExpression } from './find-query.js'
+import { readTypeFastEnabled } from './type-fast-settings.js'
 import {
   chooseFrameContext,
   createFrameStamp,
@@ -87,6 +97,7 @@ const MAX_FIND_QUERY_CHARS = 2_000
 const MAX_FIND_RESULTS = 50
 const MAX_FIND_TEXT_CHARS = 300
 const MAX_FIND_HREF_CHARS = 2_048
+const MAX_FIND_KEYWORD_CHARS = 200
 const DEFAULT_EVALUATION_TIMEOUT_MS = 10_000
 const MAX_EVALUATION_TIMEOUT_MS = 30_000
 const DEFAULT_ELEMENT_WAIT_TIMEOUT_MS = 10_000
@@ -657,6 +668,62 @@ async function typeFastIntoTarget(target, text, signal) {
 }
 
 /**
+ * Type text at human keystroke pace into the focused field or a selector.
+ * Shared by page.typeHuman and the disabled type_fast fallback so the two
+ * paths cannot drift apart. Callers enforce the MAX_HUMAN_TEXT_CHARS limit
+ * before calling; this helper types whatever text it is given.
+ */
+async function typeHumanIntoField(tabId, text, selector, requestedDelayMs, signal) {
+  const settings = await getBehaviorSettings()
+  const delayMs = Number.isInteger(requestedDelayMs)
+    ? Math.max(0, Math.min(MAX_TYPE_DELAY_MS, requestedDelayMs))
+    : settings.baseFlightDelayMs
+  return withDebugger(tabId, async target => {
+    if (selector !== undefined) {
+      requireCssSelector(selector)
+      const nodeId = await querySelectorNode(target, selector)
+      await debuggerCommand(target, 'DOM.focus', { nodeId })
+    }
+    let prevChar = ''
+    for (const char of text) {
+      signal?.throwIfAborted()
+      await typeCharacter(target, char, prevChar, delayMs, settings, signal)
+      prevChar = char
+    }
+    return { tabId, typedCharacters: text.length, human: true, delayMs }
+  })
+}
+
+/**
+ * Run a type_fast request. Fast typing is opt-in; when the setting is off,
+ * fall back to the same per-character human timing as page.typeHuman.
+ *
+ * Maintenance note: the disabled branch shares typeHumanIntoField, so it cannot
+ * drift from page.typeHuman. The enabled branch stays the unchanged hyper path.
+ */
+async function typeFastOrHumanIntoField(tabId, params, signal) {
+  const text = params.text
+  const selector = params.selector
+  if (!(await readTypeFastEnabled(chrome.storage))) {
+    if (text.length > MAX_HUMAN_TEXT_CHARS) {
+      throw new Error('Text must be a non-empty string of at most ' + String(MAX_HUMAN_TEXT_CHARS)
+        + ' characters when fast typing is disabled. Enable Allow dsh_browser_type_fast in the extension Settings'
+        + ' to type more than ' + String(MAX_HUMAN_TEXT_CHARS) + ' characters, or split the text.')
+    }
+    const result = await typeHumanIntoField(tabId, text, selector, undefined, signal)
+    return selector !== undefined ? { ...result, selector } : result
+  }
+  return withDebugger(tabId, async target => {
+    if (selector !== undefined) {
+      const nodeId = await querySelectorNode(target, selector)
+      await debuggerCommand(target, 'DOM.focus', { nodeId })
+    }
+    await typeFastIntoTarget(target, text, signal)
+    return { tabId, typedCharacters: text.length, hyper: true, ...(selector !== undefined ? { selector } : {}) }
+  })
+}
+
+/**
  * Read the current text of the target field: the selector's element when given,
  * else the focused element. Returns `{ tag, value, text }` via CDP.
  */
@@ -784,6 +851,23 @@ function requireCssSelector(value, description = 'The CSS selector') {
 /** The shared target rule from element-target.js, applied in the worker too. */
 function requireTargetDeclaration(params) {
   return validateTargetDeclaration(params)
+}
+
+async function findPageAccessible(tabId, params, limit) {
+  return withDebugger(tabId, async target => {
+    const rootNode = await rootNodeId(target)
+    const result = await findAccessibleLocator({
+      send: (method, commandParams) => debuggerCommand(target, method, commandParams),
+      rootNodeId: rootNode,
+      role: params.role,
+      name: params.name,
+      keyword: params.keyword,
+      page: params.page ?? 1,
+      limit,
+    })
+    if (result.candidates.length > 0) debuggerTargetsNeedingFreshCoordinates.delete(target)
+    return { tabId, ...result }
+  })
 }
 
 /** Return the main document's root nodeId. */
@@ -2056,7 +2140,7 @@ function normalizeSequenceCommand(params, defaultDelayMs = DEFAULT_BEHAVIOR_SETT
     wait: { method: 'page.wait', required: ['durationMs'], allowed: ['durationMs'] },
     wait_for_element: { method: 'page.waitForElement', required: ['selector'], allowed: ['selector', 'state', 'timeoutMs', 'pollIntervalMs'] },
     evaluate: { method: 'page.evaluate', required: ['expression'], allowed: ['expression', 'timeoutMs', 'maxChars'] },
-    snapshot: { method: 'page.snapshot', required: [], allowed: ['maxChars'] },
+    snapshot: { method: 'page.snapshot', required: [], allowed: ['maxChars', 'maxLinks', 'includeLinks', 'frameId'] },
     get_html: { method: 'page.html', required: [], allowed: ['selector', 'maxChars'] },
     get_source: { method: 'page.source', required: [], allowed: ['maxChars'] },
     extract: { method: 'page.extract', required: ['kind'], allowed: ['kind', 'selector', 'maxItems', 'maxChars'] },
@@ -2093,12 +2177,18 @@ function normalizeSequenceCommand(params, defaultDelayMs = DEFAULT_BEHAVIOR_SETT
       const value = stepParams[key]
       if (value === undefined) continue
       const expected = ['x', 'y', 'fromX', 'fromY', 'toX', 'toY', 'deltaX', 'deltaY'].includes(key) ? 'number'
-        : ['delayMs', 'timeoutMs', 'maxChars', 'maxItems', 'durationMs', 'pollIntervalMs', 'index', 'frameId'].includes(key) ? 'integer'
-            : 'string'
+        : ['delayMs', 'timeoutMs', 'maxChars', 'maxLinks', 'maxItems', 'durationMs', 'pollIntervalMs', 'index', 'frameId'].includes(key) ? 'integer'
+            : key === 'includeLinks' ? 'boolean'
+              : 'string'
       const valid = expected === 'integer' ? Number.isSafeInteger(value)
         : expected === 'number' ? Number.isFinite(value)
           : typeof value === expected
       if (!valid) throw new Error('Sequence step ' + String(index + 1) + ' has invalid ' + key)
+    }
+    // Reject what page.snapshot would otherwise clamp, as the plugin does.
+    if (step.action === 'snapshot' && stepParams.maxLinks !== undefined
+      && (stepParams.maxLinks < 1 || stepParams.maxLinks > 100)) {
+      throw new Error('Sequence snapshot maxLinks must be between 1 and 100')
     }
     if (step.action === 'click' || step.action === 'mouse_move') {
       const mode = requireTargetDeclaration(stepParams)
@@ -3346,6 +3436,12 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         }
         // Hyper fallback: type the preloaded text as fast as possible (per-keystroke),
         // then verify the written text and retry once after clearing on mismatch.
+        // Scope note: this paste recovery path deliberately ignores the
+        // dshBrowserTypeFastSettings opt-in. It runs when clipboard access is
+        // disabled, when the clipboard write fails, and when the pasted text
+        // does not verify; the setting governs model-requested
+        // dsh_browser_type_fast and type_fast sequence steps instead. Keep the
+        // options copy and docs explicit about that boundary.
         await focusTarget()
         await typeFastIntoTarget(target, text, signal)
         let verified = fieldTextOf(await readFieldText(target, params.selector)).includes(text)
@@ -3371,34 +3467,66 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         throw new Error('Text must be a non-empty string of at most ' + String(MAX_CLIPBOARD_TEXT_CHARS) + ' characters')
       }
       if (params.selector !== undefined) requireCssSelector(params.selector, 'The type_fast CSS selector')
-      return withDebugger(tabId, async target => {
-        if (params.selector !== undefined) {
-          const nodeId = await querySelectorNode(target, params.selector)
-          await debuggerCommand(target, 'DOM.focus', { nodeId })
-        }
-        await typeFastIntoTarget(target, params.text, signal)
-        return { tabId, typedCharacters: params.text.length, hyper: true, ...(params.selector !== undefined ? { selector: params.selector } : {}) }
-      })
+      return typeFastOrHumanIntoField(tabId, params, signal)
     }
     case 'page.snapshot': {
       const tabId = requireTabId(params.tabId)
       const maxChars = Number.isInteger(params.maxChars)
         ? Math.max(1, Math.min(MAX_SNAPSHOT_CHARS, params.maxChars))
         : 20_000
+      const maxLinks = Number.isInteger(params.maxLinks)
+        ? Math.max(1, Math.min(100, params.maxLinks))
+        : 100
+      const includeLinks = params.includeLinks !== false
       if (params.frameId !== undefined) {
         const frameId = requireFrameId(params.frameId)
-        const payload = await runInFrame(tabId, frameId, frameSnapshotPayload, [maxChars])
+        const payload = await runInFrame(tabId, frameId, frameSnapshotPayload, [
+          maxChars, maxLinks, includeLinks, TOKEN_MASK_RULES, TOKEN_MASK_REPLACEMENT,
+        ])
         return {
           tabId,
           frameId,
           ...(isRecord(payload)
-            ? payload
-            : { title: '', url: '', text: '', links: [], grid: { cellCount: 0, cells: [], canvasCount: 0, gridRoleCount: 0 } }),
+            ? boundSnapshotLinks(payload)
+            : { title: '', url: '', text: '', links: [], totalLinks: 0, linksTruncated: false, grid: { cellCount: 0, cells: [], canvasCount: 0, gridRoleCount: 0 } }),
         }
       }
-      const expression = "(() => ({title: document.title, url: location.href, text: (document.body?.innerText ?? '').slice(0, "
-        + String(maxChars)
-        + "), links: Array.from(document.querySelectorAll('a[href]')).slice(0, 100).map(link => ({text: (link.innerText || link.getAttribute('aria-label') || '').trim().slice(0, 240), url: link.href}))}))()"
+      const expression = `(() => {
+        const maskRules = ${JSON.stringify(TOKEN_MASK_RULES)}
+        const maskReplacement = ${JSON.stringify(TOKEN_MASK_REPLACEMENT)}
+        const maskQueryKeys = ${MASK_QUERY_KEYS_SOURCE}
+        const redact = value => {
+          const masked = maskQueryKeys(String(value))
+          return maskRules.reduce(
+            (text, [source, flags]) => text.replace(new RegExp(source, flags), maskReplacement),
+            masked,
+          )
+        }
+        // A masked URL is flagged, so the agent knows its destination changed.
+        const maskUrl = (value, flag) => {
+          const text = String(value)
+          // Long data: URLs are elided by boundSnapshotLinks; masking their
+          // bytes first would scan the whole payload for no useful result.
+          if (/^data:/iu.test(text) && text.length > 256) return { url: text }
+          const url = redact(text)
+          return url === text ? { url } : { url, [flag]: true }
+        }
+        const anchors = Array.from(document.querySelectorAll('a[href]'))
+        const links = ${includeLinks} ? anchors.slice(0, ${maxLinks}).map(link => ({
+          text: redact((link.innerText || link.getAttribute('aria-label') || '').slice(0, 1024)).trim().slice(0, 120),
+          ...maskUrl(link.href, 'urlMasked'),
+        })) : []
+        const page = maskUrl(location.href, 'pageUrlMasked')
+        const bodyText = (document.body?.innerText ?? '').slice(0, ${String(maxChars + 2_048)})
+        return {
+          title: redact(document.title.slice(0, 4_096)),
+          ...page,
+          text: redact(bodyText).slice(0, ${maxChars}),
+          links,
+          totalLinks: anchors.length,
+          linksTruncated: ${includeLinks} && anchors.length > links.length,
+        }
+      })()`
       return withDebugger(tabId, async target => {
         const response = await debuggerCommand(target, 'Runtime.evaluate', {
           expression,
@@ -3406,67 +3534,56 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
           awaitPromise: true,
         })
         if (response.exceptionDetails !== undefined) throw new Error('The page snapshot could not be read')
-        return response.result?.value ?? { title: '', url: '', text: '', links: [] }
+        // The page masks tokens; URL length bounds are applied after masking.
+        return boundSnapshotLinks(response.result?.value)
+          ?? { title: '', url: '', text: '', links: [], totalLinks: 0, linksTruncated: false }
       })
     }
     case 'page.find': {
       const tabId = requireTabId(params.tabId)
+      if (params.limit !== undefined && (!Number.isInteger(params.limit)
+        || params.limit < 1 || params.limit > MAX_FIND_RESULTS)) {
+        throw new Error('Find limit must be an integer between 1 and ' + String(MAX_FIND_RESULTS))
+      }
+      const limit = params.limit ?? 20
+      if (params.page !== undefined && (!Number.isInteger(params.page) || params.page < 1)) {
+        throw new Error('Find page must be a positive integer')
+      }
+      const page = params.page ?? 1
+      if (params.keyword !== undefined && (typeof params.keyword !== 'string'
+        || params.keyword.trim() === '' || params.keyword.length > MAX_FIND_KEYWORD_CHARS)) {
+        throw new Error('Find keyword must be a non-empty string of at most ' + String(MAX_FIND_KEYWORD_CHARS) + ' characters')
+      }
+      const keyword = params.keyword
+      const hasQuery = typeof params.query === 'string' && params.query.trim() !== ''
+      const hasRole = params.role !== undefined
+      const hasName = params.name !== undefined
+      if (params.query !== undefined && !hasQuery) throw new Error('Find query must be non-empty when supplied')
+      if (hasQuery && (hasRole || hasName)) {
+        throw new Error('Use query, or role/name, not both')
+      }
+      if (!hasQuery && !hasRole && !hasName) {
+        throw new Error('Find requires query, role, or name')
+      }
+      if (!hasQuery) {
+        if (params.strategy !== undefined) throw new Error('strategy is only valid with query')
+        if (hasRole && (typeof params.role !== 'string' || params.role.trim() === ''
+          || params.role.length > MAX_FIND_ROLE_CHARS)) {
+          throw new Error('Find role must be a non-empty string of at most ' + String(MAX_FIND_ROLE_CHARS) + ' characters')
+        }
+        if (hasName && (typeof params.name !== 'string' || params.name.trim() === ''
+          || params.name.length > MAX_FIND_NAME_CHARS)) {
+          throw new Error('Find name must be a non-empty string of at most ' + String(MAX_FIND_NAME_CHARS) + ' characters')
+        }
+        return findPageAccessible(tabId, params, limit)
+      }
       if (typeof params.query !== 'string' || params.query.trim() === ''
         || params.query.length > MAX_FIND_QUERY_CHARS) {
         throw new Error('Find query must be non-empty and at most ' + String(MAX_FIND_QUERY_CHARS) + ' characters')
       }
       const strategy = params.strategy ?? 'css'
       if (strategy !== 'css' && strategy !== 'xpath') throw new Error('Find strategy must be css or xpath')
-      const limit = Number.isInteger(params.limit)
-        ? Math.max(1, Math.min(MAX_FIND_RESULTS, params.limit))
-        : 20
-      const queryLiteral = JSON.stringify(params.query)
-      const expression = `(() => {
-        const query = ${queryLiteral}
-        let matches
-        if (${JSON.stringify(strategy)} === 'xpath') {
-          const result = document.evaluate(query, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null)
-          matches = []
-          for (let i = 0; i < result.snapshotLength; i++) {
-            const node = result.snapshotItem(i)
-            if (node instanceof Element) matches.push(node)
-          }
-        } else {
-          matches = Array.from(document.querySelectorAll(query))
-        }
-        const candidates = matches.slice(0, ${String(limit)}).map((element, index) => {
-          const rect = element.getBoundingClientRect()
-          const style = getComputedStyle(element)
-          const visible = style.display !== 'none' && style.visibility !== 'hidden'
-            && Number(style.opacity) !== 0 && rect.width > 0 && rect.height > 0
-            && element.getClientRects().length > 0
-          const inViewport = visible && rect.right > 0 && rect.bottom > 0
-            && rect.left < window.innerWidth && rect.top < window.innerHeight
-          const x = rect.left + rect.width / 2
-          const y = rect.top + rect.height / 2
-          const hit = inViewport ? document.elementFromPoint(x, y) : null
-          const href = element instanceof HTMLAnchorElement || element instanceof HTMLAreaElement
-            ? element.href : element.getAttribute('href')
-          const text = (element.innerText || element.textContent || '').replace(/\\s+/g, ' ').trim()
-          return {
-            index,
-            tag: element.tagName.toLowerCase(),
-            role: element.getAttribute('role'),
-            text: text.slice(0, ${String(MAX_FIND_TEXT_CHARS)}),
-            href: typeof href === 'string' ? href.slice(0, ${String(MAX_FIND_HREF_CHARS)}) : null,
-            ariaLabel: element.getAttribute('aria-label'),
-            visible,
-            inViewport,
-            enabled: element.disabled !== true && !element.matches(':disabled')
-              && element.getAttribute('aria-disabled')?.toLowerCase() !== 'true',
-            bounds: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
-            center: { x, y },
-            centerHit: hit === element || (hit !== null && element.contains(hit)),
-          }
-        })
-        return { strategy: ${JSON.stringify(strategy)}, matchCount: matches.length,
-          truncated: matches.length > candidates.length, candidates }
-      })()`
+      const expression = buildFindQueryExpression({ query: params.query, strategy, keyword, page, limit })
       return withDebugger(tabId, async target => {
         const response = await debuggerCommand(target, 'Runtime.evaluate', {
           expression,
@@ -3773,24 +3890,7 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
       if (typeof params.text !== 'string' || params.text.length === 0 || params.text.length > MAX_HUMAN_TEXT_CHARS) {
         throw new Error('Text must be a non-empty string of at most ' + String(MAX_HUMAN_TEXT_CHARS) + ' characters')
       }
-      const settings = await getBehaviorSettings()
-      const delayMs = Number.isInteger(params.delayMs)
-        ? Math.max(0, Math.min(MAX_TYPE_DELAY_MS, params.delayMs))
-        : settings.baseFlightDelayMs
-      return withDebugger(tabId, async target => {
-        if (params.selector !== undefined) {
-          requireCssSelector(params.selector)
-          const nodeId = await querySelectorNode(target, params.selector)
-          await debuggerCommand(target, 'DOM.focus', { nodeId })
-        }
-        let prevChar = ''
-        for (const char of params.text) {
-          signal?.throwIfAborted()
-          await typeCharacter(target, char, prevChar, delayMs, settings, signal)
-          prevChar = char
-        }
-        return { tabId, typedCharacters: params.text.length, human: true, delayMs }
-      })
+      return typeHumanIntoField(tabId, params.text, params.selector, params.delayMs, signal)
     }
     case 'page.mouseMove': {
       const tabId = requireTabId(params.tabId)
@@ -7763,16 +7863,86 @@ function startElementNoteView({
 }
 
 /** Runs inside the target frame: snapshot payload plus a best-effort grid-cell dump. */
-function frameSnapshotPayload(maxChars) {
-  // Mask common token patterns in returned strings; other secret formats can remain.
-  const redact = value => String(value)
-    .replace(/(access_token(?:=|%3D))[^&"'\s]+/gi, '$1<redacted>')
-    .replace(/(["']access_token["']\s*:\s*["'])[^"']+/gi, '$1<redacted>')
-    .replace(/(authorization["']?\s*[:=]\s*["']?bearer\s+)[^"'\s]+/gi, '$1<redacted>')
-  const text = redact(document.body?.innerText ?? '').slice(0, maxChars)
-  const links = Array.from(document.querySelectorAll('a[href]')).slice(0, 100).map(link => ({
-    text: redact(link.innerText || link.getAttribute('aria-label') || '').trim().slice(0, 240),
-    url: redact(link.href),
+function frameSnapshotPayload(maxChars, maxLinks, includeLinks, maskRules, maskReplacement) {
+  // Injected functions cannot import, so the caller passes the same token mask
+  // rules dsh_browser_evaluate uses.
+  const rules = Array.isArray(maskRules) ? maskRules : []
+  const replacement = typeof maskReplacement === 'string' ? maskReplacement : '$1<redacted>'
+  // Keep this function in sync with maskSensitiveQueryKeys in
+  // evaluation-sanitize.js. The injected function cannot import it.
+  const maskQueryKeys = value => {
+    const benign = new Set([
+      'keyword', 'keywords', 'monkey', 'hockey', 'author', 'authority', 'keynote',
+      'passage', 'keyboard', 'keycap', 'keyframe', 'keyframes', 'page', 'q',
+    ])
+    const text = String(value)
+    let output = ''
+    let index = 0
+    const isBoundary = char => char === '&' || char === '#' || char === '='
+      || char === '?' || /\s/u.test(char) || char === '"' || char === "'" || char === '`'
+    while (index < text.length) {
+      const separator = text[index]
+      if (separator !== '?' && separator !== '&') {
+        output += separator
+        index += 1
+        continue
+      }
+      let keyEnd = index + 1
+      while (keyEnd < text.length && !isBoundary(text[keyEnd])) keyEnd += 1
+      if (text[keyEnd] !== '=') {
+        output += separator
+        index += 1
+        continue
+      }
+      let valueEnd = keyEnd + 1
+      while (valueEnd < text.length) {
+        const char = text[valueEnd]
+        if (char === '&' || char === '#' || char === '?' || /\s/u.test(char) || char === '"' || char === "'" || char === '`') break
+        valueEnd += 1
+      }
+      const rawKey = text.slice(index + 1, keyEnd)
+      const secret = text.slice(keyEnd + 1, valueEnd)
+      let key = rawKey
+      try {
+        key = decodeURIComponent(rawKey)
+      } catch {
+        // Keep the raw key when percent decoding fails.
+      }
+      const normalized = key.toLowerCase()
+      const sensitive = !benign.has(normalized)
+        && /(?:token|secret|password|passwd|session|sessid|cookie|csrf|xsrf|signature|credential|expires|email|authorization|key|auth|sig|pwd|pass|oauth)/u.test(normalized)
+      if (sensitive && secret !== '<redacted>') {
+        output += separator + rawKey + '=<redacted>'
+      } else {
+        output += text.slice(index, valueEnd)
+      }
+      index = valueEnd
+    }
+    return output
+  }
+  const redact = value => {
+    const masked = maskQueryKeys(String(value))
+    return rules.reduce(
+      (text, [source, flags]) => text.replace(new RegExp(source, flags), replacement),
+      masked,
+    )
+  }
+  // A masked URL is flagged, so the agent knows its destination changed.
+  const maskUrl = (value, flag) => {
+    const text = String(value)
+    // Long data: URLs are elided by boundSnapshotLinks; masking their bytes
+    // first would scan the whole payload for no useful result.
+    if (/^data:/iu.test(text) && text.length > 256) return { url: text }
+    const url = redact(text)
+    return url === text ? { url } : { url, [flag]: true }
+  }
+  const bodyText = (document.body?.innerText ?? '').slice(0, maxChars + 2_048)
+  const text = redact(bodyText).slice(0, maxChars)
+  const limit = Number.isSafeInteger(maxLinks) ? Math.max(1, Math.min(100, maxLinks)) : 100
+  const anchors = Array.from(document.querySelectorAll('a[href]'))
+  const links = includeLinks === false ? [] : anchors.slice(0, limit).map(link => ({
+    text: redact((link.innerText || link.getAttribute('aria-label') || '').slice(0, 1_024)).trim().slice(0, 120),
+    ...maskUrl(link.href, 'urlMasked'),
   }))
   const cells = Array.from(document.querySelectorAll('[role="gridcell"],[role="rowheader"],[role="columnheader"],[aria-rowindex]'))
     .slice(0, 2000)
@@ -7820,10 +7990,12 @@ function frameSnapshotPayload(maxChars) {
     .slice(0, 8)
     .map(c => ({ cls: redact(c.className).slice(0, 60), ...rectOf(c) }))
   return {
-    title: redact(document.title),
-    url: redact(location.href),
+    title: redact(document.title.slice(0, 4_096)),
+    ...maskUrl(location.href, 'pageUrlMasked'),
     text,
     links,
+    totalLinks: anchors.length,
+    linksTruncated: includeLinks !== false && anchors.length > links.length,
     inputs,
     usedRange,
     rects,
@@ -10373,6 +10545,21 @@ async function armCaptureDownloadSources(state, target) {
     ...(captureArmed ? { maxPostDataSize: MAX_NETWORK_BODY_CHARS } : {}),
   })
   await debuggerCommand(target, 'Page.enable')
+  // WIP: this call cannot work from a chrome.debugger extension session.
+  // Chrome refuses Page.setDownloadBehavior for an extension DevTools client
+  // (such clients may not write local files) and requires downloadPath for
+  // 'allow', so the command fails silently and Chrome's own "Ask where to save
+  // each file" preference can still block the click. It is kept, behind the
+  // catch, for the next attempt; the docs and tool description mark the
+  // Save As suppression as WIP. Until a fetch-based capture fallback lands,
+  // turn off Chrome's ask-where preference before using the capture tool.
+  try {
+    await debuggerCommand(target, 'Page.setDownloadBehavior', { behavior: 'allow' })
+    state.downloadBehaviorArmed = true
+  } catch {
+    // Older or locked-down Chrome may not expose the deprecated Page method;
+    // the capture still works when Chrome does not prompt.
+  }
 }
 
 /**
@@ -10395,6 +10582,10 @@ async function disarmCaptureDownloadSources(state) {
     try { await runInFrame(state.tabId, 0, uninstallCaptureDownloadSpy, [], 'MAIN') } catch {}
   }
   if (state.pendingPauses.size > 0) await Promise.allSettled([...state.pendingPauses])
+  if (state.downloadBehaviorArmed) {
+    state.downloadBehaviorArmed = false
+    try { await debuggerCommand(state.target, 'Page.setDownloadBehavior', { behavior: 'default' }) } catch {}
+  }
   // A started network capture owns the domain now: disabling it here would
   // silently end that capture while its armed flag still reports it as active.
   if (!captureOwnsDomain(state.tabId, 'network')) {

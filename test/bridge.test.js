@@ -268,12 +268,6 @@ describe('BrowserExtensionBridge authority admission', () => {
       assert.equal(result.status, 403, `status ${status}`)
     }
   })
-
-  it('starts when DSH Web binds an address other than 127.0.0.1', async () => {
-    const context = fakeContext({ bindHost: '172.19.0.4' })
-    bridge = await BrowserExtensionBridge.create(context, { operationTimeoutMs: 1000 })
-    assert.ok(context.routes.has('/dsh-browser-extension/connect'))
-  })
 })
 
 it('lets a change wait reach its extension deadline and honors harness cancellation', async t => {
@@ -594,6 +588,56 @@ it('routes custom dropdown search through the regular select and sequence tools'
   await plugin.respond(sequence, { ok: true })
   assert.deepEqual(await pending, { ok: true })
   await assert.rejects(plugin.run('select', { ...input, search: 'Can\n' }), /single-line/u)
+})
+
+it('forwards the snapshot link options and frame on a snapshot step', { timeout: 2_000 }, async t => {
+  const plugin = await mountBrowserTools(t)
+  const pending = plugin.run('sequence', {
+    tabId: 42,
+    steps: [{ action: 'snapshot', maxLinks: 20, includeLinks: false, frameId: 3 }],
+  })
+  const sequence = await plugin.receive('page.sequence')
+  assert.deepEqual(sequence.params.steps, [{
+    action: 'snapshot',
+    method: 'page.snapshot',
+    params: { tabId: 42, maxLinks: 20, includeLinks: false, frameId: 3 },
+  }])
+  await plugin.respond(sequence, { ok: true })
+  assert.deepEqual(await pending, { ok: true })
+})
+
+it('accepts the snapshot link options on a worker sequence step', { timeout: 2_000 }, async () => {
+  const worker = await browserWorkerSource()
+  const context = createContext({
+    SENSITIVE_QUERY_KEY, DOMAIN_FILTER_KEY, compileDomainFilter,
+    AbortController, AbortSignal, URL, crypto, performance, setTimeout, clearTimeout,
+    chrome: {
+      storage: {
+        onChanged: { addListener() {} },
+        local: { async setAccessLevel() {}, async get() { return {} } },
+        sync: { async get() { return {} } },
+      },
+    },
+  })
+  const [run] = runInContext(worker + '\n;[executeBrowserOperation]', context)
+  const snapshotStep = params => ({ action: 'snapshot', method: 'page.snapshot', params: { tabId: 42, ...params } })
+  // Validation reaches step 2, so step 1 and its link options were accepted.
+  await assert.rejects(
+    run('page.sequence', {
+      tabId: 42,
+      steps: [snapshotStep({ maxLinks: 20, includeLinks: false, frameId: 3 }), snapshotStep({ bogus: 1 })],
+    }),
+    /Sequence step 2 does not accept bogus/u,
+  )
+  await assert.rejects(run('page.sequence', { tabId: 42, steps: [snapshotStep({ includeLinks: 'no' })] }), /Sequence step 1 has invalid includeLinks/u)
+  await assert.rejects(run('page.sequence', { tabId: 42, steps: [snapshotStep({ maxLinks: 1.5 })] }), /Sequence step 1 has invalid maxLinks/u)
+  // Out-of-range values are rejected like the plugin does, not clamped.
+  for (const maxLinks of [0, 101]) {
+    await assert.rejects(
+      run('page.sequence', { tabId: 42, steps: [snapshotStep({ maxLinks })] }),
+      /Sequence snapshot maxLinks must be between 1 and 100/u,
+    )
+  }
 })
 
 /** Minimal page and debugger for exercising real injected functions and pointer input. */

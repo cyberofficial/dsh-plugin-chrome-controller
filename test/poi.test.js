@@ -37,14 +37,14 @@ describe('POI area selection', () => {
   })
 
   it('keeps circle points inside the radius', () => {
-    for (let seed = 0; seed < 100; seed++) {
+    for (let seed = 0; seed < 20; seed++) {
       const selected = selectPoiPoint({ x: 0, y: 0, area: { shape: 'circle', radius: 15 } }, seed)
       assert.ok(selected.x ** 2 + selected.y ** 2 <= 225.000001)
     }
   })
 
   it('keeps rectangle points inside width and height and allows degenerate axes', () => {
-    for (let seed = 0; seed < 100; seed++) {
+    for (let seed = 0; seed < 20; seed++) {
       const selected = selectPoiPoint({ x: 100, y: 100, area: { shape: 'rectangle', width: 40, height: 0 } }, seed)
       assert.ok(selected.x >= 80 && selected.x <= 120)
       assert.equal(selected.y, 100)

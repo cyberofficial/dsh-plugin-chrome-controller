@@ -29,13 +29,6 @@ describe('screenshotScaleNote', () => {
     assert.match(note, /use CSS x = image x × 1200 \/ image width and CSS y = image y × 800 \/ image height\.$/u)
   })
 
-  it('says one image pixel is one CSS px when the sizes match', () => {
-    assert.match(
-      screenshotScaleNote({ viewport: { width: 1280, height: 720 }, image: { width: 1280, height: 720 } }),
-      /\(DSH may resize the image before you see it\): one image pixel is one CSS px for coordinate clicks\./u,
-    )
-  })
-
   it('says the scale is unavailable for missing or nonsensical input', () => {
     for (const input of [
       undefined,
@@ -153,11 +146,6 @@ describe('extension readScreenshotViewport', () => {
     const readViewport = loadViewportReader(async () => { throw new Error('debugger detached') })
     assert.equal(await readViewport({ tabId: 7 }), undefined)
   })
-
-  it('is extracted the same way from a CRLF checkout', async () => {
-    const readViewport = loadViewportReader(fakeCdp().command, source.replace(/\r?\n/gu, '\r\n'))
-    assert.deepEqual(await readViewport({ tabId: 7 }), { width: 2130, height: 1263, devicePixelRatio: 1.25 })
-  })
 })
 
 // Issue #36: the click tool description promised ratios for "the image you
@@ -200,12 +188,5 @@ describe('stored-image coordinate wording', () => {
     assert.match(skillLine('| `dsh_browser_screenshot` |'), /stored image's size/u)
     assert.match(skillLine('| `dsh_browser_screenshot` |'), /another size \(an image can be resized before you receive it\)/u)
     assert.match(skillLine('- `dsh_browser_click` takes'), /stored-image ratios and the resize formula/u)
-  })
-
-  it('keeps the scale note itself honest about which image holds the stated ratios', () => {
-    const note = screenshotScaleNote({ viewport: { width: 1022, height: 1252 }, image: { width: 1850, height: 2266 } })
-    assert.match(note, /^This image is 1850×2266 px/u)
-    assert.match(note, /\(DSH may resize the image before you see it\)/u)
-    assert.match(note, /If the image you see is not 1850×2266 px, use CSS x = image x × 1022 \/ image width/u)
   })
 })

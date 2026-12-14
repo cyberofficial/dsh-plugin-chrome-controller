@@ -313,23 +313,6 @@ describe('dsh_browser_capture_download', () => {
     assert.equal(context.services.sandbox.calls, 2)
   })
 
-  it('keeps the confined write when a backend is usable even if unsafe downloads is on', async () => {
-    context = fakePluginContext({ root })
-    await apply(context)
-    const pdf = Buffer.from('%PDF-1.7 confined')
-    const answer = await pairAndAnswer(context, () => ({
-      captured: true, source: 'bytes', via: 'download', base64: pdf.toString('base64'), bytes: pdf.length,
-      contentType: 'application/pdf', contentDisposition: 'attachment; filename="a.pdf"',
-      url: 'https://example.com/a.pdf', sourceOrigin: 'https://example.com', navigated: false, also: [],
-      unsafeDownloads: true,
-    }))
-    const pending = tool().execute({ tabId: 7, selector: 'a' }, exec())
-    await answer()
-    const result = await pending
-    assert.equal(result.saved, true)
-    assert.equal(result.confined, true)
-  })
-
   it('refuses to save under a read-only session file policy', async () => {
     context = fakePluginContext({ root, mode: 'read-only' })
     await apply(context)

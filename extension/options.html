@@ -98,7 +98,7 @@
 
           <section class="panel" id="downloads" role="tabpanel" aria-labelledby="tab-downloads" tabindex="0" hidden>
             <h2>Save As dialog</h2>
-            <p class="panel-intro">Chrome normally asks where to save every download. Leave this on to have <code>dsh_browser_download</code> save straight to Chrome's download folder without the Save As dialog. Turn it off to have Chrome ask for each call, or pass <code>saveAs: true</code> for one call. This setting only governs <code>dsh_browser_download</code>; Chrome's own "Ask where to save each file before downloading" preference can still show the dialog.</p>
+            <p class="panel-intro">Chrome normally asks where to save every download. Leave this on to have <code>dsh_browser_download</code> save straight to Chrome's download folder without the Save As dialog. Turn it off to have Chrome ask for each call, or pass <code>saveAs: true</code> for one call. This setting only governs <code>dsh_browser_download</code>. WIP (may or may not work depending on the browser settings): the capture tool tries to suppress Chrome's Save As dialog for a page download, but Chrome does not allow the extension's debugger session to change download behavior, so the suppression may fail. Turn off Chrome's own "Ask where to save each file before downloading" preference before using <code>dsh_browser_capture_download</code>, or use <code>dsh_browser_save_file</code> when the file has a usable URL. Chrome's own "Ask where to save each file before downloading" preference can still show the dialog for other downloads.</p>
             <form id="download-dialog-form" novalidate>
               <div class="checks">
                 <label class="check"><input id="skip-save-as-dialog" type="checkbox" checked> Save downloads without asking where to put them</label>
@@ -139,6 +139,12 @@
             <h2>Interaction timing</h2>
             <p class="panel-intro">Adjust how the extension types, moves the cursor, and spaces out actions. The defaults are the tested baseline.</p>
             <form id="settings-form" novalidate>
+              <section class="settings-group" aria-labelledby="type-fast-title">
+                <h3 id="type-fast-title">Fast typing</h3>
+                <p class="group-intro"><code>Allow dsh_browser_type_fast</code> stays off unless you turn it on. When it is off, <code>dsh_browser_type_fast</code> requests and <code>type_fast</code> sequence steps silently use the human keystroke timing settings below, up to 2,000 characters. That fallback runs at human pace, so a long one can exceed DSH's 30-second default operation timeout; raise <code>operationTimeoutMs</code> for it. This setting governs only those two paths. The paste tool's own fast fallback still types at zero delay while this is off, including when clipboard access is on but the paste does not verify. <code>dsh_browser_type_human</code> with <code>delayMs: 0</code> is also separate.</p>
+                <label class="check"><input id="allow-type-fast" type="checkbox" aria-describedby="allow-type-fast-help"> Allow <code>dsh_browser_type_fast</code></label>
+                <p id="allow-type-fast-help" class="group-intro">When allowed, DSH can enter text with typing delays set to zero. This is faster but less human-like.</p>
+              </section>
               <section class="typing-preview" aria-labelledby="typing-preview-title">
                 <h3 id="typing-preview-title">Typing preview</h3>
                 <p>Watch the same sentence typed three times using your current typing settings, including unsaved changes.</p>

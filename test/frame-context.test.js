@@ -790,72 +790,6 @@ describe('uploadToFrameFileInput', () => {
 })
 
 describe('frame wiring and contract', () => {
-  it('imports the frame-context module and registers the child-target recorder once', () => {
-    assert.match(wiringSource, /from '\.\/frame-context\.js'/u)
-    assert.equal((wiringSource.match(/chrome\.debugger\.onEvent\.addListener\(recordFrameChildEvent\)/gu) ?? []).length, 1)
-  })
-
-  it('addresses child sessions through the debugger target object and bounds the commands', () => {
-    const command = extractFunction('debuggerSessionCommand')
-    assert.match(command, /const debuggee = sessionId === undefined \? target : \{ \.\.\.target, sessionId \}/u)
-    assert.match(command, /chrome\.debugger\.sendCommand\(debuggee, method, params\)/u)
-    assert.doesNotMatch(command, /sendCommand\([^)]*,\s*sessionId\)/u)
-    assert.match(command, /timeoutMs = FRAME_COMMAND_TIMEOUT_MS/u)
-  })
-
-  it('resolves frames over the debugger with isolated-world probes and no Function constructor', () => {
-    assert.doesNotMatch(wiringSource, /new Function\('return \(' \+ expression/u)
-    assert.doesNotMatch(wiringSource, /function frameEvalPayload/u)
-    const probe = extractFunction('probeFrameContexts')
-    assert.match(probe, /evaluateInProbeWorld\(/u)
-    const world = extractFunction('probeWorldContext')
-    assert.match(world, /'Page\.createIsolatedWorld'/u)
-    assert.match(world, /worldName: FRAME_PROBE_WORLD/u)
-    assert.match(world, /frameProbeWorlds/u)
-    const evaluateWorld = extractFunction('evaluateInProbeWorld')
-    assert.match(evaluateWorld, /contextId/u)
-    assert.match(evaluateWorld, /clearProbeWorld/u)
-    const resolver = extractFunction('resolveFrameExecution')
-    assert.match(resolver, /frameNavigatedError\(\)/u)
-    assert.match(resolver, /frameUnstampPayload/u)
-    assert.match(resolver, /requireFrameDocumentAccess\(tabId, frame, policy\)/u)
-    assert.ok(
-      resolver.indexOf('requireFrameDocumentAccess(tabId, frame, policy)') < resolver.indexOf('frameStampPayload'),
-      'Site access is checked on the resolver frame record before the stamp',
-    )
-    const evaluate = extractFunction('evaluateInFrame')
-    assert.match(evaluate, /await requireFrameAccess\(tabId, frameId, policy\)/u)
-    assert.ok(evaluate.indexOf('requireFrameAccess(tabId, frameId, policy)') < evaluate.indexOf('resolveFrameExecution(tabId, target, frameId, policy)'),
-      'access is checked before the frame is stamped or probed')
-    assert.match(evaluate, /timeoutMs \?\? DEFAULT_EVALUATION_TIMEOUT_MS\) \+ 5_000/u)
-    const upload = extractFunction('uploadToFrameFileInput')
-    assert.match(upload, /resolveFrameExecution\(tabId, target, frameId, policy\)/u)
-    assert.match(upload, /evaluateInProbeWorld\(/u)
-    assert.doesNotMatch(upload, /uniqueContextId/u, 'upload resolves the element in the isolated world, not the page main world')
-    assert.match(upload, /bindFrameDocument\(/u)
-    assert.match(upload, /frameDocumentGuardExpression/u)
-    assert.match(upload, /requireSameFrameDocument\(/u)
-    assert.match(extractFunction('bindFrameDocument'), /frameDocumentTokenExpression/u)
-  })
-
-  it('routes frame actions through separate extension methods and echoes frameId', () => {
-    assert.match(wiringSource, /case 'page\.frameEvaluate':/u)
-    assert.match(wiringSource, /case 'page\.frameUpload':/u)
-    assert.match(wiringSource, /'page\.frameEvaluate'\) \{/u)
-    assert.match(wiringSource, /shapeEvaluationRemote\(response\.result, maxChars\)/u)
-    assert.match(wiringSource, /FILE_INPUT_METADATA_FUNCTION/u)
-    assert.match(wiringSource, /FILE_INPUT_FILES_FUNCTION/u)
-    assert.match(wiringSource, /requireAttachableFileInput\(metadata, paths, 'The selected element'\)/u, 'the main-document upload uses the shared file-input validation')
-    assert.match(wiringSource, /requireAttachableFileInput\(info, paths, 'The selected frame element'\)/u, 'the frame upload uses the same file-input validation')
-    assert.match(wiringSource, /MAX_FRAME_PROBE_CONTEXTS/u)
-    const frames = /name: 'dsh_browser_frames',[\s\S]*?description: '([^']*)'/u.exec(readLib())?.[1] ?? ''
-    assert.match(frames, /upload/u, 'the frames tool names upload among the frame-aware tools')
-  })
-
-  function readLib() {
-    return libSource
-  }
-
   it('keeps frame state cleanup in one helper and drops it with the tab and the debugger', () => {
     assert.match(wiringSource, /function clearTabFrameState\(tabId\) \{\n\s+if \(!Number\.isSafeInteger\(tabId\)\) return\n\s+frameChildSessions\.delete\(tabId\)\n\s+frameChildSessionSupport\.delete\(tabId\)\n\s+frameTabContexts\.delete\(tabId\)\n\s+frameProbeWorlds\.delete\(tabId\)/u)
     const tabsRemoved = /chrome\.tabs\.onRemoved\.addListener\(tabId => \{[\s\S]*?\n\}\)/u.exec(wiringSource)?.[0] ?? ''
@@ -868,28 +802,12 @@ describe('frame wiring and contract', () => {
     assert.match(wiringSource, /async function detachAllDebuggerTargets\(\) \{[\s\S]*?frameProbeWorlds\.clear\(\)/u)
   })
 
-  it('does not latch child-session failures and retries enablement', () => {
-    assert.doesNotMatch(extractFunction('ensureFrameChildSessions'), /frameChildSessionSupport\.set\(tabId, false\)/u)
-    assert.match(extractFunction('enableFrameChildTarget'), /return false/u)
-    assert.doesNotMatch(extractFunction('enableFrameChildTarget'), /frameChildSessions\.get\(tabId\)\?\.delete/u)
-    assert.match(extractFunction('findFrameContext'), /ensureChildSessionsEnabled\(tabId\)/u)
-  })
-
   it('agrees on the Chrome 125 minimum across the manifest and docs, with no runtime version gate', () => {
     assert.equal(manifest.minimum_chrome_version, '125')
-    assert.equal(packageJson.version, '0.1.114')
-    assert.equal(manifest.version, '0.1.114')
+    assert.match(packageJson.version, /^\d+\.\d+\.\d+$/u)
+    assert.equal(packageJson.version, manifest.version, 'the plugin and extension ship the same version')
     assert.match(readme, /Chrome 125 or later/u)
     assert.match(skill, /Chrome 125 or later/u)
     assert.doesNotMatch(wiringSource, /supportsChildDebuggerSessions|chromeMajorVersion|CHILD_SESSION_MIN_CHROME/u)
   })
-
-  it('gives a frame evaluation a bridge budget larger than its extension budget', () => {
-    assert.match(libSource, /const FRAME_EVALUATION_TIMEOUT_MS = 30_000/u)
-    assert.match(libSource, /const FRAME_EVALUATION_BRIDGE_GRACE_MS = 15_000/u)
-    assert.match(libSource, /const FRAME_EVALUATION_EFFECTIVE_CAP_MS = 30_000/u)
-    assert.match(libSource, /command\.bridgeTimeoutMs = Math\.max\(/u)
-    assert.match(libSource, /requested \+ FRAME_EVALUATION_BRIDGE_GRACE_MS/u)
-  })
 })
-

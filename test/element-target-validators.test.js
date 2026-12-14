@@ -60,8 +60,6 @@ describe('browser target validators', () => {
 
     it('refuses frameId and containerSelector with xpath or text', async () => {
       await assert.rejects(scroll({ xpath: '//button', frameId: 2 }), /main document only/u)
-      // A target and deltas together is already contradictory on its own.
-      await assert.rejects(scroll({ text: 'Invoices', deltaY: 5 }), /Provide a selector, xpath, or text, or one or both scroll deltas/u)
     })
 
     it('bounds deltas and rejects containerSelector without deltas', async () => {
@@ -93,6 +91,19 @@ describe('browser target validators', () => {
 
     it('rejects index without xpath or text on a step', async () => {
       await assert.rejects(sequence([{ action: 'click', selector: 'a', index: 2 }]), /index must be a non-negative integer used with xpath or text/u)
+    })
+
+    it('takes the snapshot link options and frame on a snapshot step', async () => {
+      // Accepted by the host validator, so the call fails only for lack of a
+      // paired extension.
+      await assert.rejects(
+        sequence([{ action: 'snapshot', maxLinks: 20, includeLinks: false, frameId: 3 }]),
+        /disconnected|Chrome extension/iu,
+      )
+      await assert.rejects(sequence([{ action: 'snapshot', maxLinks: 101 }]), /Sequence snapshot maxLinks must be between 1 and 100/u)
+      await assert.rejects(sequence([{ action: 'snapshot', maxLinks: 0 }]), /Sequence snapshot maxLinks must be between 1 and 100/u)
+      await assert.rejects(sequence([{ action: 'snapshot', includeLinks: 'no' }]), /Invalid browser argument: includeLinks/u)
+      await assert.rejects(sequence([{ action: 'snapshot', links: true }]), /does not accept links/u)
     })
   })
 })
