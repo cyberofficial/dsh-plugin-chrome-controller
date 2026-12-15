@@ -3009,6 +3009,12 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         }
 
         let state = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['inspect'], 'MAIN')
+        // Recover from an earlier failed name-box entry that left the field
+        // focused with a partial address.
+        if (state.focused === true && state.editing !== true) {
+          state = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload,
+            ['blur', state.activeSheetName ?? '', state.address ?? ''], 'MAIN')
+        }
         requireWorkbookNavigationReady(state)
         if (!sameExcelSheetName(state.activeSheetName, expectedSheetName)) {
           throw new Error('The active sheet changed before navigation could start')
@@ -3121,6 +3127,10 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
       if (!isRecord(state) || state.recognized !== true) {
         throw new Error('The Excel workbook frame is unavailable')
       }
+      if (state.focused === true && state.editing !== true) {
+        state = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload,
+          ['blur', expectedSheetName, state.address ?? ''], 'MAIN')
+      }
       if (state.editing === true) {
         if (params.discardExistingEdit !== true) {
           throw new Error(workbookNavigationEditError(state).message
@@ -3179,40 +3189,41 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
           await typeFastIntoTarget(target, params.value, signal)
         }
         await pressKey(target, KEYS.Enter)
-        await delay(200, signal ?? new AbortController().signal)
+        await delay(350, signal ?? new AbortController().signal)
 
         let readback = null
         let readbackNavigation = null
-        try {
-          readbackNavigation = await dispatchBrowserOperation('page.workbookNavigate', {
-            tabId,
-            frameId,
-            address: parsedAddress.normalized,
-            sheetName: expectedSheetName,
-          }, signal, policy)
-        } catch {
-          readbackNavigation = null
-        }
-        if (readbackNavigation?.confirmed === true) {
-          const after = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['inspect'], 'MAIN')
-          if (isRecord(after)) {
-            readback = {
-              address: after.address ?? null,
-              sheetName: after.activeSheetName ?? null,
-              text: after.formulaText ?? null,
-              editing: after.editing === true,
+        for (let attempt = 0; attempt < 2 && readback === null; attempt++) {
+          if (attempt > 0) await delay(250, signal ?? new AbortController().signal)
+          try {
+            readbackNavigation = await dispatchBrowserOperation('page.workbookNavigate', {
+              tabId,
+              frameId,
+              address: parsedAddress.normalized,
+              sheetName: expectedSheetName,
+            }, signal, policy)
+          } catch {
+            readbackNavigation = null
+          }
+          if (readbackNavigation?.confirmed === true) {
+            const after = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['inspect'], 'MAIN')
+            if (isRecord(after)) {
+              readback = {
+                address: after.address ?? null,
+                sheetName: after.activeSheetName ?? null,
+                text: after.formulaText ?? null,
+                editing: after.editing === true,
+              }
             }
           }
         }
-        const expected = params.value.trim()
-        const actual = typeof readback?.text === 'string' ? readback.text.trim() : null
         return {
           tabId,
           frameId,
           address: parsedAddress.normalized,
           sheetName: expectedSheetName,
           committed: true,
-          verified: actual !== null && actual === expected,
+          verified: readback !== null && workbookEditReadbackMatches(params.value, readback.text),
           readback,
           selection: navigation.selection,
         }
@@ -4645,11 +4656,26 @@ function requireExcelA1Address(value) {
     || firstColumn > lastColumn || firstRow > lastRow) {
     throw new Error('address is outside Excel limits or has its range bounds reversed')
   }
-  return { address: value, normalized: value.replace(/\$/gu, '').toUpperCase() }
+  const normalized = value.replace(/\$/gu, '').toUpperCase()
+  return {
+    address: value,
+    normalized,
+    // Excel's name box shows the active cell, which is the range's top-left.
+    anchor: normalized.includes(':') ? normalized.split(':')[0] : normalized,
+  }
 }
 
 function normalizeExcelAddress(value) {
   return typeof value === 'string' ? value.replace(/\$/gu, '').toUpperCase() : ''
+}
+
+/** Compare a requested cell value with the formula-bar readback. */
+function workbookEditReadbackMatches(requested, actual) {
+  const left = String(requested).trim()
+  const right = String(actual ?? '').trim()
+  if (left === right) return true
+  const numeric = /^[+-]?(?:\d+\.?\d*|\.\d+)$/u
+  return numeric.test(left) && numeric.test(right) && Number(left) === Number(right)
 }
 
 function sameExcelSheetName(left, right) {
@@ -4779,7 +4805,7 @@ async function settleWorkbookNavigation(tabId, frameId, expectedSheetName, parse
         break
       }
       if (state.nameBoxReady === true && state.focused !== true
-        && normalizeExcelAddress(state.address) === parsedAddress.normalized) {
+        && normalizeExcelAddress(state.address) === parsedAddress.anchor) {
         const key = state.activeSheetName + '\u0000' + normalizeExcelAddress(state.address)
         stableSamples = key === previousKey ? stableSamples + 1 : 1
         previousKey = key
@@ -4789,7 +4815,11 @@ async function settleWorkbookNavigation(tabId, frameId, expectedSheetName, parse
             frameId,
             requested: { sheetName: expectedSheetName, address: parsedAddress.address },
             confirmed: true,
-            selection: { sheetName: state.activeSheetName, address: state.address },
+            selection: {
+              sheetName: state.activeSheetName,
+              address: state.address,
+              ...(parsedAddress.normalized.includes(':') ? { range: parsedAddress.normalized } : {}),
+            },
             confirmationSignal: 'stable-name-box-address-after-enter',
           }
         }
@@ -8504,7 +8534,7 @@ function frameWorkbookNavigationPayload(action, expectedSheetName, expectedAddre
     // Cancel edit controls are active.
     const idleGridKeyboard = active?.id === 'gridKeyboardContentEditable_textElement'
       && editModeActive !== true
-    const focusedEditor = active !== null && active !== nameBox && !idleSheetsGrid && !idleGridKeyboard && (
+    const genericFocusedEditor = active !== null && active !== nameBox && !idleSheetsGrid && (
       active instanceof HTMLTextAreaElement
       || (active instanceof HTMLInputElement && active.type !== 'hidden'
         && active.type !== 'button' && active.type !== 'checkbox' && active.type !== 'radio'
@@ -8513,6 +8543,16 @@ function frameWorkbookNavigationPayload(action, expectedSheetName, expectedAddre
       || active.getAttribute?.('role') === 'textbox'
       || formulaEditorFocused
     )
+    // In Excel, ribbon inputs such as the number-format box are ordinary
+    // editable controls, not cell edits. Only the formula bar and the grid
+    // editor (or active OK/Cancel edit controls) represent a cell edit.
+    const excelCellEditor = active !== null && active !== nameBox && !idleGridKeyboard && (
+      formulaEditorFocused
+      || active.id === 'gridKeyboardContentEditable_textElement'
+      || (active.isContentEditable === true
+        && active.closest?.('.ewr-grdcontarea-grid, .ewr-sheettable') !== null)
+    )
+    const focusedEditor = googleSheets ? genericFocusedEditor : excelCellEditor
     const editing = focusedEditor === true || editModeActive === true
     const focusedControl = editing && active !== null ? {
       tag: active.localName,
@@ -8546,8 +8586,13 @@ function frameWorkbookNavigationPayload(action, expectedSheetName, expectedAddre
   }
 
   let state = readState()
-  if (!['focus', 'locate', 'formula', 'clear-formula'].includes(action)) return state
+  if (!['focus', 'locate', 'formula', 'clear-formula', 'blur'].includes(action)) return state
   if (state.recognized !== true) return { ...state, error: 'No workbook was found in this frame' }
+  if (action === 'blur') {
+    const nameBox = document.querySelector(nameBoxSelector)
+    if (nameBox instanceof HTMLInputElement) nameBox.blur()
+    return readState()
+  }
   if (action === 'clear-formula') {
     const editor = document.querySelector('#formulaBarTextDivId_textElement')
     if (!(editor instanceof HTMLElement) || !editor.isConnected || !editor.isContentEditable) {

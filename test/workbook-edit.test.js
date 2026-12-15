@@ -19,7 +19,7 @@ function makeButton(disabled) {
   }
 }
 
-function makePayload({ editing = false } = {}) {
+function makePayload({ editing = false, activeControl = 'grid' } = {}) {
   class FakeInput {
     constructor() {
       this.value = 'A1'
@@ -36,6 +36,14 @@ function makePayload({ editing = false } = {}) {
   }
   class FakeTextArea extends FakeInput {}
   const nameBox = new FakeInput()
+  const ribbonInput = {
+    id: 'NumberFormatNew-input',
+    tagName: 'INPUT',
+    isConnected: true,
+    isContentEditable: false,
+    getClientRects: () => [{ width: 120, height: 20 }],
+    getAttribute: () => null,
+  }
   const formula = {
     id: 'formulaBarTextDivId_textElement',
     isConnected: true,
@@ -55,7 +63,7 @@ function makePayload({ editing = false } = {}) {
     getClientRects: () => [{ width: 1, height: 1 }],
     getAttribute: name => name === 'role' ? 'textbox' : null,
   }
-  let active = grid
+  let active = activeControl === 'ribbon' ? ribbonInput : grid
   const document = {
     activeElement: null,
     hasFocus: () => true,
@@ -93,6 +101,23 @@ describe('workbook edit state detection', () => {
     const state = makePayload({ editing: true })('inspect')
     assert.equal(state.editing, true)
     assert.equal(state.editGuard, 'editable-control-focus')
+  })
+
+  it('does not treat a ribbon input such as the number-format box as a cell edit', () => {
+    const state = makePayload({ activeControl: 'ribbon' })('inspect')
+    assert.equal(state.editing, false)
+    assert.equal(state.editGuard, null)
+  })
+
+  it('compares numeric readbacks by value and text exactly', () => {
+    const match = /function workbookEditReadbackMatches\(requested, actual\) \{[\s\S]*?\r?\n\}\r?\n/u.exec(source)
+    assert.ok(match, 'workbookEditReadbackMatches is present in background.js')
+    const matches = new Function(match[0] + '\nreturn workbookEditReadbackMatches')()
+    assert.equal(matches('686.30', '686.3'), true)
+    assert.equal(matches('-501.72', '-501.72'), true)
+    assert.equal(matches('DSH test 123', 'DSH test 123'), true)
+    assert.equal(matches('686.30', '686.31'), false)
+    assert.equal(matches('DSH test 123', 'DSH test 123TEST'), false)
   })
 })
 
