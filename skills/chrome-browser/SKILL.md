@@ -317,22 +317,47 @@ Example for `dsh_browser_handle_dialog` to review the pending dialog on a tracke
 | --- | --- | --- |
 | `dsh_browser_workbook_status` | Give `tabId` and optionally `frameId`. Discovers a supported Excel Online app frame or Google Sheets in the main document. | Check `provider`, `frameId`, `sheet.activeName`, `nameBox.address`, and `capabilities.canNavigate`. If the edit guard is active, report `editGuard` and any focused-control details. |
 | `dsh_browser_workbook_navigate` | Activate the workbook tab. Give `tabId`, a bounded A1 `address` such as `B14` or `B13:B15`, optional `frameId`, and optionally the expected active `sheetName`. Use the sheet name separately from the address. It selects within the active sheet and submits the address with Enter. | Require `confirmed: true` and check `selection.sheetName` and `selection.address`. The confirmation is a stable name-box reading after Enter. It verifies the selection, and a separate read verifies cell contents. |
+| `dsh_browser_workbook_edit` | Excel Online only. Give `tabId`, the Excel app `frameId` when known, a single A1 `address`, and `value`. A value beginning with `=` is a formula. The tool selects the cell, focuses the formula bar, replaces the contents, presses Enter, and reports a readback. If Excel is already editing a cell, pass `discardExistingEdit: true` only when the user has authorized discarding that edit. | Check `committed`, `verified`, `readback.address`, and `readback.text`. A false `verified` means the readback did not match the requested value exactly; inspect the cell before relying on it. Line breaks and control characters are rejected. |
 | `dsh_browser_workbook_values` | Excel Online only. Give `tabId`, the Excel app `frameId`, and preferably a bounded A1 `address`. Optional `sheetName` targets a named worksheet through the app API. Omitting the address requests the used range. The EWA fallback can derive used-range bounds only for the active sheet. The live app must expose a compatible API. | Check `sheetName`, `address`, `rowCount`, `columnCount`, `api`, and `fieldAvailability`. Read at most 10,000 cells and 1,000,000 serialized characters per call. Use smaller ranges when a limit is reached. |
 | `dsh_browser_workbook_probe` | Diagnose Excel Online range-read failures. Give `tabId` and the Excel app `frameId`. Reports selected API and object shapes. | Use it to understand which interfaces are exposed. A reported method alone does not establish that it can read the requested cells. |
 | `dsh_browser_workbook_file` | Give `tabId` and the Office Online app `frameId`. Tries Excel used-range text and then the workbook file endpoint when the frame exposes the required context. | Check `kind`. The `text` result contains used-range text. The `file` result contains base64 and a byte count. The site can refuse these requests. The tool returns data in its result and does not save a workspace file. |
 
-### Read or select cells
+### Read, select, or edit cells
 
-1. Use status to verify the workbook, active sheet, and frame. For Excel Online, identify the editor frame rather than the outer file viewer. Google Sheets status reports `provider: "google-sheets"` and `frameId: 0`.
-2. For a read in Excel, try the explicit bounded range first. If `fieldAvailability.formulas` or `fieldAvailability.displayedText` is false, those fields are unavailable. Keep raw values, displayed text, and formulas distinct. If formulas are unavailable, an empty raw value can also be the result of a formula that returns an empty string.
-3. For navigation, check `canNavigate` and the expected active sheet. If the tool reports an active edit or cannot verify name-box focus, stop and inspect. Let the user decide whether to finish or cancel a pre-existing edit. If selection is unconfirmed, read status again before typing or reporting success.
-4. If Excel range reads are unavailable, use the formula bar and name box on the selected cells. The Excel watcher preset records the formula bar as the value and the name box as the label. Start it in the Excel app frame, visit only the requested cells, read the log once, and stop. Recheck any missing, stale, or ambiguous label/value pair from the settled UI. For Google Sheets, use the supported selection tool and inspect the visible sheet or formula bar. A read of `dsh_browser_workbook_values` is unavailable there.
-5. Canvas grids may expose only the displayed region. A missing DOM entry does not establish that a cell is blank. Use the name box or scroll to bring the relevant region into view when selection changes are within the task. For DOM-based grids, inspect which rows actually exist in the current DOM before drawing conclusions about the whole sheet.
+1. Activate the workbook tab with `dsh_browser_tabs` action `activate` before any workbook call. Workbook navigation and editing require the tab to be active. If Chrome sends the workbook window to the background, activate it again before retrying.
+2. Use status to verify the workbook, active sheet, and frame. For Excel Online, identify the editor frame rather than the outer file viewer. The frame URL is on `excel.officeapps.live.com` and contains `xlviewerinternal.aspx`. Google Sheets status reports `provider: "google-sheets"` and `frameId: 0`.
+3. Treat `capabilities.canNavigate`, `nameBox`, and `editGuard` as the gate:
+   - `canNavigate: true` and `editGuard: null` means the name box is ready.
+   - `editGuard` with enabled `editButtons.ok` or `editButtons.cancel` means Excel is already editing a cell. Stop and let the user decide whether to finish or cancel that edit. Do not navigate or overwrite it.
+   - A disabled `editGuard` from the offscreen grid keyboard sink is not an active edit; `workbook_status` reports it correctly.
+4. Navigate with `dsh_browser_workbook_navigate`, not by clicking coordinates or typing into the name box with generic tools. Pass `tabId`, a bounded A1 `address`, optional `frameId`, and optional `sheetName`. The tool focuses the name box, selects the existing address, types the new address, presses Enter, and waits for a stable name-box readback.
+5. Require `confirmed: true` and check `selection.sheetName` and `selection.address`. If selection is unconfirmed, call status or navigate again; do not type into the sheet until the destination is confirmed.
+6. For a read in Excel, try the explicit bounded range first with `dsh_browser_workbook_values`. If `fieldAvailability.formulas` or `fieldAvailability.displayedText` is false, those fields are unavailable. Keep raw values, displayed text, and formulas distinct. If formulas are unavailable, an empty raw value can also be the result of a formula that returns an empty string.
+7. If Excel range reads are unavailable, read one cell at a time:
+   - Navigate to the cell.
+   - Read the formula bar with `dsh_browser_snapshot` and `frameId` and inspect the input carried from `#formulaBarTextDivId_textElement`, or use `dsh_browser_evaluate` with `frameId` and the expression `document.querySelector('#formulaBarTextDivId_textElement').textContent`.
+   - Use the name box value in the same result as the cell address.
+   - Use `dsh_browser_workbook_file` for a used-range text or file fallback when it is available.
+8. For an Excel Online edit, use `dsh_browser_workbook_edit` with one cell rather than a coordinate click or a main-document typing tool:
+   - A value beginning with `=` is entered as a formula.
+   - Pass `value: ""` to clear a cell.
+   - The tool selects the cell, focuses the formula bar, clears the existing edit buffer, types the value, presses Enter, and returns `committed`, `verified`, and `readback`.
+   - Require `verified: true` before reporting success. A false result means the readback did not match; inspect the cell and formula bar separately.
+   - If status reports an active edit, the call fails unless `discardExistingEdit: true` is passed. Set that flag only when the user has authorized discarding the current edit.
+9. Do not use `dsh_browser_click`, `dsh_browser_fill`, `dsh_browser_type_human`, or `dsh_browser_type_fast` against Excel's grid or formula bar. Those tools target the main document, and Excel's Quill formula editor ignores some synthetic text paths. The workbook tools exist for this surface.
+10. Canvas grids may expose only the displayed region. A missing DOM entry does not establish that a cell is blank. Use the name box or scroll to bring the relevant region into view when selection changes are within the task. For DOM-based grids, inspect which rows actually exist in the current DOM before drawing conclusions about the whole sheet.
+11. If a workbook call reports a stale frame or a name-box focus failure, re-list frames with `dsh_browser_frames`, re-read status, activate the tab again, and retry. If the frame changed or the workbook reloaded, start from status and do not reuse old addresses.
 
 Example for `dsh_browser_workbook_navigate` after status confirms the active sheet and frame. Replace these IDs and worksheet name with the live result.
 
 ```json
 {"tabId":42,"frameId":13,"sheetName":"Summary","address":"B14"}
+```
+
+Example for a single Excel Online cell edit. A value beginning with `=` is entered as a formula.
+
+```json
+{"tabId":42,"frameId":13,"address":"B14","value":"=SUM(B2:B13)"}
 ```
 
 Example for `dsh_browser_workbook_values` on a small Excel Online range.
@@ -349,10 +374,11 @@ Example for `dsh_browser_element_watch` to sample the formula bar while visiting
 
 ### Enter or update cells
 
-- For manual name-box entry in Excel Online, click the correct name box, confirm focus, select the existing address, type the destination address, then **press Enter**. Check the selected sheet and cell afterwards. Typing the address alone does not move to that cell. Keep the focus-sensitive steps separate when the target is uncertain.
-- Before writing, verify the destination sheet and cell. If using coordinates, use a fresh screenshot. Avoid filling by the selector of an iframe input with a main-document typing tool. Focus the real grid or editor first, then type without a selector. Move to another cell only after checking how the app commits the entry.
-- Commit a value or formula with Enter when the editor uses Enter to commit. Excel Online can also show an OK control in its app frame. Use a separate check of the actual saved cell or formula bar after the edit settles. The name box can move to a different address after commit. Re-select the original cell for readback if necessary. For Google Sheets, the same Enter and readback distinction applies.
-- Treat typing and committing as separate checkpoints. If the task only authorizes reading, keep cell contents unchanged. Copy from the user's selected range with the clipboard only when the task calls for it and the setting is enabled. Clipboard text is a text representation of what was copied, so confirm range shape and formatting before using it.
+- Use `dsh_browser_workbook_edit` for one Excel Online cell. It selects the destination through the name box, clears the formula bar edit buffer, types the value with real key events, presses Enter, and reads the cell back. Do not reproduce these steps with clicks, selector typing, or main-document keypresses.
+- Verify the destination sheet and cell first. After the call, require `committed: true` and `verified: true`, then read the cell or formula bar separately. The name box often moves to the next cell after Enter, so re-select the edited address for an independent readback.
+- A cell value beginning with `=` is a formula. Pass `value: ""` to clear a cell. Excel interprets numeric and date-looking text according to the cell's format; the readback is the authoritative display, not a guaranteed raw value.
+- If status reports an active edit, stop. Use `discardExistingEdit: true` only with explicit user authorization; without it the tool fails safely and changes nothing.
+- Treat typing and committing as separate checkpoints. If the task only authorizes reading, keep the sheet unchanged. Clipboard reads are for task data the user copied, not a substitute for workbook editing.
 
 ## Files and human handoff
 
