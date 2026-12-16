@@ -434,6 +434,7 @@ describe('page errors', () => {
     assert.ok(worker.includes('PAGE_ERROR_PREFIX + wopi.error'), 'wopi payload errors are marked')
     assert.ok(worker.includes('PAGE_ERROR_PREFIX + error.message'), 'target resolution errors are marked')
     assert.ok(fileType.includes('PAGE_ERROR_PREFIX +'), 'the page-derived save error is marked')
-    assert.ok(countMatches(plugin, /throw fencePageError\(error\)/gu) >= 2, 'local and remote tool errors both go through the fence')
+    assert.ok(countMatches(plugin, /fencePageError\(error\)/gu) >= 2, 'local and remote tool errors both go through the fence')
+    assert.ok(plugin.includes('throw fenced'), 'the remote catch throws the fenced page error')
   })
 })

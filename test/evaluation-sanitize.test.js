@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
-  MAX_DATA_URL_MIME_CHARS, TOKEN_MASK_REPLACEMENT, TOKEN_MASK_RULES, elideDataUrl, maskSensitiveQueryKeys,
+  TOKEN_MASK_REPLACEMENT, TOKEN_MASK_RULES, elideDataUrl, maskSensitiveQueryKeys,
   sanitizeEvaluationValue,
 } from '../extension/evaluation-sanitize.js'
 
@@ -137,11 +137,31 @@ describe('shared redaction rules', () => {
     assert.equal(elideDataUrl(plainUrl), 'data:text/plain,…[' + String(plainUrl.length) + ' chars elided]')
   })
 
-  it('caps the page-controlled MIME label of an elided data: URL', () => {
+  it('drops overlong or invalid page-controlled MIME metadata instead of retaining it', () => {
     const dataUrl = 'data:' + 'x'.repeat(5_000) + ';base64,AAAA'
     const elided = elideDataUrl(dataUrl)
-    assert.equal(elided, 'data:' + 'x'.repeat(MAX_DATA_URL_MIME_CHARS) + '…;base64,…[' + String(dataUrl.length) + ' chars elided]')
+    assert.equal(elided, 'data:,…[' + String(dataUrl.length) + ' chars elided]')
     assert.ok(elided.length < 200)
+  })
+
+  it('keeps a valid MIME type but drops parameters and crafted credential metadata', () => {
+    assert.equal(
+      elideDataUrl('data:text/plain;charset=utf-8;token=SECRET,hello'),
+      'data:text/plain,…[48 chars elided]',
+    )
+    for (const metadata of [
+      'token=SECRET',
+      'secret=SECRET',
+      'password=SECRET',
+      'session=SECRET',
+      'api_key=SECRET',
+      'authorization=Bearer%20BEARERSECRET',
+    ]) {
+      const dataUrl = 'data:' + metadata + ';base64,' + 'A'.repeat(2_000)
+      const elided = elideDataUrl(dataUrl)
+      assert.doesNotMatch(elided, /SECRET|BEARER/u, metadata)
+      assert.equal(elided, 'data:;base64,…[' + String(dataUrl.length) + ' chars elided]', metadata)
+    }
   })
 })
 

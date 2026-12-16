@@ -20,6 +20,11 @@ import {
 } from './evaluation-sanitize.js'
 import { PAGE_ERROR_PREFIX } from './page-content.js'
 import { readSkipSaveDialogEnabled } from './download-settings.js'
+import { readDevtoolsInspectEnabled } from './devtools-settings.js'
+import {
+  DEFAULT_INSPECT_CHARS, MAX_INSPECT_CHARS, MAX_INSPECT_COMPUTED, MAX_INSPECT_SELECTOR_CHARS, inspectElement,
+  normalizeInspectComputed,
+} from './element-inspect.js'
 import {
   MAX_FIND_NAME_CHARS,
   MAX_FIND_ROLE_CHARS,
@@ -3755,6 +3760,44 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
           debuggerTargetsNeedingFreshCoordinates.delete(target)
         }
         return { tabId, ...response.result.value }
+      })
+    }
+    case 'page.inspect': {
+      const tabId = requireTabId(params.tabId)
+      if (!(await readDevtoolsInspectEnabled(chrome.storage))) {
+        throw new Error('Element inspection is disabled. Enable Allow DevTools-style element inspection in the extension Settings.')
+      }
+      if (params.frameId !== undefined) {
+        throw new Error('Element inspection works in the main document only; omit frameId')
+      }
+      if (typeof params.selector !== 'string' || params.selector.trim() === ''
+        || params.selector.length > MAX_INSPECT_SELECTOR_CHARS) {
+        throw new Error('selector must be a non-empty CSS selector of at most ' + String(MAX_INSPECT_SELECTOR_CHARS) + ' characters')
+      }
+      let computed
+      if (params.computed !== undefined) {
+        if (!Array.isArray(params.computed) || params.computed.length > MAX_INSPECT_COMPUTED) {
+          throw new Error('computed must be an array of at most ' + String(MAX_INSPECT_COMPUTED) + ' CSS property names')
+        }
+        computed = normalizeInspectComputed(params.computed)
+      }
+      if (params.includeRules !== undefined && typeof params.includeRules !== 'boolean') {
+        throw new Error('includeRules must be a boolean')
+      }
+      const maxChars = Number.isInteger(params.maxChars)
+        ? Math.max(1, Math.min(MAX_INSPECT_CHARS, params.maxChars))
+        : DEFAULT_INSPECT_CHARS
+      if (maxChars < 64) throw new Error('maxChars is too small for an inspection result')
+      return withDebugger(tabId, async target => {
+        const result = await inspectElement({
+          send: (method, cdpParams) => debuggerCommand(target, method, cdpParams),
+          selector: params.selector,
+          computed,
+          includeRules: params.includeRules !== false,
+          maxChars,
+          tabId,
+        })
+        return result
       })
     }
     case 'page.html': {
