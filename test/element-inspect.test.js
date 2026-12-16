@@ -472,7 +472,7 @@ describe('devtools inspection setting', () => {
     assert.deepEqual(setting, { enabled: true, available: true })
     assert.equal(checkbox.checked, true)
     await saveDevtoolsInspectEnabled(storage, false)
-    assert.deepEqual(storage.local.last, { [DEVTOOLS_SETTINGS_KEY]: { inspectEnabled: false } })
+    assert.deepEqual(storage.local.last, { [DEVTOOLS_SETTINGS_KEY]: { inspectEnabled: false, editEnabled: false } })
   })
 
   it('ships the setting UI and wires both the worker gate and the tool registration', async () => {
@@ -484,10 +484,18 @@ describe('devtools inspection setting', () => {
     ])
     assert.match(html, /id="allow-devtools-inspect"/u)
     assert.match(html, /Allow DevTools-style element inspection/u)
+    assert.match(html, /id="allow-devtools-edit"/u)
+    assert.match(html, /Allow DevTools-style element editing/u)
     assert.match(options, /from '\.\/devtools-settings\.js'/u)
+    assert.match(options, /loadDevtoolsSettingsInto/u)
     assert.match(background, /readDevtoolsInspectEnabled/u)
+    assert.match(background, /readDevtoolsEditEnabled/u)
     assert.match(background, /case 'page\.inspect':/u)
+    assert.match(background, /case 'page\.style':/u)
+    assert.match(background, /case 'page\.setAttribute':/u)
     assert.match(lib, /name: 'dsh_browser_inspect'/u)
+    assert.match(lib, /name: 'dsh_browser_style'/u)
+    assert.match(lib, /name: 'dsh_browser_set_attribute'/u)
   })
 })
 

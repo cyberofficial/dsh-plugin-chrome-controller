@@ -20,11 +20,16 @@ import {
 } from './evaluation-sanitize.js'
 import { PAGE_ERROR_PREFIX } from './page-content.js'
 import { readSkipSaveDialogEnabled } from './download-settings.js'
-import { readDevtoolsInspectEnabled } from './devtools-settings.js'
+import { readDevtoolsEditEnabled, readDevtoolsInspectEnabled } from './devtools-settings.js'
 import {
   DEFAULT_INSPECT_CHARS, MAX_INSPECT_CHARS, MAX_INSPECT_COMPUTED, MAX_INSPECT_SELECTOR_CHARS, inspectElement,
   normalizeInspectComputed,
 } from './element-inspect.js'
+import {
+  MAX_EDIT_ATTRIBUTE_VALUE_CHARS, MAX_EDIT_SELECTOR_CHARS, clearEditDocumentPayload, editAttributeNameProblem,
+  editAttributeValueProblem, markEditDocumentPayload, normalizeEditDeclarations, normalizeEditTarget,
+  pageApplyAttribute, pageApplyStyles, shapeAttributeReply, shapeStyleReply,
+} from './element-edit.js'
 import {
   MAX_FIND_NAME_CHARS,
   MAX_FIND_ROLE_CHARS,
@@ -3800,6 +3805,55 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         return result
       })
     }
+    case 'page.style': {
+      const tabId = requireTabId(params.tabId)
+      if (!(await readDevtoolsEditEnabled(chrome.storage))) {
+        throw new Error('Element editing is disabled. Enable Allow DevTools-style element editing in the extension Settings.')
+      }
+      if (typeof params.selector !== 'string' || params.selector.trim() === ''
+        || params.selector.length > MAX_EDIT_SELECTOR_CHARS) {
+        throw new Error('selector must be a non-empty CSS selector of at most ' + String(MAX_EDIT_SELECTOR_CHARS) + ' characters')
+      }
+      const target = normalizeEditTarget(params.target)
+      const declarations = normalizeEditDeclarations(params.declarations)
+      let frameId = 0
+      if (params.frameId !== undefined) frameId = requireFrameId(params.frameId)
+      const args = { selector: params.selector, target, declarations }
+      const raw = await runBoundEditInFrame(tabId, frameId, policy, pageApplyStyles, args)
+      const shaped = shapeStyleReply(raw, args)
+      return { tabId, frameId, ...shaped }
+    }
+    case 'page.setAttribute': {
+      const tabId = requireTabId(params.tabId)
+      if (!(await readDevtoolsEditEnabled(chrome.storage))) {
+        throw new Error('Element editing is disabled. Enable Allow DevTools-style element editing in the extension Settings.')
+      }
+      if (typeof params.selector !== 'string' || params.selector.trim() === ''
+        || params.selector.length > MAX_EDIT_SELECTOR_CHARS) {
+        throw new Error('selector must be a non-empty CSS selector of at most ' + String(MAX_EDIT_SELECTOR_CHARS) + ' characters')
+      }
+      const nameProblem = editAttributeNameProblem(params.name)
+      if (nameProblem !== null) throw new Error(nameProblem)
+      if (params.remove !== undefined && typeof params.remove !== 'boolean') throw new Error('remove must be a boolean')
+      const remove = params.remove === true
+      if (remove && params.value !== undefined) throw new Error('Provide either value or remove: true, not both')
+      if (!remove && typeof params.value !== 'string') throw new Error('value is required unless remove is true')
+      if (!remove) {
+        const valueProblem = editAttributeValueProblem(params.name, params.value)
+        if (valueProblem !== null) throw new Error(valueProblem)
+        if (params.value.length > MAX_EDIT_ATTRIBUTE_VALUE_CHARS) {
+          throw new Error('value must be at most ' + String(MAX_EDIT_ATTRIBUTE_VALUE_CHARS) + ' characters')
+        }
+      }
+      let frameId = 0
+      if (params.frameId !== undefined) frameId = requireFrameId(params.frameId)
+      const args = remove
+        ? { selector: params.selector, name: params.name, remove: true }
+        : { selector: params.selector, name: params.name, value: params.value }
+      const raw = await runBoundEditInFrame(tabId, frameId, policy, pageApplyAttribute, args)
+      const shaped = shapeAttributeReply(raw, args)
+      return { tabId, frameId, ...shaped }
+    }
     case 'page.html': {
       const tabId = requireTabId(params.tabId)
       const maxChars = Number.isInteger(params.maxChars)
@@ -5344,6 +5398,46 @@ async function frameAccessUrl(tabId, frameId) {
 async function requireFrameAccess(tabId, frameId, policy) {
   if (policy === undefined || policy.mode === 'off') return
   requireDomainAccess(policy, await frameAccessUrl(tabId, frameId))
+}
+
+/**
+ * Run one self-contained edit in a frame's isolated world after the same
+ * document passed Site access. The per-edit token is written into the isolated
+ * world, the frame's documentId is re-read, and the page edit itself requires
+ * the token. A navigation before the edit replaces that world, so the guarded
+ * edit fails closed instead of changing a document the policy never checked.
+ */
+async function runBoundEditInFrame(tabId, frameId, policy, func, args) {
+  const frame = await chrome.webNavigation.getFrame({ tabId, frameId }).catch(() => undefined)
+  if (!isRecord(frame)) {
+    throw new Error('The frame access check could not read the selected frame; call dsh_browser_frames again and retry')
+  }
+  await requireFrameDocumentAccess(tabId, frame, policy)
+  const token = createFrameStamp()
+  let marked = false
+  try {
+    try {
+      marked = (await runInFrame(tabId, frameId, markEditDocumentPayload, [token])) === true
+    } catch {
+      marked = false
+    }
+    if (!marked) {
+      throw new Error('The edit could not run in the selected document; reload the page, list frames again, and retry')
+    }
+    const current = await chrome.webNavigation.getFrame({ tabId, frameId }).catch(() => undefined)
+    if (!isRecord(current) || current.documentId !== frame.documentId) {
+      throw new Error('The selected frame document changed before the edit ran; call dsh_browser_frames again and retry')
+    }
+    try {
+      return await runInFrame(tabId, frameId, func, [args, token])
+    } catch {
+      throw new Error('The edit could not run in the selected document; reload the page, list frames again, and retry')
+    }
+  } finally {
+    if (marked) {
+      try { await runInFrame(tabId, frameId, clearEditDocumentPayload, [token]) } catch {}
+    }
+  }
 }
 
 /** Shape one CDP Runtime.evaluate remote object the way the tools report it. */

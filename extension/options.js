@@ -1,6 +1,6 @@
 import { applyDownloadDialogSetting, readSkipSaveDialogEnabled, saveDownloadDialogSetting } from './download-settings.js'
 import { applyTypeFastSetting, loadTypeFastSettingInto, saveTypeFastEnabled, saveTypeFastSettingOnSubmit } from './type-fast-settings.js'
-import { applyDevtoolsInspectSetting, loadDevtoolsInspectSettingInto, saveDevtoolsInspectEnabled } from './devtools-settings.js'
+import { applyDevtoolsEditSetting, applyDevtoolsInspectSetting, loadDevtoolsSettingsInto, saveDevtoolsSettings } from './devtools-settings.js'
 import { DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, NOTE_CONTEXT_MATCHING_KEY, normalizeDshOrigin, parseDomainFilterEntries } from './origin.js'
 import './overlay.js'
 
@@ -195,6 +195,7 @@ const noteContextMatching = document.querySelector('#note-context-matching')
 const noteSettingsStatus = document.querySelector('#note-settings-status')
 const devtoolsForm = document.querySelector('#devtools-form')
 const allowDevtoolsInspectInput = document.querySelector('#allow-devtools-inspect')
+const allowDevtoolsEditInput = document.querySelector('#allow-devtools-edit')
 const devtoolsStatusNode = document.querySelector('#devtools-status')
 const groupsNode = document.querySelector('#settings-groups')
 const statusNode = document.querySelector('#status')
@@ -212,7 +213,7 @@ const { buildCursorPath, cursorTravelDurationMs, cursorPointAt } = globalThis.__
 let savedPairingCode = ''
 let activeTypingPreview
 let typeFastSettingLoaded = false
-let devtoolsInspectLoaded = false
+let devtoolsSettingsLoaded = false
 
 const tabs = [...document.querySelectorAll('.settings-tabs [role="tab"]')]
 const panels = tabs.map(tab => document.getElementById(tab.getAttribute('aria-controls')))
@@ -764,17 +765,19 @@ async function initialize() {
     }
   }
   try {
-    const setting = await loadDevtoolsInspectSettingInto(chrome.storage, allowDevtoolsInspectInput)
-    devtoolsInspectLoaded = setting.available
+    const setting = await loadDevtoolsSettingsInto(chrome.storage, allowDevtoolsInspectInput, allowDevtoolsEditInput)
+    devtoolsSettingsLoaded = setting.available
     if (!setting.available) {
-      devtoolsStatusNode.textContent = 'Could not load the element inspection setting. Reload this page before changing it.'
+      devtoolsStatusNode.textContent = 'Could not load the developer tools settings. Reload this page before changing them.'
       devtoolsStatusNode.dataset.error = 'true'
     }
   } catch {
-    devtoolsInspectLoaded = false
+    devtoolsSettingsLoaded = false
     applyDevtoolsInspectSetting(allowDevtoolsInspectInput, false)
+    applyDevtoolsEditSetting(allowDevtoolsEditInput, false)
     allowDevtoolsInspectInput.disabled = true
-    devtoolsStatusNode.textContent = 'Could not load the element inspection setting. Reload this page before changing it.'
+    allowDevtoolsEditInput.disabled = true
+    devtoolsStatusNode.textContent = 'Could not load the developer tools settings. Reload this page before changing them.'
     devtoolsStatusNode.dataset.error = 'true'
   }
   const showInitializeError = message => {
@@ -940,17 +943,21 @@ downloadsForm.addEventListener('submit', async event => {
 
 devtoolsForm.addEventListener('submit', async event => {
   event.preventDefault()
-  if (!devtoolsInspectLoaded) {
-    devtoolsStatusNode.textContent = 'Could not load the element inspection setting. Reload this page before changing it.'
+  if (!devtoolsSettingsLoaded) {
+    devtoolsStatusNode.textContent = 'Could not load the developer tools settings. Reload this page before changing them.'
     devtoolsStatusNode.dataset.error = 'true'
     return
   }
   try {
-    const enabled = allowDevtoolsInspectInput.checked
-    await saveDevtoolsInspectEnabled(chrome.storage, enabled)
-    devtoolsStatusNode.textContent = enabled
+    const inspectEnabled = allowDevtoolsInspectInput.checked
+    const editEnabled = allowDevtoolsEditInput.checked
+    await saveDevtoolsSettings(chrome.storage, { inspectEnabled, editEnabled })
+    devtoolsStatusNode.textContent = (inspectEnabled
       ? 'Element inspection enabled. dsh_browser_inspect can read the main document.'
-      : 'Element inspection disabled.'
+      : 'Element inspection disabled.')
+      + ' ' + (editEnabled
+        ? 'Element editing enabled. dsh_browser_style and dsh_browser_set_attribute can change the page.'
+        : 'Element editing disabled.')
     devtoolsStatusNode.dataset.error = 'false'
   } catch (error) {
     devtoolsStatusNode.textContent = error instanceof Error ? error.message : String(error)

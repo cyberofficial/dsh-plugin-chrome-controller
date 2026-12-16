@@ -72,7 +72,7 @@ function capName(value) {
   }
 }
 
-function maskAndCap(value, maxChars = MAX_INSPECT_VALUE_CHARS) {
+export function maskAndCap(value, maxChars = MAX_INSPECT_VALUE_CHARS) {
   const raw = String(value ?? '')
   let text
   let masked = false
