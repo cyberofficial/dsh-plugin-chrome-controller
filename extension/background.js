@@ -20,6 +20,16 @@ import {
 } from './evaluation-sanitize.js'
 import { PAGE_ERROR_PREFIX } from './page-content.js'
 import { readSkipSaveDialogEnabled } from './download-settings.js'
+import { readDevtoolsEditEnabled, readDevtoolsInspectEnabled } from './devtools-settings.js'
+import {
+  DEFAULT_INSPECT_CHARS, MAX_INSPECT_CHARS, MAX_INSPECT_COMPUTED, MAX_INSPECT_SELECTOR_CHARS, inspectElement,
+  normalizeInspectComputed,
+} from './element-inspect.js'
+import {
+  MAX_EDIT_ATTRIBUTE_VALUE_CHARS, MAX_EDIT_SELECTOR_CHARS, clearEditDocumentPayload, editAttributeNameProblem,
+  editAttributeValueProblem, markEditDocumentPayload, normalizeEditDeclarations, normalizeEditTarget,
+  pageApplyAttribute, pageApplyStyles, shapeAttributeReply, shapeStyleReply,
+} from './element-edit.js'
 import {
   MAX_FIND_NAME_CHARS,
   MAX_FIND_ROLE_CHARS,
@@ -91,6 +101,7 @@ const DEFAULT_EVALUATION_RESULT_CHARS = 20_000
 const MAX_EVALUATION_RESULT_CHARS = 100_000
 const MAX_WORKBOOK_CELLS = 10_000
 const MAX_WORKBOOK_RESULT_CHARS = 1_000_000
+const MAX_WORKBOOK_EDIT_VALUE_CHARS = 32_767
 const EXCEL_NAVIGATION_POLL_MS = 100
 const EXCEL_NAVIGATION_SETTLE_TIMEOUT_MS = 1_500
 const MAX_FIND_QUERY_CHARS = 2_000
@@ -2938,6 +2949,12 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
     case 'tabs.activate': {
       const tabId = requireTabId(params.tabId)
       const tab = await chrome.tabs.update(tabId, { active: true })
+      // Activating a tab in an unfocused window leaves document.hasFocus()
+      // false, which blocks the focused-input checks used by workbook
+      // navigation and editing. Focus the window too when the API exposes it.
+      if (Number.isSafeInteger(tab.windowId)) {
+        await chrome.windows?.update(tab.windowId, { focused: true }).catch(() => {})
+      }
       return { tabId, active: tab.active === true, url: tab.url ?? '' }
     }
     case 'tabs.close': {
@@ -3002,6 +3019,12 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         }
 
         let state = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['inspect'], 'MAIN')
+        // Recover from an earlier failed name-box entry that left the field
+        // focused with a partial address.
+        if (state.focused === true && state.editing !== true) {
+          state = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload,
+            ['blur', state.activeSheetName ?? '', state.address ?? ''], 'MAIN')
+        }
         requireWorkbookNavigationReady(state)
         if (!sameExcelSheetName(state.activeSheetName, expectedSheetName)) {
           throw new Error('The active sheet changed before navigation could start')
@@ -3072,6 +3095,148 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         }
         await pressKey(target, KEYS.Enter)
         return settleWorkbookNavigation(tabId, frameId, expectedSheetName, parsedAddress, signal)
+      })
+    }
+    case 'page.workbookEdit': {
+      const tabId = requireTabId(params.tabId)
+      const requestedFrameId = params.frameId === undefined ? undefined : requireFrameId(params.frameId)
+      const parsedAddress = requireExcelA1Address(params.address)
+      if (parsedAddress.normalized.includes(':')) {
+        throw new Error('address must be a single Excel cell such as B14')
+      }
+      if (typeof params.value !== 'string' || params.value.length > MAX_WORKBOOK_EDIT_VALUE_CHARS) {
+        throw new Error('value must be a string of at most ' + String(MAX_WORKBOOK_EDIT_VALUE_CHARS) + ' characters')
+      }
+      if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/u.test(params.value)) {
+        throw new Error('value must not contain control characters')
+      }
+      if (params.discardExistingEdit !== undefined && typeof params.discardExistingEdit !== 'boolean') {
+        throw new Error('discardExistingEdit must be a boolean')
+      }
+      if (params.sheetName !== undefined
+        && (typeof params.sheetName !== 'string' || params.sheetName.length < 1 || params.sheetName.length > 31)) {
+        throw new Error('sheetName must be a non-empty Excel sheet name of at most 31 characters')
+      }
+      const tab = await chrome.tabs.get(tabId)
+      if (tab.active !== true) throw new Error('Activate the target workbook tab before editing')
+      const workbook = await resolveWorkbookFrame(tabId, requestedFrameId)
+      if (workbook.state.provider !== 'excel-online') {
+        throw new Error('Workbook cell editing is currently available only for Excel Online')
+      }
+      const frameId = workbook.frameId
+      let expectedSheetName = workbook.state.activeSheetName
+      if (typeof expectedSheetName !== 'string' || expectedSheetName === '') {
+        throw new Error('The active sheet name is unavailable')
+      }
+      if (params.sheetName !== undefined && params.sheetName.toLowerCase() !== expectedSheetName.toLowerCase()) {
+        throw new Error('The requested sheet does not match the active Excel sheet; sheet switching is not supported')
+      }
+      expectedSheetName = params.sheetName ?? expectedSheetName
+
+      let state = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['inspect'], 'MAIN')
+      if (!isRecord(state) || state.recognized !== true) {
+        throw new Error('The Excel workbook frame is unavailable')
+      }
+      if (state.focused === true && state.editing !== true) {
+        state = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload,
+          ['blur', expectedSheetName, state.address ?? ''], 'MAIN')
+      }
+      if (state.editing === true) {
+        if (params.discardExistingEdit !== true) {
+          throw new Error(workbookNavigationEditError(state).message
+            + ' Set discardExistingEdit: true to discard the current edit and continue.')
+        }
+        await withDebugger(tabId, async target => {
+          await pressKey(target, KEYS.Escape)
+        })
+        const deadline = Date.now() + EXCEL_NAVIGATION_SETTLE_TIMEOUT_MS
+        let cleared = false
+        while (Date.now() < deadline) {
+          signal?.throwIfAborted()
+          state = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['inspect'], 'MAIN')
+          if (isRecord(state) && state.editing !== true) {
+            cleared = true
+            break
+          }
+          await delay(EXCEL_NAVIGATION_POLL_MS, signal ?? new AbortController().signal)
+        }
+        if (!cleared) throw new Error('The current workbook edit could not be discarded')
+      }
+
+      const navigation = await dispatchBrowserOperation('page.workbookNavigate', {
+        tabId,
+        frameId,
+        address: parsedAddress.normalized,
+        sheetName: expectedSheetName,
+      }, signal, policy)
+      if (!isRecord(navigation) || navigation.confirmed !== true) {
+        throw new Error('Workbook edit could not select ' + parsedAddress.normalized + ': '
+          + String(navigation?.reason ?? 'the selection was not confirmed'))
+      }
+
+      return withDebugger(tabId, async target => {
+        const focused = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload,
+          ['formula', expectedSheetName, parsedAddress.normalized], 'MAIN')
+        if (!isRecord(focused) || focused.error !== undefined) {
+          throw new Error(String(focused?.error ?? 'The Excel formula bar is unavailable'))
+        }
+        // Excel needs the formula editor to settle before it accepts the first
+        // key event; otherwise the first character is dropped. It can also
+        // restore the old cell text during that settle, so clear it again
+        // immediately before typing.
+        await delay(150, signal ?? new AbortController().signal)
+        const cleared = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload,
+          ['clear-formula', expectedSheetName, parsedAddress.normalized], 'MAIN')
+        if (!isRecord(cleared) || cleared.error !== undefined) {
+          throw new Error(String(cleared?.error ?? 'The Excel formula bar could not be cleared'))
+        }
+        await delay(30, signal ?? new AbortController().signal)
+        if (params.value === '') {
+          await pressKey(target, KEYS.Delete)
+        } else {
+          // Input.insertText is not accepted by Excel's Quill formula editor;
+          // type real key events as the navigation path does.
+          await typeFastIntoTarget(target, params.value, signal)
+        }
+        await pressKey(target, KEYS.Enter)
+        await delay(350, signal ?? new AbortController().signal)
+
+        let readback = null
+        let readbackNavigation = null
+        for (let attempt = 0; attempt < 2 && readback === null; attempt++) {
+          if (attempt > 0) await delay(250, signal ?? new AbortController().signal)
+          try {
+            readbackNavigation = await dispatchBrowserOperation('page.workbookNavigate', {
+              tabId,
+              frameId,
+              address: parsedAddress.normalized,
+              sheetName: expectedSheetName,
+            }, signal, policy)
+          } catch {
+            readbackNavigation = null
+          }
+          if (readbackNavigation?.confirmed === true) {
+            const after = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['inspect'], 'MAIN')
+            if (isRecord(after)) {
+              readback = {
+                address: after.address ?? null,
+                sheetName: after.activeSheetName ?? null,
+                text: after.formulaText ?? null,
+                editing: after.editing === true,
+              }
+            }
+          }
+        }
+        return {
+          tabId,
+          frameId,
+          address: parsedAddress.normalized,
+          sheetName: expectedSheetName,
+          committed: true,
+          verified: readback !== null && workbookEditReadbackMatches(params.value, readback.text),
+          readback,
+          selection: navigation.selection,
+        }
       })
     }
     case 'page.workbookValues': {
@@ -3601,6 +3766,93 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         }
         return { tabId, ...response.result.value }
       })
+    }
+    case 'page.inspect': {
+      const tabId = requireTabId(params.tabId)
+      if (!(await readDevtoolsInspectEnabled(chrome.storage))) {
+        throw new Error('Element inspection is disabled. Enable Allow DevTools-style element inspection in the extension Settings.')
+      }
+      if (params.frameId !== undefined) {
+        throw new Error('Element inspection works in the main document only; omit frameId')
+      }
+      if (typeof params.selector !== 'string' || params.selector.trim() === ''
+        || params.selector.length > MAX_INSPECT_SELECTOR_CHARS) {
+        throw new Error('selector must be a non-empty CSS selector of at most ' + String(MAX_INSPECT_SELECTOR_CHARS) + ' characters')
+      }
+      let computed
+      if (params.computed !== undefined) {
+        if (!Array.isArray(params.computed) || params.computed.length > MAX_INSPECT_COMPUTED) {
+          throw new Error('computed must be an array of at most ' + String(MAX_INSPECT_COMPUTED) + ' CSS property names')
+        }
+        computed = normalizeInspectComputed(params.computed)
+      }
+      if (params.includeRules !== undefined && typeof params.includeRules !== 'boolean') {
+        throw new Error('includeRules must be a boolean')
+      }
+      const maxChars = Number.isInteger(params.maxChars)
+        ? Math.max(1, Math.min(MAX_INSPECT_CHARS, params.maxChars))
+        : DEFAULT_INSPECT_CHARS
+      if (maxChars < 64) throw new Error('maxChars is too small for an inspection result')
+      return withDebugger(tabId, async target => {
+        const result = await inspectElement({
+          send: (method, cdpParams) => debuggerCommand(target, method, cdpParams),
+          selector: params.selector,
+          computed,
+          includeRules: params.includeRules !== false,
+          maxChars,
+          tabId,
+        })
+        return result
+      })
+    }
+    case 'page.style': {
+      const tabId = requireTabId(params.tabId)
+      if (!(await readDevtoolsEditEnabled(chrome.storage))) {
+        throw new Error('Element editing is disabled. Enable Allow DevTools-style element editing in the extension Settings.')
+      }
+      if (typeof params.selector !== 'string' || params.selector.trim() === ''
+        || params.selector.length > MAX_EDIT_SELECTOR_CHARS) {
+        throw new Error('selector must be a non-empty CSS selector of at most ' + String(MAX_EDIT_SELECTOR_CHARS) + ' characters')
+      }
+      const target = normalizeEditTarget(params.target)
+      const declarations = normalizeEditDeclarations(params.declarations)
+      let frameId = 0
+      if (params.frameId !== undefined) frameId = requireFrameId(params.frameId)
+      const args = { selector: params.selector, target, declarations }
+      const raw = await runBoundEditInFrame(tabId, frameId, policy, pageApplyStyles, args)
+      const shaped = shapeStyleReply(raw, args)
+      return { tabId, frameId, ...shaped }
+    }
+    case 'page.setAttribute': {
+      const tabId = requireTabId(params.tabId)
+      if (!(await readDevtoolsEditEnabled(chrome.storage))) {
+        throw new Error('Element editing is disabled. Enable Allow DevTools-style element editing in the extension Settings.')
+      }
+      if (typeof params.selector !== 'string' || params.selector.trim() === ''
+        || params.selector.length > MAX_EDIT_SELECTOR_CHARS) {
+        throw new Error('selector must be a non-empty CSS selector of at most ' + String(MAX_EDIT_SELECTOR_CHARS) + ' characters')
+      }
+      const nameProblem = editAttributeNameProblem(params.name)
+      if (nameProblem !== null) throw new Error(nameProblem)
+      if (params.remove !== undefined && typeof params.remove !== 'boolean') throw new Error('remove must be a boolean')
+      const remove = params.remove === true
+      if (remove && params.value !== undefined) throw new Error('Provide either value or remove: true, not both')
+      if (!remove && typeof params.value !== 'string') throw new Error('value is required unless remove is true')
+      if (!remove) {
+        const valueProblem = editAttributeValueProblem(params.name, params.value)
+        if (valueProblem !== null) throw new Error(valueProblem)
+        if (params.value.length > MAX_EDIT_ATTRIBUTE_VALUE_CHARS) {
+          throw new Error('value must be at most ' + String(MAX_EDIT_ATTRIBUTE_VALUE_CHARS) + ' characters')
+        }
+      }
+      let frameId = 0
+      if (params.frameId !== undefined) frameId = requireFrameId(params.frameId)
+      const args = remove
+        ? { selector: params.selector, name: params.name, remove: true }
+        : { selector: params.selector, name: params.name, value: params.value }
+      const raw = await runBoundEditInFrame(tabId, frameId, policy, pageApplyAttribute, args)
+      const shaped = shapeAttributeReply(raw, args)
+      return { tabId, frameId, ...shaped }
     }
     case 'page.html': {
       const tabId = requireTabId(params.tabId)
@@ -4501,11 +4753,26 @@ function requireExcelA1Address(value) {
     || firstColumn > lastColumn || firstRow > lastRow) {
     throw new Error('address is outside Excel limits or has its range bounds reversed')
   }
-  return { address: value, normalized: value.replace(/\$/gu, '').toUpperCase() }
+  const normalized = value.replace(/\$/gu, '').toUpperCase()
+  return {
+    address: value,
+    normalized,
+    // Excel's name box shows the active cell, which is the range's top-left.
+    anchor: normalized.includes(':') ? normalized.split(':')[0] : normalized,
+  }
 }
 
 function normalizeExcelAddress(value) {
   return typeof value === 'string' ? value.replace(/\$/gu, '').toUpperCase() : ''
+}
+
+/** Compare a requested cell value with the formula-bar readback. */
+function workbookEditReadbackMatches(requested, actual) {
+  const left = String(requested).trim()
+  const right = String(actual ?? '').trim()
+  if (left === right) return true
+  const numeric = /^[+-]?(?:\d+\.?\d*|\.\d+)$/u
+  return numeric.test(left) && numeric.test(right) && Number(left) === Number(right)
 }
 
 function sameExcelSheetName(left, right) {
@@ -4610,7 +4877,7 @@ function requireWorkbookNavigationFocused(state, expectedSheetName) {
     throw new Error('The active sheet changed during navigation; Enter was not pressed')
   }
   if (state.editing === true) throw workbookNavigationEditError(state)
-  if (state.documentFocused !== true || state.focused !== true) {
+  if (state.focused !== true) {
     throw new Error('The workbook name box lost focus during navigation; Enter was not pressed')
   }
 }
@@ -4634,8 +4901,8 @@ async function settleWorkbookNavigation(tabId, frameId, expectedSheetName, parse
         readError = 'The active sheet changed before the selection could be confirmed'
         break
       }
-      if (state.nameBoxReady === true && state.documentFocused === true && state.focused !== true
-        && normalizeExcelAddress(state.address) === parsedAddress.normalized) {
+      if (state.nameBoxReady === true && state.focused !== true
+        && normalizeExcelAddress(state.address) === parsedAddress.anchor) {
         const key = state.activeSheetName + '\u0000' + normalizeExcelAddress(state.address)
         stableSamples = key === previousKey ? stableSamples + 1 : 1
         previousKey = key
@@ -4645,7 +4912,11 @@ async function settleWorkbookNavigation(tabId, frameId, expectedSheetName, parse
             frameId,
             requested: { sheetName: expectedSheetName, address: parsedAddress.address },
             confirmed: true,
-            selection: { sheetName: state.activeSheetName, address: state.address },
+            selection: {
+              sheetName: state.activeSheetName,
+              address: state.address,
+              ...(parsedAddress.normalized.includes(':') ? { range: parsedAddress.normalized } : {}),
+            },
             confirmationSignal: 'stable-name-box-address-after-enter',
           }
         }
@@ -5127,6 +5398,46 @@ async function frameAccessUrl(tabId, frameId) {
 async function requireFrameAccess(tabId, frameId, policy) {
   if (policy === undefined || policy.mode === 'off') return
   requireDomainAccess(policy, await frameAccessUrl(tabId, frameId))
+}
+
+/**
+ * Run one self-contained edit in a frame's isolated world after the same
+ * document passed Site access. The per-edit token is written into the isolated
+ * world, the frame's documentId is re-read, and the page edit itself requires
+ * the token. A navigation before the edit replaces that world, so the guarded
+ * edit fails closed instead of changing a document the policy never checked.
+ */
+async function runBoundEditInFrame(tabId, frameId, policy, func, args) {
+  const frame = await chrome.webNavigation.getFrame({ tabId, frameId }).catch(() => undefined)
+  if (!isRecord(frame)) {
+    throw new Error('The frame access check could not read the selected frame; call dsh_browser_frames again and retry')
+  }
+  await requireFrameDocumentAccess(tabId, frame, policy)
+  const token = createFrameStamp()
+  let marked = false
+  try {
+    try {
+      marked = (await runInFrame(tabId, frameId, markEditDocumentPayload, [token])) === true
+    } catch {
+      marked = false
+    }
+    if (!marked) {
+      throw new Error('The edit could not run in the selected document; reload the page, list frames again, and retry')
+    }
+    const current = await chrome.webNavigation.getFrame({ tabId, frameId }).catch(() => undefined)
+    if (!isRecord(current) || current.documentId !== frame.documentId) {
+      throw new Error('The selected frame document changed before the edit ran; call dsh_browser_frames again and retry')
+    }
+    try {
+      return await runInFrame(tabId, frameId, func, [args, token])
+    } catch {
+      throw new Error('The edit could not run in the selected document; reload the page, list frames again, and retry')
+    }
+  } finally {
+    if (marked) {
+      try { await runInFrame(tabId, frameId, clearEditDocumentPayload, [token]) } catch {}
+    }
+  }
 }
 
 /** Shape one CDP Runtime.evaluate remote object the way the tools report it. */
@@ -8335,15 +8646,6 @@ function frameWorkbookNavigationPayload(action, expectedSheetName, expectedAddre
     // Sheets focuses its zero-width editor for grid keyboard shortcuts even outside cell edit mode.
     const idleSheetsGrid = googleSheets && active?.id === 'waffle-rich-text-editor'
       && active.offsetWidth === 0 && active.textContent.trim() === ''
-    const focusedEditor = active !== null && active !== nameBox && !idleSheetsGrid && (
-      active instanceof HTMLTextAreaElement
-      || (active instanceof HTMLInputElement && active.type !== 'hidden'
-        && active.type !== 'button' && active.type !== 'checkbox' && active.type !== 'radio'
-        && active.disabled !== true && active.readOnly !== true && active.getClientRects().length > 0)
-      || active.isContentEditable === true
-      || active.getAttribute?.('role') === 'textbox'
-      || formulaEditorFocused
-    )
     const isVisible = element => {
       if (element === null || !element.isConnected || element.getClientRects().length === 0) return false
       const style = getComputedStyle(element)
@@ -8352,9 +8654,44 @@ function frameWorkbookNavigationPayload(action, expectedSheetName, expectedAddre
     const describeButton = selector => {
       const button = document.querySelector(selector)
       if (button === null) return null
-      return { visible: isVisible(button), enabled: !button.matches(':disabled, [aria-disabled="true"]') }
+      return {
+        visible: isVisible(button),
+        enabled: !button.matches(':disabled, [aria-disabled="true"]')
+          && !button.classList.contains('button-disabled'),
+      }
     }
-    const focusedControl = focusedEditor ? {
+    const editButtons = {
+      ok: describeButton('#m_excelWebRenderer_ewaCtl_okboxButton'),
+      cancel: describeButton('#m_excelWebRenderer_ewaCtl_cancelboxButton'),
+    }
+    const editModeActive = [editButtons.ok, editButtons.cancel]
+      .some(button => button !== null && button.enabled === true)
+    // Excel focuses this offscreen contenteditable as its keyboard sink even
+    // when no cell is being edited. It is not an edit guard unless the OK or
+    // Cancel edit controls are active.
+    const idleGridKeyboard = active?.id === 'gridKeyboardContentEditable_textElement'
+      && editModeActive !== true
+    const genericFocusedEditor = active !== null && active !== nameBox && !idleSheetsGrid && (
+      active instanceof HTMLTextAreaElement
+      || (active instanceof HTMLInputElement && active.type !== 'hidden'
+        && active.type !== 'button' && active.type !== 'checkbox' && active.type !== 'radio'
+        && active.disabled !== true && active.readOnly !== true && active.getClientRects().length > 0)
+      || active.isContentEditable === true
+      || active.getAttribute?.('role') === 'textbox'
+      || formulaEditorFocused
+    )
+    // In Excel, ribbon inputs such as the number-format box are ordinary
+    // editable controls, not cell edits. Only the formula bar and the grid
+    // editor (or active OK/Cancel edit controls) represent a cell edit.
+    const excelCellEditor = active !== null && active !== nameBox && !idleGridKeyboard && (
+      formulaEditorFocused
+      || active.id === 'gridKeyboardContentEditable_textElement'
+      || (active.isContentEditable === true
+        && active.closest?.('.ewr-grdcontarea-grid, .ewr-sheettable') !== null)
+    )
+    const focusedEditor = googleSheets ? genericFocusedEditor : excelCellEditor
+    const editing = focusedEditor === true || editModeActive === true
+    const focusedControl = editing && active !== null ? {
       tag: active.localName,
       id: /^[A-Za-z_][A-Za-z0-9_:.-]{0,95}$/u.test(active.id) ? active.id : null,
       visible: isVisible(active),
@@ -8375,20 +8712,34 @@ function frameWorkbookNavigationPayload(action, expectedSheetName, expectedAddre
         && nameBox.disabled !== true && nameBox.readOnly !== true
         && nameBox.getAttribute('aria-disabled') !== 'true',
       documentFocused,
-      focused: documentFocused && nameBox !== null && active === nameBox,
-      editing: focusedEditor === true,
-      editGuard: focusedEditor ? (formulaEditorFocused ? 'formula-bar-focus' : 'editable-control-focus') : null,
+      focused: nameBox !== null && active === nameBox,
+      editing,
+      editGuard: editing ? (formulaEditorFocused ? 'formula-bar-focus' : 'editable-control-focus') : null,
       focusedControl,
-      editButtons: {
-        ok: describeButton('#m_excelWebRenderer_ewaCtl_okboxButton'),
-        cancel: describeButton('#m_excelWebRenderer_ewaCtl_cancelboxButton'),
-      },
+      editButtons,
+      formulaFocused: formulaEditorFocused,
+      formulaText: formulaEditor === null ? null : formulaEditor.textContent,
     }
   }
 
   let state = readState()
-  if (action !== 'focus' && action !== 'locate') return state
+  if (!['focus', 'locate', 'formula', 'clear-formula', 'blur'].includes(action)) return state
   if (state.recognized !== true) return { ...state, error: 'No workbook was found in this frame' }
+  if (action === 'blur') {
+    const nameBox = document.querySelector(nameBoxSelector)
+    if (nameBox instanceof HTMLInputElement) nameBox.blur()
+    return readState()
+  }
+  if (action === 'clear-formula') {
+    const editor = document.querySelector('#formulaBarTextDivId_textElement')
+    if (!(editor instanceof HTMLElement) || !editor.isConnected || !editor.isContentEditable) {
+      return { ...state, error: 'The Excel formula bar is unavailable' }
+    }
+    editor.focus()
+    document.execCommand('selectAll', false, null)
+    document.execCommand('delete', false, null)
+    return readState()
+  }
   if (state.editing === true) {
     return { ...state, error: 'Workbook navigation stopped because focus is in an editable control (' + state.editGuard + ')' }
   }
@@ -8401,6 +8752,24 @@ function frameWorkbookNavigationPayload(action, expectedSheetName, expectedAddre
   }
   if (state.address !== expectedAddress) {
     return { ...state, error: 'The workbook selection changed before the name box was focused' }
+  }
+  if (action === 'formula') {
+    const editor = document.querySelector('#formulaBarTextDivId_textElement')
+    if (!(editor instanceof HTMLElement) || !editor.isConnected || !editor.isContentEditable) {
+      return { ...state, error: 'The Excel formula bar is unavailable' }
+    }
+    editor.focus()
+    // Replace the cell's existing content instead of appending to it. The
+    // Quill editor ignores Input.insertText, and Range selection alone can be
+    // collapsed by Excel before the first key event. execCommand('delete')
+    // updates the edit buffer and leaves the caret in the empty editor.
+    document.execCommand('selectAll', false, null)
+    document.execCommand('delete', false, null)
+    state = readState()
+    if (state.formulaFocused !== true) {
+      return { ...state, error: 'The Excel formula bar did not retain focus' }
+    }
+    return state
   }
   const nameBox = document.querySelector(nameBoxSelector)
   if (!(nameBox instanceof HTMLInputElement) || !nameBox.isConnected) {

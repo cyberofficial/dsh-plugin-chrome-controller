@@ -519,6 +519,110 @@ describe('resolveFrameExecution', () => {
   })
 })
 
+describe('runBoundEditInFrame', () => {
+  function loadBinder({ frames, markResult = true, markThrows = false, deny = false, editThrows = false }) {
+    const body = [extractFunction('runBoundEditInFrame'), 'return runBoundEditInFrame'].join('\n')
+    const calls = { marks: 0, clears: 0, clearArgs: [], edits: [], access: [] }
+    const markEditDocumentPayload = token => {
+      calls.marks++
+      if (markThrows) throw new Error('Cannot access contents of the page')
+      return markResult
+    }
+    const clearEditDocumentPayload = (...args) => {
+      calls.clears++
+      calls.clearArgs.push(args)
+      return true
+    }
+    const runInFrame = async (tabId, frameId, func, args) => {
+      if (func === markEditDocumentPayload) return markEditDocumentPayload(...args)
+      if (func === clearEditDocumentPayload) return clearEditDocumentPayload(...args)
+      calls.edits.push({ tabId, frameId, args })
+      if (editThrows) throw new Error('Cannot access contents of the page')
+      return { ok: true, args }
+    }
+    const run = compile(
+      ['chrome', 'runInFrame', 'requireFrameDocumentAccess', 'createFrameStamp', 'isRecord',
+        'markEditDocumentPayload', 'clearEditDocumentPayload', body],
+    )(
+      { webNavigation: { getFrame: async () => frames.shift() } },
+      runInFrame,
+      async (tabId, frame, policy) => {
+        calls.access.push({ tabId, documentId: frame.documentId, policy })
+        if (deny) throw new Error('Blocked by the browser domain filter')
+      },
+      () => 'token-1',
+      isRecord,
+      markEditDocumentPayload,
+      clearEditDocumentPayload,
+    )
+    return { run, calls }
+  }
+
+  it('bounds the edit to the checked document and removes the token afterwards', async () => {
+    const policy = { mode: 'blacklist' }
+    const { run, calls } = loadBinder({
+      frames: [
+        { documentId: 'doc-1', url: 'https://embed.test/app' },
+        { documentId: 'doc-1', url: 'https://embed.test/app' },
+      ],
+    })
+    const args = { selector: '#x', target: 'inline', declarations: [{ name: 'color', value: 'red' }] }
+    assert.deepEqual(await run(7, 3, policy, 'edit-fn', args), { ok: true, args: [args, 'token-1'] })
+    assert.deepEqual(calls.access, [{ tabId: 7, documentId: 'doc-1', policy }])
+    assert.equal(calls.marks, 1)
+    assert.equal(calls.clears, 1)
+    assert.deepEqual(calls.clearArgs, [['token-1']])
+    assert.deepEqual(calls.edits, [{ tabId: 7, frameId: 3, args: [args, 'token-1'] }])
+  })
+
+  it('refuses before writing a token when the effective origin is denied or the frame is gone', async () => {
+    const denied = loadBinder({
+      frames: [{ documentId: 'doc-1', url: 'https://denied.test/app' }],
+      deny: true,
+    })
+    await assert.rejects(denied.run(7, 3, { mode: 'whitelist' }, 'edit-fn', {}), /Blocked by the browser domain filter/u)
+    assert.deepEqual({ marks: denied.calls.marks, clears: denied.calls.clears, edits: denied.calls.edits.length },
+      { marks: 0, clears: 0, edits: 0 })
+    const missing = loadBinder({ frames: [undefined] })
+    await assert.rejects(missing.run(7, 3, { mode: 'whitelist' }, 'edit-fn', {}), /could not read the selected frame/u)
+    assert.deepEqual({ marks: missing.calls.marks, clears: missing.calls.clears, edits: missing.calls.edits.length },
+      { marks: 0, clears: 0, edits: 0 })
+  })
+
+  it('fails closed and clears the token when the frame navigated or injection failed', async () => {
+    const navigated = loadBinder({
+      frames: [
+        { documentId: 'doc-1', url: 'https://embed.test/one' },
+        { documentId: 'doc-2', url: 'https://embed.test/two' },
+      ],
+    })
+    await assert.rejects(navigated.run(7, 3, { mode: 'off' }, 'edit-fn', {}), /document changed before the edit ran/u)
+    assert.deepEqual({ marks: navigated.calls.marks, clears: navigated.calls.clears, edits: navigated.calls.edits.length },
+      { marks: 1, clears: 1, edits: 0 })
+
+    const noMark = loadBinder({ frames: [{ documentId: 'doc-1', url: 'https://embed.test/app' }], markResult: false })
+    await assert.rejects(noMark.run(7, 3, { mode: 'off' }, 'edit-fn', {}), /could not run in the selected document/u)
+    assert.equal(noMark.calls.clears, 0)
+    assert.equal(noMark.calls.edits.length, 0)
+
+    const markThrows = loadBinder({ frames: [{ documentId: 'doc-1', url: 'https://embed.test/app' }], markThrows: true })
+    await assert.rejects(markThrows.run(7, 3, { mode: 'off' }, 'edit-fn', {}), /could not run in the selected document/u)
+    assert.equal(markThrows.calls.clears, 0)
+    assert.equal(markThrows.calls.edits.length, 0)
+
+    const editThrows = loadBinder({
+      frames: [
+        { documentId: 'doc-1', url: 'https://embed.test/app' },
+        { documentId: 'doc-1', url: 'https://embed.test/app' },
+      ],
+      editThrows: true,
+    })
+    await assert.rejects(editThrows.run(7, 3, { mode: 'off' }, 'edit-fn', {}), /could not run in the selected document/u)
+    assert.deepEqual({ marks: editThrows.calls.marks, clears: editThrows.calls.clears, edits: editThrows.calls.edits.length },
+      { marks: 1, clears: 1, edits: 1 })
+  })
+})
+
 describe('frame access URL', () => {
   function loadAccess({ frames, tabUrl = 'https://tab.test/page', tabMissing = false } = {}) {
     const checked = []

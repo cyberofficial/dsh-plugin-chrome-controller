@@ -183,23 +183,56 @@ function sanitizeString(text, counts) {
   return maskTokens(result, counts)
 }
 
+// Exact MIME types safe to retain in an elided marker. Anything else —
+// including valid-looking but page-controlled type/subtype strings — is
+// dropped entirely so the marker never carries attacker text.
+const SAFE_DATA_URL_TYPES = new Set([
+  'application/pdf',
+  'application/json',
+  'application/octet-stream',
+  'application/zip',
+  'application/gzip',
+  'application/xml',
+  'application/javascript',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'text/plain',
+  'text/csv',
+  'text/html',
+  'text/css',
+  'text/xml',
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+  'image/svg+xml',
+  'audio/mpeg',
+  'audio/wav',
+  'video/mp4',
+  'video/webm',
+])
+
 /**
- * Compact placeholder for a data: URL: the MIME type and the length survive,
- * the bytes never do. Shared by evaluation results, snapshots, and network
- * capture. The page controls the MIME label, so it is cut at
- * MAX_DATA_URL_MIME_CHARS to keep the placeholder short.
+ * Compact placeholder for a data: URL. A small allowlist of common MIME types
+ * and the payload length survive; everything else — the payload, page-controlled
+ * parameters, and unrecognized type/subtype text — is dropped.
+ * Shared by evaluation results, snapshots, network capture, and inspection.
  */
 export function elideDataUrl(dataUrl) {
   const text = String(dataUrl)
-  const metadata = /^data:([^,]*),/iu.exec(text)?.[1] ?? ''
+  const prefix = text.slice(0, MAX_DATA_URL_MIME_CHARS + 64)
+  const comma = prefix.indexOf(',')
+  const metadata = comma >= 0 ? prefix.slice(5, comma) : prefix.slice(5)
+  const typePart = metadata.split(';')[0].trim().toLowerCase()
   const isBase64 = /(?:^|;)base64(?:;|$)/iu.test(metadata)
-  const label = /^([^;]+)/u.exec(metadata)?.[1]?.trim()
-    || (isBase64 ? 'application/octet-stream' : 'data')
-  const mime = label.length > MAX_DATA_URL_MIME_CHARS ? label.slice(0, MAX_DATA_URL_MIME_CHARS) + '…' : label
-  return 'data:' + mime + (isBase64 ? ';base64,' : ',') + '…[' + String(text.length) + ' chars elided]'
+  const safeType = SAFE_DATA_URL_TYPES.has(typePart)
+    ? typePart
+    : (typePart === '' && isBase64 ? 'application/octet-stream' : '')
+  return 'data:' + safeType + (isBase64 ? ';base64' : '') + ',…[' + String(text.length) + ' chars elided]'
 }
 
-// Longest MIME label an elided data: URL keeps. Real MIME types are far shorter.
+// Bound for the metadata prefix scanned when eliding a data: URL.
 export const MAX_DATA_URL_MIME_CHARS = 100
 
 // Longest link URL a snapshot returns. Matches the href cap dsh_browser_find
@@ -251,6 +284,17 @@ export function boundSnapshotLinks(payload) {
         : link)),
     } : {}),
   }
+}
+
+/**
+ * Sanitize one page-authored string for element inspection. The caller decides
+ * how to truncate and flag the result; this reuses the same data-URL, base64,
+ * query-key, and token rules as dsh_browser_evaluate.
+ */
+export function sanitizeInspectionText(value) {
+  const counts = { elided: 0, redacted: 0 }
+  const text = sanitizeString(String(value), counts)
+  return { text, masked: counts.redacted > 0, elided: counts.elided > 0 }
 }
 
 function maskTokens(text, counts) {

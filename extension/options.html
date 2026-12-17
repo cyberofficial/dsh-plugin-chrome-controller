@@ -22,6 +22,7 @@
           <button id="tab-domain-filter" type="button" role="tab" aria-selected="false" aria-controls="domain-filter" tabindex="-1">Site access</button>
           <button id="tab-clipboard" type="button" role="tab" aria-selected="false" aria-controls="clipboard" tabindex="-1">Clipboard</button>
           <button id="tab-downloads" type="button" role="tab" aria-selected="false" aria-controls="downloads" tabindex="-1">Downloads</button>
+          <button id="tab-devtools" type="button" role="tab" aria-selected="false" aria-controls="devtools" tabindex="-1">Developer tools</button>
           <button id="tab-notes" type="button" role="tab" aria-selected="false" aria-controls="notes" tabindex="-1">Note Mode</button>
           <button id="tab-interaction" type="button" role="tab" aria-selected="false" aria-controls="interaction" tabindex="-1">Interaction timing</button>
         </div>
@@ -119,6 +120,21 @@
               <div class="actions">
                 <button type="submit" class="primary">Save download setting</button>
                 <p id="downloads-status" class="status" role="status" aria-live="polite"></p>
+              </div>
+            </form>
+          </section>
+
+          <section class="panel" id="devtools" role="tabpanel" aria-labelledby="tab-devtools" tabindex="0" hidden>
+            <h2>Element inspection and editing</h2>
+            <p class="panel-intro">Allow <code>dsh_browser_inspect</code> to read the selected element's box, computed styles, inline style, matched stylesheet rules, and attributes in the main document. Inspection is read-only and never changes the page. A separate toggle allows <code>dsh_browser_style</code> to change inline styles or a matched stylesheet rule and <code>dsh_browser_set_attribute</code> to set or remove attributes, in the main document and in any frame selected with <code>frameId</code>. Edits are visible to the page's user: an inline edit reverts on reload, while a rule edit mutates the page's stylesheet and lasts until that sheet is replaced or the page reloads. Both settings are off by default.</p>
+            <form id="devtools-form" novalidate>
+              <div class="checks">
+                <label class="check"><input id="allow-devtools-inspect" type="checkbox"> Allow DevTools-style element inspection</label>
+                <label class="check"><input id="allow-devtools-edit" type="checkbox"> Allow DevTools-style element editing (styles and attributes)</label>
+              </div>
+              <div class="actions">
+                <button type="submit" class="primary">Save developer tools settings</button>
+                <p id="devtools-status" class="status" role="status" aria-live="polite"></p>
               </div>
             </form>
           </section>
