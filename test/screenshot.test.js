@@ -47,8 +47,8 @@ describe('screenshotScaleNote', () => {
 })
 
 // The service worker registers Chrome listeners at load, so it cannot be
-// imported here. The viewport reader is self-contained, so its source can be
-// evaluated with stubbed CDP helpers.
+// imported here. Load the production functions with their Chrome-facing
+// dependencies supplied by the tests.
 const source = await readFile(new URL('../extension/background.js', import.meta.url), 'utf8')
 const FUNCTION_END = '\\([\\s\\S]*?\\r?\\n\\}\\r?\\n'
 
@@ -76,12 +76,26 @@ function loadViewportReader(debuggerCommand, text = source) {
   return new Function('debuggerCommand', 'isRecord', body)(debuggerCommand, isRecord)
 }
 
-describe('extension readScreenshotViewport', () => {
+function loadScreenshotDispatch(debuggerCommand) {
+  const body = [
+    extractFunction('requireTabId'),
+    extractFunction('dispatchBrowserOperation'),
+    'return dispatchBrowserOperation',
+  ].join('\n')
+  return new Function('withDebugger', 'debuggerCommand', 'readScreenshotViewport', 'sendOverlayControl',
+    'debuggerTargetsNeedingFreshCoordinates', body)(
+    (tabId, operation) => operation({ tabId }), debuggerCommand, loadViewportReader(debuggerCommand),
+    async () => {}, new WeakSet(),
+  )
+}
+
+describe('extension screenshot viewport', () => {
   /** A fake CDP session: one main frame whose loaderId changes on navigation. */
   function fakeCdp({ evaluate, createWorld } = {}) {
     const state = { loaderId: 'doc-1', nextContext: 40, calls: [] }
     state.command = async (_target, method, params) => {
       state.calls.push({ method, params })
+      if (method === 'Page.captureScreenshot') return { data: 'cG5n' }
       if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main', loaderId: state.loaderId } } }
       if (method === 'Page.createIsolatedWorld') {
         if (createWorld !== undefined) return createWorld()
@@ -104,6 +118,24 @@ describe('extension readScreenshotViewport', () => {
     assert.deepEqual(await readViewport({ tabId: 7 }), { width: 2130, height: 1263, devicePixelRatio: 1.25 })
     assert.deepEqual(cdp.calls.find(call => call.method === 'Page.createIsolatedWorld').params, { frameId: 'main', worldName: 'dsh-browser-screenshot' })
     assert.equal(cdp.calls.find(call => call.method === 'Runtime.evaluate').params.contextId, 41)
+  })
+
+  it('includes the viewport read from the isolated world in the screenshot reply', async () => {
+    const viewport = { width: 960, height: 540, devicePixelRatio: 2 }
+    const cdp = fakeCdp({ evaluate: () => ({ result: { value: viewport } }) })
+    const dispatch = loadScreenshotDispatch(cdp.command)
+    const reply = await dispatch('page.screenshot', { tabId: 7 })
+    assert.deepEqual(reply, {
+      tabId: 7, data: 'cG5n', mimeType: 'image/png', viewport,
+    })
+    assert.equal(cdp.calls.find(call => call.method === 'Runtime.evaluate').params.contextId, 41)
+  })
+
+  it('omits the viewport property when the read is unavailable and still returns the screenshot', async () => {
+    const cdp = fakeCdp({ evaluate: () => ({ result: { value: null } }) })
+    const dispatch = loadScreenshotDispatch(cdp.command)
+    const reply = await dispatch('page.screenshot', { tabId: 7 })
+    assert.deepEqual(reply, { tabId: 7, data: 'cG5n', mimeType: 'image/png' })
   })
 
   it('reuses one isolated world per document and creates a new one after navigation', async () => {
