@@ -104,6 +104,12 @@ const MAX_WORKBOOK_RESULT_CHARS = 1_000_000
 const MAX_WORKBOOK_EDIT_VALUE_CHARS = 32_767
 const EXCEL_NAVIGATION_POLL_MS = 100
 const EXCEL_NAVIGATION_SETTLE_TIMEOUT_MS = 1_500
+// A retained-focus commit must be seen on consecutive samples so a merely
+// typed, unsubmitted address is never accepted as a committed selection.
+const EXCEL_FOCUS_RETAINED_COMMIT_SAMPLES = 2
+// Pause after the edit-layer retry blurs a leftover focused Name Box before
+// re-dispatching the full selection flow.
+const EXCEL_BLUR_RECOVERY_DELAY_MS = 150
 const MAX_FIND_QUERY_CHARS = 2_000
 const MAX_FIND_RESULTS = 50
 const MAX_FIND_TEXT_CHARS = 300
@@ -3094,6 +3100,13 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
           throw new Error('The workbook name box does not contain the requested address; Enter was not pressed')
         }
         await pressKey(target, KEYS.Enter)
+        // settleWorkbookNavigation recognizes the retained-focus committed state
+        // itself (name-box-focused-commit). A lost Enter or stuck box times out
+        // unconfirmed with focusRetained/recoverable diagnostics; the edit layer's
+        // selectWorkbookCellWithRetry does the single bounded blur + full
+        // re-dispatch, and direct callers get a clean pre-flight blur on retry.
+        // We never blur-confirm on weak post-blur text: persisted typed text is
+        // not proof the grid selection actually moved.
         return settleWorkbookNavigation(tabId, frameId, expectedSheetName, parsedAddress, signal)
       })
     }
@@ -3163,12 +3176,8 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         if (!cleared) throw new Error('The current workbook edit could not be discarded')
       }
 
-      const navigation = await dispatchBrowserOperation('page.workbookNavigate', {
-        tabId,
-        frameId,
-        address: parsedAddress.normalized,
-        sheetName: expectedSheetName,
-      }, signal, policy)
+      const navigation = await selectWorkbookCellWithRetry(
+        tabId, frameId, parsedAddress.normalized, expectedSheetName, signal, policy)
       if (!isRecord(navigation) || navigation.confirmed !== true) {
         throw new Error('Workbook edit could not select ' + parsedAddress.normalized + ': '
           + String(navigation?.reason ?? 'the selection was not confirmed'))
@@ -3202,6 +3211,7 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         await delay(350, signal ?? new AbortController().signal)
 
         let readback = null
+        let readbackReason = null
         let readbackNavigation = null
         for (let attempt = 0; attempt < 2 && readback === null; attempt++) {
           if (attempt > 0) await delay(250, signal ?? new AbortController().signal)
@@ -3216,18 +3226,43 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
             readbackNavigation = null
           }
           if (readbackNavigation?.confirmed === true) {
-            const after = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['inspect'], 'MAIN')
-            if (isRecord(after)) {
-              readback = {
-                address: after.address ?? null,
-                sheetName: after.activeSheetName ?? null,
-                text: after.formulaText ?? null,
-                editing: after.editing === true,
-              }
+            let after = null
+            try {
+              after = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['inspect'], 'MAIN')
+            } catch {
+              // A transient frame/CDP read must not escape the committed edit;
+              // leave readback null so the loop/fallback reports a reason.
+              after = null
+            }
+            // One strict predicate for the primary read and the fallback: never
+            // read an active edit buffer, a wrong/next cell, or a null editor.
+            const evaluated = evaluateWorkbookReadback(after, expectedSheetName, parsedAddress.anchor, false)
+            if (evaluated.readback !== null) {
+              readback = evaluated.readback
+            } else {
+              readbackReason = evaluated.readbackReason
             }
           }
         }
-        return {
+        if (readback === null) {
+          // Both readback navigations were unconfirmed (or their inspect failed).
+          // One direct inspect can still recover the committed value from the
+          // formula bar when Name Box focus was retained (issue #51).
+          let fallbackState = null
+          try {
+            fallbackState = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['inspect'], 'MAIN')
+          } catch {
+            fallbackState = null
+          }
+          const fallback = evaluateWorkbookReadback(
+            fallbackState, expectedSheetName, parsedAddress.anchor, true)
+          if (fallback.readback !== null) {
+            readback = fallback.readback
+          } else {
+            readbackReason = fallback.readbackReason ?? readbackReason
+          }
+        }
+        const editResult = {
           tabId,
           frameId,
           address: parsedAddress.normalized,
@@ -3237,6 +3272,10 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
           readback,
           selection: navigation.selection,
         }
+        if (readback === null) {
+          editResult.readbackReason = readbackReason ?? 'selection-unconfirmed'
+        }
+        return editResult
       })
     }
     case 'page.workbookValues': {
@@ -4768,8 +4807,11 @@ function normalizeExcelAddress(value) {
 
 /** Compare a requested cell value with the formula-bar readback. */
 function workbookEditReadbackMatches(requested, actual) {
+  // A missing readback (null/undefined) can never verify, even for a clear:
+  // String(null ?? '') would otherwise coerce to '' and match an empty request.
+  if (actual === null || actual === undefined) return false
   const left = String(requested).trim()
-  const right = String(actual ?? '').trim()
+  const right = String(actual).trim()
   if (left === right) return true
   const numeric = /^[+-]?(?:\d+\.?\d*|\.\d+)$/u
   return numeric.test(left) && numeric.test(right) && Number(left) === Number(right)
@@ -4882,64 +4924,266 @@ function requireWorkbookNavigationFocused(state, expectedSheetName) {
   }
 }
 
+function excelWorkbookStateDiagnostics(state) {
+  if (!isRecord(state)) return null
+  return {
+    focused: state.focused === true,
+    nameBoxReady: state.nameBoxReady === true,
+    address: typeof state.address === 'string' ? state.address : null,
+    activeElementId: typeof state.activeElementId === 'string' ? state.activeElementId : null,
+    activeElementTag: typeof state.activeElementTag === 'string' ? state.activeElementTag : null,
+    ariaExpanded: typeof state.ariaExpanded === 'string' ? state.ariaExpanded : null,
+    sheetName: typeof state.activeSheetName === 'string' ? state.activeSheetName : null,
+    editing: state.editing === true,
+    selectionStart: Number.isInteger(state.selectionStart) ? state.selectionStart : null,
+    selectionEnd: Number.isInteger(state.selectionEnd) ? state.selectionEnd : null,
+  }
+}
+
+function excelWorkbookDiagnosticsSummary(diagnostics) {
+  if (!isRecord(diagnostics)) return 'no workbook state'
+  return [
+    'focused=' + String(diagnostics.focused === true),
+    'ready=' + String(diagnostics.nameBoxReady === true),
+    'address=' + JSON.stringify(diagnostics.address ?? null),
+    'activeElementId=' + JSON.stringify(diagnostics.activeElementId ?? null),
+    'aria-expanded=' + JSON.stringify(diagnostics.ariaExpanded ?? null),
+    'sheet=' + JSON.stringify(diagnostics.sheetName ?? null),
+  ].join(', ')
+}
+
+/**
+ * The Name Box is a Fluent UI combobox. After Excel processes the Go To it can
+ * leave DOM focus in the field with the committed address fully selected and
+ * the popup collapsed. That is a committed selection even though focused is
+ * true. A merely typed, unsubmitted address has the caret at its end and/or the
+ * popup still open, so it does not match.
+ */
+function excelFocusedNameBoxCommitted(state, anchor) {
+  if (!isRecord(state)) return false
+  if (state.nameBoxReady !== true || state.focused !== true || state.editing === true) return false
+  if (normalizeExcelAddress(state.address) !== anchor) return false
+  const valueLength = String(state.address ?? '').length
+  const fullySelected = state.selectionRangeAvailable === true
+    && state.selectionStart === 0
+    && state.selectionEnd === valueLength
+  const collapsed = state.ariaExpanded === 'false' || state.ariaExpanded === false
+  return fullySelected && collapsed
+}
+
+/** Ready Name Box focused on the requested anchor: the focus-retained failure. */
+function excelNameBoxFocusRetained(state, anchor, expectedSheetName) {
+  if (!isRecord(state) || state.recognized !== true) return false
+  if (state.nameBoxReady !== true || state.focused !== true || state.editing === true) return false
+  if (!sameExcelSheetName(state.activeSheetName, expectedSheetName)) return false
+  return normalizeExcelAddress(state.address) === anchor
+}
+
+function workbookSelectionConfirmedResult(tabId, frameId, expectedSheetName, parsedAddress, state, confirmationSignal) {
+  return {
+    tabId,
+    frameId,
+    requested: { sheetName: expectedSheetName, address: parsedAddress.address },
+    confirmed: true,
+    selection: {
+      sheetName: state.activeSheetName,
+      address: state.address,
+      ...(parsedAddress.normalized.includes(':') ? { range: parsedAddress.normalized } : {}),
+    },
+    confirmationSignal,
+  }
+}
+
+/** Decide whether an unconfirmed navigation is worth one bounded blur + retry. */
+function isWorkbookSelectionRecoverable(result, address) {
+  if (!isRecord(result) || result.confirmed === true) return false
+  if (result.recoverable === true || result.focusRetained === true) return true
+  const diagnostics = isRecord(result.diagnostics) ? result.diagnostics : null
+  if (diagnostics === null || diagnostics.focused !== true) return false
+  const shownAddress = diagnostics.address
+    ?? (isRecord(result.selection) ? result.selection.address : null)
+  // A range navigation reports its top-left anchor in the Name Box, so compare
+  // against the requested anchor rather than the full "A5:C5" rectangle.
+  const requestedAnchor = normalizeExcelAddress(address).split(':')[0]
+  return normalizeExcelAddress(shownAddress) === requestedAnchor
+}
+
+/**
+ * Strict, shared readback trust predicate for BOTH the post-confirm read and the
+ * post-loop fallback. formulaText belongs to the active cell, so it is paired
+ * with the Name Box anchor only when the sheet/address/ready/edit guards pass and
+ * the retained Name Box committed signal (focused case) or a normal unfocused
+ * committed grid read (primary confirmed-nav path) proves the Go To reached the
+ * anchor; the post-loop fallback accepts retained Name Box focus only. An active
+ * edit buffer, a null editor read, a wrong/next cell, or a stale box yields an
+ * explicit readbackReason and no readback. The caller computes verified with
+ * workbookEditReadbackMatches against readback.text.
+ */
+function evaluateWorkbookReadback(state, expectedSheetName, anchor, retainedOnly) {
+  const unavailable = readbackReason => ({ readback: null, readbackReason })
+  if (!isRecord(state) || state.recognized !== true) return unavailable('frame-unavailable')
+  if (state.nameBoxReady !== true) return unavailable('selection-unconfirmed')
+  if (!sameExcelSheetName(state.activeSheetName, expectedSheetName)) return unavailable('sheet-changed')
+  if (normalizeExcelAddress(state.address) !== anchor) return unavailable('selection-unconfirmed')
+  // Focus in the formula/grid editor after the write Enter means the edit is
+  // still open: formulaText is the uncommitted buffer, not the target cell.
+  if (state.editing === true) return unavailable('edit-active')
+  // formulaText must be a real read: null/undefined means the editor was
+  // unavailable, not an empty committed cell (an empty cell reads as '').
+  if (typeof state.formulaText !== 'string') return unavailable('readback-unavailable')
+  // Live focus/transition trust (no stale saved selection snapshot):
+  //  - Name Box still focused: only the strong committed Go To signal is trusted.
+  //  - Focus back in the grid on the primary confirmed-nav read: normal commit.
+  //  - Focus back in the grid on the post-loop FALLBACK (readback nav unconfirmed):
+  //    the lost-Enter -> external-blur persisted-text state is indistinguishable
+  //    from a committed grid selection, so do not trust formulaText. Issue #51's
+  //    fallback is specifically retained Name Box focus, handled by the first case.
+  const committedSignal = excelFocusedNameBoxCommitted(state, anchor)
+  if (state.focused === true) {
+    if (committedSignal !== true) return unavailable('selection-unconfirmed')
+  } else if (retainedOnly === true) {
+    return unavailable('selection-unconfirmed')
+  }
+  return {
+    readback: {
+      address: state.address ?? null,
+      sheetName: state.activeSheetName ?? null,
+      text: state.formulaText,
+      editing: false,
+    },
+    readbackReason: null,
+  }
+}
+
+/**
+ * Select through page.workbookNavigate with one bounded recovery for the
+ * focus-retained Name Box state (issue #51). settleWorkbookNavigation confirms
+ * the strong retained-commit signal itself and otherwise times out recoverable;
+ * this helper blurs a leftover focused box as cleanup and re-dispatches the full
+ * selection flow exactly once. Blur is cleanup, never confirmation; no cell
+ * value is typed until the re-dispatched selection is confirmed.
+ */
+async function selectWorkbookCellWithRetry(tabId, frameId, address, sheetName, signal, policy) {
+  const navigateParams = { tabId, frameId, address, sheetName }
+  let navigation = await dispatchBrowserOperation('page.workbookNavigate', navigateParams, signal, policy)
+  if (isWorkbookSelectionRecoverable(navigation, address)) {
+    try {
+      // The frame blur action clears Name Box focus unconditionally; sheet and
+      // address are the uniform payload signature that the blur branch ignores.
+      await runInFrame(tabId, frameId, frameWorkbookNavigationPayload,
+        ['blur', sheetName, address], 'MAIN')
+    } catch {
+      // Best effort; the re-dispatched navigation runs its own pre-flight blur.
+    }
+    await delay(EXCEL_BLUR_RECOVERY_DELAY_MS, signal ?? new AbortController().signal)
+    navigation = await dispatchBrowserOperation('page.workbookNavigate', navigateParams, signal, policy)
+  }
+  return navigation
+}
+
 async function settleWorkbookNavigation(tabId, frameId, expectedSheetName, parsedAddress, signal) {
   const deadline = Date.now() + EXCEL_NAVIGATION_SETTLE_TIMEOUT_MS
+  const pollSignal = signal ?? new AbortController().signal
   let previousKey
   let stableSamples = 0
+  let commitSamples = 0
+  let uncommittedEditSeen = false
+  let committedSignalSeen = false
   let lastState
   let readError
   while (Date.now() < deadline) {
     signal?.throwIfAborted()
+    let state
     try {
-      const state = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['inspect'], 'MAIN')
-      if (!isRecord(state) || state.recognized !== true) {
-        readError = 'The Excel workbook frame stopped responding after Enter'
-        break
-      }
-      lastState = state
-      if (!sameExcelSheetName(state.activeSheetName, expectedSheetName)) {
-        readError = 'The active sheet changed before the selection could be confirmed'
-        break
-      }
-      if (state.nameBoxReady === true && state.focused !== true
-        && normalizeExcelAddress(state.address) === parsedAddress.anchor) {
-        const key = state.activeSheetName + '\u0000' + normalizeExcelAddress(state.address)
-        stableSamples = key === previousKey ? stableSamples + 1 : 1
-        previousKey = key
-        if (stableSamples >= 3) {
-          return {
-            tabId,
-            frameId,
-            requested: { sheetName: expectedSheetName, address: parsedAddress.address },
-            confirmed: true,
-            selection: {
-              sheetName: state.activeSheetName,
-              address: state.address,
-              ...(parsedAddress.normalized.includes(':') ? { range: parsedAddress.normalized } : {}),
-            },
-            confirmationSignal: 'stable-name-box-address-after-enter',
-          }
-        }
-      } else {
-        stableSamples = 0
-        previousKey = undefined
-      }
+      state = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['inspect'], 'MAIN')
     } catch {
       readError = 'The workbook selection could not be re-read after Enter'
       break
     }
-    await delay(EXCEL_NAVIGATION_POLL_MS, signal ?? new AbortController().signal)
+    if (!isRecord(state) || state.recognized !== true) {
+      readError = 'The Excel workbook frame stopped responding after Enter'
+      break
+    }
+    lastState = state
+    if (!sameExcelSheetName(state.activeSheetName, expectedSheetName)) {
+      readError = 'The active sheet changed before the selection could be confirmed'
+      break
+    }
+
+    const addressMatches = state.nameBoxReady === true
+      && normalizeExcelAddress(state.address) === parsedAddress.anchor
+    const focusedNameBox = addressMatches && state.focused === true && state.editing !== true
+    const committedNow = focusedNameBox
+      && excelFocusedNameBoxCommitted(state, parsedAddress.anchor) === true
+
+    // Live transition history after Enter. A focused Name Box on the target
+    // WITHOUT the committed full-select+collapsed signature is a lost/still-open
+    // edit. If Excel later commits it, the strong signal clears that flag; if
+    // focus instead leaves to the grid with typed text persisted and no commit
+    // ever appeared, the real selection is unproven (external-blur persist).
+    if (committedNow) {
+      committedSignalSeen = true
+      uncommittedEditSeen = false
+    } else if (focusedNameBox) {
+      uncommittedEditSeen = true
+    }
+    const ambiguousExternalBlur = uncommittedEditSeen
+      && !committedSignalSeen
+      && state.focused !== true
+
+    if (addressMatches && state.focused !== true && !ambiguousExternalBlur) {
+      const key = state.activeSheetName + '\u0000' + normalizeExcelAddress(state.address)
+      stableSamples = key === previousKey ? stableSamples + 1 : 1
+      previousKey = key
+      commitSamples = 0
+      if (stableSamples >= 3) {
+        return workbookSelectionConfirmedResult(tabId, frameId, expectedSheetName, parsedAddress, state,
+          'stable-name-box-address-after-enter')
+      }
+    } else if (focusedNameBox && !ambiguousExternalBlur) {
+      // Excel processed the Go To but retained Name Box focus (issue #51). Only
+      // the strong committed signal confirms; a stuck caret-end/open-popup edit
+      // keeps polling until it commits or blurs (the latter fails closed above).
+      stableSamples = 0
+      previousKey = undefined
+      if (committedNow) {
+        commitSamples += 1
+        if (commitSamples >= EXCEL_FOCUS_RETAINED_COMMIT_SAMPLES) {
+          return workbookSelectionConfirmedResult(tabId, frameId, expectedSheetName, parsedAddress, state,
+            'name-box-focused-commit')
+        }
+      } else {
+        commitSamples = 0
+      }
+    } else {
+      // Reset for non-matching, stuck-editing, and ambiguous-blur states; keep
+      // polling until the deadline, which returns confirmed:false.
+      stableSamples = 0
+      previousKey = undefined
+      commitSamples = 0
+    }
+
+    await delay(EXCEL_NAVIGATION_POLL_MS, pollSignal)
   }
+
+  const diagnostics = excelWorkbookStateDiagnostics(lastState)
+  const focusRetained = excelNameBoxFocusRetained(lastState, parsedAddress.anchor, expectedSheetName)
+  const reason = readError
+    ?? ('Excel did not expose a stable name-box selection matching the requested address'
+      + (diagnostics === null ? '' : ' (' + excelWorkbookDiagnosticsSummary(diagnostics) + ')'))
   return {
     tabId,
     frameId,
     requested: { sheetName: expectedSheetName, address: parsedAddress.address },
     confirmed: false,
-    reason: readError ?? 'Excel did not expose a stable name-box selection matching the requested address',
+    reason,
     selection: lastState === undefined
       ? null
       : { sheetName: lastState.activeSheetName ?? null, address: lastState.address ?? null },
     confirmationSignal: 'name-box-readback-unconfirmed',
+    focusRetained,
+    recoverable: focusRetained,
+    diagnostics,
   }
 }
 
@@ -8698,6 +8942,10 @@ function frameWorkbookNavigationPayload(action, expectedSheetName, expectedAddre
       contentEditable: active.isContentEditable === true,
       textboxRole: active.getAttribute('role') === 'textbox',
     } : null
+    const activeElementId = active !== null && typeof active.id === 'string'
+      && /^[A-Za-z_][A-Za-z0-9_:.-]{0,95}$/u.test(active.id) ? active.id : null
+    const activeElementTag = active !== null && typeof active.localName === 'string' ? active.localName : null
+    const nameBoxAriaExpanded = nameBox instanceof HTMLInputElement ? nameBox.getAttribute('aria-expanded') : null
     return {
       provider,
       recognized: googleSheets ? nameBox instanceof HTMLInputElement && activeSheetName !== null : context !== null || nameBox !== null,
@@ -8713,6 +8961,9 @@ function frameWorkbookNavigationPayload(action, expectedSheetName, expectedAddre
         && nameBox.getAttribute('aria-disabled') !== 'true',
       documentFocused,
       focused: nameBox !== null && active === nameBox,
+      activeElementId,
+      activeElementTag,
+      ariaExpanded: nameBoxAriaExpanded,
       editing,
       editGuard: editing ? (formulaEditorFocused ? 'formula-bar-focus' : 'editable-control-focus') : null,
       focusedControl,
