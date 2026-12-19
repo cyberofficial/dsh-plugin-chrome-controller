@@ -246,13 +246,25 @@ function assertAreaCalls(calls, payload) {
 function loadAreaDispatch(options) {
   const o = options || {}
   const compiled = compileAreaHarness(o.constants || {})
-  const calls = { getTab: 0, resolve: 0, settingsGet: 0, select: [], scan: [], withDebugger: 0 }
+  const calls = { getTab: 0, activate: [], windowFocus: [], delays: [], resolve: 0, settingsGet: 0, select: [], scan: [], withDebugger: 0 }
   const chrome = {
     tabs: {
       async get(tabId) {
         calls.getTab += 1
         if (o.tabGetError) throw o.tabGetError
         return o.tab ?? { id: tabId, active: true }
+      },
+      async update(tabId, props) {
+        calls.activate.push({ tabId, props })
+        if (o.tabUpdateError) throw o.tabUpdateError
+        return { windowId: 21, ...(o.tab ?? { id: tabId }), ...props }
+      },
+    },
+    windows: {
+      async update(windowId, props) {
+        calls.windowFocus.push({ windowId, props })
+        if (o.windowUpdateError) throw o.windowUpdateError
+        return { id: windowId, focused: props?.focused === true }
       },
     },
     storage: {
@@ -307,20 +319,24 @@ function loadAreaDispatch(options) {
   const body = [
     extractAreaFunction('requireTabId'),
     extractAreaFunction('requireFrameId'),
+    extractAreaFunction('activateTab'),
     extractAreaFunction('workbookNavigationEditError'),
     extractAreaFunction('selectWorkbookArea'),
     extractAreaFunction('dispatchBrowserOperation'),
     'return dispatchBrowserOperation',
   ].join('\n')
+  const delayStub = async ms => { calls.delays.push(ms) }
   const dispatch = new Function(
     'chrome', 'isRecord', 'requireWorkbookArea', 'resolveWorkbookFrame', 'sameExcelSheetName',
     'selectWorkbookCellWithRetry', 'withDebugger', 'scanWorkbookAreaCells', 'renderWorkbookAreaTable',
     'normalizeExcelAddress', 'PAGE_ERROR_PREFIX', 'readWorkbookSettings', 'workbookAreaScanBudget',
+    'delay', 'WORKBOOK_TAB_ACTIVATION_SETTLE_MS',
     body,
   )(
     chrome, compiled.isRecord, compiled.requireWorkbookArea, resolveWorkbookFrame, compiled.sameExcelSheetName,
     selectWorkbookCellWithRetry, withDebugger, scanWorkbookAreaCells, compiled.renderWorkbookAreaTable,
     compiled.normalizeExcelAddress, 'Page error: ', readWorkbookSettings, compiled.workbookAreaScanBudget,
+    delayStub, 1_500,
   )
   return { dispatch, calls, compiled }
 }
@@ -1229,6 +1245,9 @@ describe('page.workbookSearchArea dispatch safety', () => {
     const { dispatch, calls } = loadAreaDispatch()
     const result = await dispatch('page.workbookSearchArea', { tabId: 7, address: 'A1:B2', sheetName: SHEET }, undefined, {})
     assert.equal(calls.getTab, 1)
+    assert.deepEqual(calls.activate, [{ tabId: 7, props: { active: true } }])
+    assert.deepEqual(calls.windowFocus, [{ windowId: 21, props: { focused: true } }])
+    assert.deepEqual(calls.delays, [])
     assert.equal(calls.resolve, 1)
     assert.equal(calls.settingsGet, 1)
     assert.deepEqual(calls.select.map(call => call.address), ['A1', 'A1:B2'])
@@ -1356,14 +1375,29 @@ describe('page.workbookSearchArea dispatch safety', () => {
     assert.deepEqual(result.values, [['x'.repeat(cap), null]])
   })
 
-  it('rejects an inactive tab before resolving the workbook', async () => {
+  it('activates an inactive tab before resolving the workbook', async () => {
     const { dispatch, calls } = loadAreaDispatch({ tab: { id: 7, active: false } })
-    await assert.rejects(
-      dispatch('page.workbookSearchArea', { tabId: 7, address: 'A1:B2' }, undefined, {}),
-      /Activate the target workbook tab before reading an area/u,
-    )
-    assert.equal(calls.resolve, 0)
-    assert.equal(calls.select.length, 0)
+    const result = await dispatch('page.workbookSearchArea', { tabId: 7, address: 'A1:B2' }, undefined, {})
+    assert.equal(result.complete, true)
+    assert.deepEqual(calls.activate, [{ tabId: 7, props: { active: true } }])
+    assert.deepEqual(calls.windowFocus, [{ windowId: 21, props: { focused: true } }])
+    assert.deepEqual(calls.delays, [1_500])
+    assert.equal(calls.resolve, 1)
+    assert.equal(calls.select.length, 2)
+    assert.equal(calls.scan.length, 1)
+  })
+
+  it('still scans when the window focus request is rejected', async () => {
+    const { dispatch, calls } = loadAreaDispatch({
+      tab: { id: 7, active: false },
+      windowUpdateError: new Error('window focus unavailable'),
+    })
+    const result = await dispatch('page.workbookSearchArea', { tabId: 7, address: 'A1:B2' }, undefined, {})
+    assert.equal(result.complete, true)
+    assert.deepEqual(calls.activate, [{ tabId: 7, props: { active: true } }])
+    assert.equal(calls.windowFocus.length, 1)
+    assert.deepEqual(calls.delays, [1_500])
+    assert.equal(calls.scan.length, 1)
   })
 
   it('rejects non-Excel providers', async () => {

@@ -115,6 +115,9 @@ const EXCEL_FOCUS_RETAINED_COMMIT_SAMPLES = 2
 // Pause after the edit-layer retry blurs a leftover focused Name Box before
 // re-dispatching the full selection flow.
 const EXCEL_BLUR_RECOVERY_DELAY_MS = 150
+// Settle pause after bringing a background workbook tab and its window forward;
+// Excel can drop early input while the newly active tab is becoming visible.
+const WORKBOOK_TAB_ACTIVATION_SETTLE_MS = 1_500
 // Idle keyboard sink inside the Excel Online grid; the area scan uses it to
 // confirm Tab keys land on the grid instead of a retained Name Box.
 const EXCEL_GRID_KEYBOARD_ID = 'gridKeyboardContentEditable_textElement'
@@ -2787,7 +2790,37 @@ async function runPageSequence(sequence, signal) {
   return { ok: true, completedSteps: results.length, results }
 }
 
+/**
+ * Make one tab active in its window and bring that window to the front.
+ * Workbook navigation, editing, and scans require a focused tab and window;
+ * calling this at workbook dispatch keeps callers from forgetting to activate
+ * the workbook after working in another tab. Window-focus failures are ignored
+ * so platforms without window activation can still use the active tab.
+ */
+async function activateTab(tabId) {
+  const tab = await chrome.tabs.update(tabId, { active: true })
+  if (Number.isSafeInteger(tab?.windowId)) {
+    await chrome.windows?.update(tab.windowId, { focused: true }).catch(() => {})
+  }
+  return tab
+}
+
 async function dispatchBrowserOperation(method, params, signal, policy) {
+  if (typeof method === 'string' && method.startsWith('page.workbook')) {
+    // Every workbook command targets a dedicated Excel Online or Google Sheets
+    // tab. Activate it before validation/resolution and before any UI work so
+    // LLM callers do not have to remember a separate tabs.activate step.
+    signal?.throwIfAborted()
+    const tabId = requireTabId(params?.tabId)
+    const previousTab = await chrome.tabs.get(tabId)
+    await activateTab(tabId)
+    // Switching to a background tab and window takes a moment to settle; wait
+    // before typing or pressing keys so Excel does not drop early keystrokes.
+    if (previousTab?.active !== true) {
+      await delay(WORKBOOK_TAB_ACTIVATION_SETTLE_MS, signal ?? new AbortController().signal)
+    }
+    signal?.throwIfAborted()
+  }
   switch (method) {
     case 'page.formReviewPrepare':
     case 'page.formReviewClick':
@@ -2984,13 +3017,7 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
     }
     case 'tabs.activate': {
       const tabId = requireTabId(params.tabId)
-      const tab = await chrome.tabs.update(tabId, { active: true })
-      // Activating a tab in an unfocused window leaves document.hasFocus()
-      // false, which blocks the focused-input checks used by workbook
-      // navigation and editing. Focus the window too when the API exposes it.
-      if (Number.isSafeInteger(tab.windowId)) {
-        await chrome.windows?.update(tab.windowId, { focused: true }).catch(() => {})
-      }
+      const tab = await activateTab(tabId)
       return { tabId, active: tab.active === true, url: tab.url ?? '' }
     }
     case 'tabs.close': {
@@ -3037,8 +3064,6 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         throw new Error('sheetName must be a non-empty Excel sheet name of at most 31 characters')
       }
       const requestedSheetName = params.sheetName
-      const tab = await chrome.tabs.get(tabId)
-      if (tab.active !== true) throw new Error('Activate the target workbook tab before navigating')
       return withDebugger(tabId, async target => {
         signal?.throwIfAborted()
         const workbook = await resolveWorkbookFrame(tabId, requestedFrameId)
@@ -3160,8 +3185,6 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         && (typeof params.sheetName !== 'string' || params.sheetName.length < 1 || params.sheetName.length > 31)) {
         throw new Error('sheetName must be a non-empty Excel sheet name of at most 31 characters')
       }
-      const tab = await chrome.tabs.get(tabId)
-      if (tab.active !== true) throw new Error('Activate the target workbook tab before editing')
       const workbook = await resolveWorkbookFrame(tabId, requestedFrameId)
       if (workbook.state.provider !== 'excel-online') {
         throw new Error('Workbook cell editing is currently available only for Excel Online')
@@ -3318,8 +3341,6 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         && (typeof params.sheetName !== 'string' || params.sheetName.length < 1 || params.sheetName.length > 31)) {
         throw new Error('sheetName must be a non-empty Excel sheet name of at most 31 characters')
       }
-      const tab = await chrome.tabs.get(tabId)
-      if (tab.active !== true) throw new Error('Activate the target workbook tab before reading an area')
       signal?.throwIfAborted()
       const workbook = await resolveWorkbookFrame(tabId, requestedFrameId)
       if (workbook.state.provider !== 'excel-online') {
