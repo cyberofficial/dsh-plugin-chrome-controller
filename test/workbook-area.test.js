@@ -2,6 +2,11 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { describe, it } from 'node:test'
 import { applyPlugin, dispose, pairAndAnswer } from './helpers/plugin-harness.js'
+import {
+  DEFAULT_WORKBOOK_AREA_CELLS, LARGE_WORKBOOK_AREA_CELL_THRESHOLD, MAX_WORKBOOK_AREA_COLUMNS,
+  MAX_WORKBOOK_AREA_ROWS, MAX_WORKBOOK_AREA_SETTING_CELLS, formatWorkbookAreaScanEstimate,
+  readWorkbookSettings,
+} from '../extension/workbook-settings.js'
 
 const source = await readFile(new URL('../extension/background.js', import.meta.url), 'utf8')
 const indexSource = await readFile(new URL('../lib/index.js', import.meta.url), 'utf8')
@@ -17,6 +22,7 @@ const AREA_FN_NAMES = [
   'requireWorkbookArea',
   'selectWorkbookArea',
   'workbookAreaGuardReason',
+  'workbookAreaScanBudget',
   'escapeMarkdownWorkbookCell',
   'renderWorkbookAreaTable',
   'scanWorkbookAreaCells',
@@ -52,8 +58,39 @@ function extractLine(pattern) {
 function loadResponseTimeoutMs() {
   const body = [
     extractLine(/^const WORKBOOK_AREA_RESPONSE_TIMEOUT_MS = [0-9_]+\r?\n/mu),
+    extractLine(/^const WORKBOOK_AREA_RESPONSE_PER_MB_MS = [0-9_]+\r?\n/mu),
     extractAreaFunction('responseTimeoutMs'),
     'return responseTimeoutMs',
+  ].join('\n')
+  return new Function(body)()
+}
+
+function extractIndexFunction(name) {
+  const re = /function ([A-Za-z0-9_]+)\([\s\S]*?\r?\n\}\r?\n/gu
+  let match
+  while ((match = re.exec(indexSource)) !== null) {
+    if (match[1] === name) return match[0]
+  }
+  assert.fail(name + ' is present in lib/index.js')
+}
+
+function indexConstant(name) {
+  const match = new RegExp('^const ' + name + ' = ([0-9][0-9_]*)\\r?$', 'mu').exec(indexSource)
+  assert.ok(match, name + ' is defined in lib/index.js')
+  return Number(match[1].replace(/_/gu, ''))
+}
+
+function loadLibTimeoutHelpers() {
+  const names = [
+    'WORKBOOK_AREA_BRIDGE_TIMEOUT_MS', 'WORKBOOK_AREA_BRIDGE_PER_CELL_MS',
+    'WORKBOOK_AREA_BRIDGE_RESPONSE_PER_CELL_MS', 'WORKBOOK_AREA_BRIDGE_SELECTION_MARGIN_MS',
+    'WORKBOOK_AREA_MAX_BRIDGE_TIMEOUT_MS',
+  ]
+  const body = [
+    ...names.map(name => 'const ' + name + ' = ' + indexConstant(name)),
+    extractIndexFunction('workbookAreaCellCount'),
+    extractIndexFunction('workbookAreaBridgeTimeout'),
+    'return { workbookAreaCellCount, workbookAreaBridgeTimeout }',
   ].join('\n')
   return new Function(body)()
 }
@@ -79,8 +116,13 @@ const AREA_PARAM_NAMES = [
   'selectWorkbookCellWithRetry',
   'KEYS',
   'EXCEL_GRID_KEYBOARD_ID',
-  'MAX_WORKBOOK_AREA_CELLS',
+  'DEFAULT_WORKBOOK_AREA_CELLS',
+  'LARGE_WORKBOOK_AREA_CELL_THRESHOLD',
+  'MAX_WORKBOOK_AREA_ROWS',
+  'MAX_WORKBOOK_AREA_COLUMNS',
+  'MAX_WORKBOOK_AREA_SETTING_CELLS',
   'MAX_WORKBOOK_AREA_CELL_CHARS',
+  'formatWorkbookAreaScanEstimate',
   'MAX_WORKBOOK_AREA_SCAN_MS',
   'WORKBOOK_AREA_POLL_MS',
   'WORKBOOK_AREA_CELL_TIMEOUT_MS',
@@ -131,8 +173,13 @@ function compileAreaHarness(stubs) {
     selectWorkbookCellWithRetry: async () => ({ confirmed: false, reason: 'not configured' }),
     KEYS: { Tab: TAB_KEY },
     EXCEL_GRID_KEYBOARD_ID: GRID_KEYBOARD_ID,
-    MAX_WORKBOOK_AREA_CELLS: backgroundConstant('MAX_WORKBOOK_AREA_CELLS'),
+    DEFAULT_WORKBOOK_AREA_CELLS,
+    LARGE_WORKBOOK_AREA_CELL_THRESHOLD,
+    MAX_WORKBOOK_AREA_ROWS,
+    MAX_WORKBOOK_AREA_COLUMNS,
+    MAX_WORKBOOK_AREA_SETTING_CELLS,
     MAX_WORKBOOK_AREA_CELL_CHARS: backgroundConstant('MAX_WORKBOOK_AREA_CELL_CHARS'),
+    formatWorkbookAreaScanEstimate,
     MAX_WORKBOOK_AREA_SCAN_MS: 3000,
     WORKBOOK_AREA_POLL_MS: 1,
     WORKBOOK_AREA_CELL_TIMEOUT_MS: 250,
@@ -199,13 +246,22 @@ function assertAreaCalls(calls, payload) {
 function loadAreaDispatch(options) {
   const o = options || {}
   const compiled = compileAreaHarness(o.constants || {})
-  const calls = { getTab: 0, resolve: 0, select: [], scan: [], withDebugger: 0 }
+  const calls = { getTab: 0, resolve: 0, settingsGet: 0, select: [], scan: [], withDebugger: 0 }
   const chrome = {
     tabs: {
       async get(tabId) {
         calls.getTab += 1
         if (o.tabGetError) throw o.tabGetError
         return o.tab ?? { id: tabId, active: true }
+      },
+    },
+    storage: {
+      local: {
+        async get(key) {
+          calls.settingsGet += 1
+          if (o.workbookSettingsError) throw o.workbookSettingsError
+          return o.workbookSettings === undefined ? {} : { [key]: o.workbookSettings }
+        },
       },
     },
   }
@@ -242,10 +298,10 @@ function loadAreaDispatch(options) {
     if (o.withDebuggerError) throw o.withDebuggerError
     return operation({ tabId })
   }
-  const scanWorkbookAreaCells = async (target, tabId, frameId, area, expectedSheetName, signal) => {
-    calls.scan.push({ target, tabId, frameId, area, expectedSheetName, signal })
+  const scanWorkbookAreaCells = async (target, tabId, frameId, area, expectedSheetName, signal, budgetMs) => {
+    calls.scan.push({ target, tabId, frameId, area, expectedSheetName, signal, budgetMs })
     if (o.scanError) throw o.scanError
-    if (typeof o.scan === 'function') return o.scan({ target, tabId, frameId, area, expectedSheetName, signal })
+    if (typeof o.scan === 'function') return o.scan({ target, tabId, frameId, area, expectedSheetName, signal, budgetMs })
     return { complete: true, cells: area.cells.map(cell => 'v:' + cell), cellsRead: area.cellCount }
   }
   const body = [
@@ -259,12 +315,12 @@ function loadAreaDispatch(options) {
   const dispatch = new Function(
     'chrome', 'isRecord', 'requireWorkbookArea', 'resolveWorkbookFrame', 'sameExcelSheetName',
     'selectWorkbookCellWithRetry', 'withDebugger', 'scanWorkbookAreaCells', 'renderWorkbookAreaTable',
-    'normalizeExcelAddress', 'PAGE_ERROR_PREFIX',
+    'normalizeExcelAddress', 'PAGE_ERROR_PREFIX', 'readWorkbookSettings', 'workbookAreaScanBudget',
     body,
   )(
     chrome, compiled.isRecord, compiled.requireWorkbookArea, resolveWorkbookFrame, compiled.sameExcelSheetName,
     selectWorkbookCellWithRetry, withDebugger, scanWorkbookAreaCells, compiled.renderWorkbookAreaTable,
-    compiled.normalizeExcelAddress, 'Page error: ',
+    compiled.normalizeExcelAddress, 'Page error: ', readWorkbookSettings, compiled.workbookAreaScanBudget,
   )
   return { dispatch, calls, compiled }
 }
@@ -332,14 +388,49 @@ describe('workbook area parsing and columns', () => {
     assert.equal(last.cellCount, 1)
   })
 
-  it('enforces the production cell limit', () => {
+  it('enforces the default limit, the 100 x 100 large-scan gate, and the 1020 x 1020 maximum', () => {
     const h = compileAreaHarness()
-    const limit = backgroundConstant('MAX_WORKBOOK_AREA_CELLS')
-    assert.equal(limit, 100)
-    assert.equal(h.requireWorkbookArea('A1:J10').cellCount, limit)
+    assert.equal(DEFAULT_WORKBOOK_AREA_CELLS, 100)
+    assert.equal(LARGE_WORKBOOK_AREA_CELL_THRESHOLD, 10_000)
+    assert.equal(MAX_WORKBOOK_AREA_ROWS, 1020)
+    assert.equal(MAX_WORKBOOK_AREA_COLUMNS, 1020)
+    assert.equal(MAX_WORKBOOK_AREA_SETTING_CELLS, 1_040_400)
+    assert.equal(h.requireWorkbookArea('A1:J10').cellCount, 100)
     assert.throws(() => h.requireWorkbookArea('A1:K10'), /110 cells/u)
-    assert.throws(() => h.requireWorkbookArea('A1:K10'), new RegExp('limit is ' + limit + ' cells', 'u'))
+    assert.throws(() => h.requireWorkbookArea('A1:K10'), /limit is 100 cells/u)
     assert.throws(() => h.requireWorkbookArea('A1:AA10'), /270 cells/u)
+    // Non-large scans can use any limit up to the 100 x 100 gate.
+    assert.equal(h.requireWorkbookArea('A1:AA5', 500).cellCount, 135)
+    assert.equal(h.requireWorkbookArea('A1:J100', 10_000).cellCount, 1000)
+    // Over 100 x 100 cells is rejected unless the large-scan opt-in is on.
+    assert.throws(() => h.requireWorkbookArea('A1:AA400', 20_000), /disabled by default/u)
+    assert.throws(() => h.requireWorkbookArea('A1:AA400', 20_000), /scans over 100 x 100 cells \(10,000 cells\) are disabled by default/u)
+    assert.throws(() => h.requireWorkbookArea('A1:AA400', 20_000), /Estimated scan time: about 1 hour 48 minutes/u)
+    assert.equal(h.requireWorkbookArea('A1:AA400', 20_000, true).cellCount, 10_800)
+    assert.throws(() => h.requireWorkbookArea('A1:AA400', 5_000, true), /limit is 5000 cells/u)
+    // 1020 rows and 1020 columns are allowed one at a time; one more of either is rejected.
+    assert.equal(h.requireWorkbookArea('A1:A1020', 5_000, true).cellCount, 1020)
+    assert.equal(h.requireWorkbookArea('A1:' + h.excelColumnName(1020) + '1', 5_000, true).cellCount, 1020)
+    assert.throws(() => h.requireWorkbookArea('A1:A1021', 50_000, true), /1021 rows x 1 columns/u)
+    assert.throws(() => h.requireWorkbookArea('A1:A1021', 50_000, true), /maximum workbook area is 1020 rows x 1020 columns/u)
+    assert.throws(() => h.requireWorkbookArea('A1:' + h.excelColumnName(1021) + '1', 50_000, true), /1021 columns/u)
+    // A malformed configured limit falls back to the default, never unlimited.
+    for (const bad of [undefined, 0, -1, 1.5, '500', 1_040_401, null]) {
+      assert.throws(() => h.requireWorkbookArea('A1:K10', bad), /limit is 100 cells/u)
+    }
+  })
+
+  it('scales the scan time budget from the 45 s base up to the 1020 x 1020 maximum', () => {
+    const h = compileAreaHarness({
+      MAX_WORKBOOK_AREA_SCAN_MS: backgroundConstant('MAX_WORKBOOK_AREA_SCAN_MS'),
+      WORKBOOK_AREA_CELL_TIMEOUT_MS: backgroundConstant('WORKBOOK_AREA_CELL_TIMEOUT_MS'),
+    })
+    assert.equal(h.workbookAreaScanBudget(1), 45_000)
+    assert.equal(h.workbookAreaScanBudget(4), 45_000)
+    assert.equal(h.workbookAreaScanBudget(100), 100_000)
+    assert.equal(h.workbookAreaScanBudget(500), 500_000)
+    assert.equal(h.workbookAreaScanBudget(10_800), 10_800_000)
+    assert.equal(h.workbookAreaScanBudget(1_040_400), 1_040_400_000)
   })
 
   it('rejects out-of-bounds, reversed, union, and sheet-prefixed addresses', () => {
@@ -433,35 +524,51 @@ describe('workbook area selection preparation', () => {
 })
 
 describe('workbook area constants and documentation', () => {
-  it('pins the production limits, scan budget, and response timeout', () => {
-    assert.equal(backgroundConstant('MAX_WORKBOOK_AREA_CELLS'), 100)
+  it('pins the production defaults, maximum grid, caps, and timeouts', () => {
+    assert.equal(DEFAULT_WORKBOOK_AREA_CELLS, 100)
+    assert.equal(LARGE_WORKBOOK_AREA_CELL_THRESHOLD, 10_000)
+    assert.equal(MAX_WORKBOOK_AREA_ROWS, 1020)
+    assert.equal(MAX_WORKBOOK_AREA_COLUMNS, 1020)
+    assert.equal(MAX_WORKBOOK_AREA_SETTING_CELLS, 1_040_400)
     assert.equal(backgroundConstant('MAX_WORKBOOK_AREA_CELL_CHARS'), 500)
     assert.equal(backgroundConstant('MAX_WORKBOOK_AREA_SCAN_MS'), 45_000)
     assert.equal(backgroundConstant('WORKBOOK_AREA_RESPONSE_TIMEOUT_MS'), 30_000)
+    assert.equal(backgroundConstant('WORKBOOK_AREA_RESPONSE_PER_MB_MS'), 15_000)
   })
 
-  it('keeps the tool description and skill text consistent with the production caps', () => {
-    const cells = backgroundConstant('MAX_WORKBOOK_AREA_CELLS')
+  it('keeps the tool description and skill text consistent with the large-grid rules', () => {
+    const cells = DEFAULT_WORKBOOK_AREA_CELLS
+    const max = MAX_WORKBOOK_AREA_SETTING_CELLS
     const chars = backgroundConstant('MAX_WORKBOOK_AREA_CELL_CHARS')
     const definition = toolAreaDefinition()
     const description = /description: '([^']*)'/u.exec(definition)
     assert.ok(description, 'search_area has a single-quoted description')
-    assert.match(description[1], new RegExp('at most ' + cells + ' cells; ' + chars + ' characters per cell', 'u'))
+    assert.match(description[1], /maximum grid 1020 rows by 1020 columns \(1,040,400 cells\)/u)
+    assert.match(description[1], /configured in Chrome Controller settings \(Excel Settings tab; default 100 cells, maximum 1,040,400 cells\)/u)
+    assert.match(description[1], /Scans over 100 x 100 cells \(10,000 cells\) are disabled by default and must be enabled in Chrome Controller settings \(Excel Settings tab\)/u)
+    assert.match(description[1], /roughly 0\.6 seconds per cell/u)
+    assert.match(description[1], /about 7 days 5 hours/u)
+    assert.match(description[1], new RegExp(chars + ' characters per cell', 'u'))
     assert.match(description[1], new RegExp('capped at ' + chars + ' characters each', 'u'))
     assert.match(description[1], /truncatedCells/u)
     assert.doesNotMatch(description[1], /exact values matrix/u)
     assert.doesNotMatch(description[1], /leaves the requested range selected/u)
     assert.match(description[1], /does not restore the original range selection/u)
     const row = skillAreaRow()
-    assert.match(row, new RegExp('At most ' + cells + ' cells and ' + chars + ' characters per cell', 'u'))
+    assert.match(row, /Maximum grid 1020 rows x 1020 columns \(1,040,400 cells\)/u)
+    assert.match(row, /configurable in Chrome Controller settings \(Excel Settings tab; default 100 cells, maximum 1,040,400 cells\)/u)
+    assert.match(row, /Scans over 100 x 100 cells \(10,000 cells\) are disabled by default and must be enabled in Chrome Controller settings \(Excel Settings tab\)/u)
+    assert.match(row, /roughly 0\.6 seconds/u)
+    assert.match(row, /about 7 days 5 hours/u)
+    assert.match(row, new RegExp(chars + ' characters per cell', 'u'))
     assert.match(row, /truncatedCells/u)
     assert.doesNotMatch(row, /exact `values` matrix/u)
     assert.doesNotMatch(row, /leaves the requested range selected/u)
     assert.match(row, /does not restore the requested range selection/u)
     const bullet = skillSource.split(/\r?\n/u)
-      .find(line => line.includes('dsh_browser_workbook_search_area') && line.includes('For a small rectangle'))
-    assert.ok(bullet, 'the small-rectangle guidance is documented in SKILL.md')
-    assert.match(bullet, new RegExp('\\(at most ' + cells + ' cells\\)', 'u'))
+      .find(line => line.includes('dsh_browser_workbook_search_area') && line.includes('For a rectangle within the configured area limit'))
+    assert.ok(bullet, 'the configured-area guidance is documented in SKILL.md')
+    assert.match(bullet, /default 100 cells; maximum 1020 rows x 1020 columns = 1,040,400 cells; scans over 100 x 100 cells are disabled by default and must be enabled in Chrome Controller settings \(Excel Settings tab\)\)/u)
     assert.match(bullet, new RegExp('capped at ' + chars + ' characters', 'u'))
     assert.doesNotMatch(bullet, /exact `values`/u)
     assert.doesNotMatch(bullet, /leaves the range selected/u)
@@ -1077,19 +1184,32 @@ describe('dsh_browser_workbook_search_area', () => {
 })
 
 describe('workbook area timeouts', () => {
-  it('returns the 30 s response upload timeout for completed area scans only', () => {
+  it('returns the 30 s base response upload timeout plus 15 s per MB of scan payload', () => {
     const responseTimeoutMs = loadResponseTimeoutMs()
     assert.equal(responseTimeoutMs('page.workbookSearchArea', {}), 30_000)
     assert.equal(responseTimeoutMs('page.workbookSearchArea', { base64: 'x'.repeat(2 * 1024 * 1024) }), 30_000)
+    assert.equal(responseTimeoutMs('page.workbookSearchArea', { table: 'x'.repeat(1024 * 1024) }), 45_000)
+    assert.equal(responseTimeoutMs('page.workbookSearchArea', { values: [['x'.repeat(2 * 1024 * 1024)]] }), 60_000)
     assert.equal(responseTimeoutMs('page.screenshot', {}), 10_000)
     assert.equal(responseTimeoutMs('page.fetchFile', { base64: 'x'.repeat(1024 * 1024) }), 20_000)
   })
 
-  it('keeps the 120 s bridge timeout in the area tool definition', () => {
-    const match = /^const WORKBOOK_AREA_BRIDGE_TIMEOUT_MS = ([0-9_]+)$/mu.exec(indexSource)
-    assert.ok(match, 'WORKBOOK_AREA_BRIDGE_TIMEOUT_MS is defined in lib/index.js')
-    assert.equal(Number(match[1].replace(/_/gu, '')), 120_000)
-    assert.match(toolAreaDefinition(), /bridgeTimeoutMs: WORKBOOK_AREA_BRIDGE_TIMEOUT_MS/u)
+  it('scales the bridge timeout from the 120 s base up to the 1020 x 1020 maximum', () => {
+    const helpers = loadLibTimeoutHelpers()
+    assert.equal(indexConstant('WORKBOOK_AREA_BRIDGE_TIMEOUT_MS'), 120_000)
+    assert.equal(indexConstant('WORKBOOK_AREA_MAX_BRIDGE_TIMEOUT_MS'), 1_100_000_000)
+    assert.equal(helpers.workbookAreaCellCount('A1'), 1)
+    assert.equal(helpers.workbookAreaCellCount('a1:aa5'), 135)
+    assert.equal(helpers.workbookAreaCellCount('A1:AA400'), 10_800)
+    assert.equal(helpers.workbookAreaCellCount('A1:AMF1020'), 1_040_400)
+    assert.equal(helpers.workbookAreaCellCount('nonsense'), null)
+    assert.equal(helpers.workbookAreaBridgeTimeout('A1'), 120_000)
+    assert.equal(helpers.workbookAreaBridgeTimeout('A1:J10'), 165_000)
+    assert.equal(helpers.workbookAreaBridgeTimeout('A1:AA5'), 201_750)
+    assert.equal(helpers.workbookAreaBridgeTimeout('A1:AA400'), 11_400_000)
+    assert.equal(helpers.workbookAreaBridgeTimeout('A1:AMF1020'), 1_092_480_000)
+    assert.equal(helpers.workbookAreaBridgeTimeout('A1:XFD1048576'), 1_100_000_000)
+    assert.match(toolAreaDefinition(), /bridgeTimeoutMs: workbookAreaBridgeTimeout\(args\.address\)/u)
   })
 })
 
@@ -1110,6 +1230,7 @@ describe('page.workbookSearchArea dispatch safety', () => {
     const result = await dispatch('page.workbookSearchArea', { tabId: 7, address: 'A1:B2', sheetName: SHEET }, undefined, {})
     assert.equal(calls.getTab, 1)
     assert.equal(calls.resolve, 1)
+    assert.equal(calls.settingsGet, 1)
     assert.deepEqual(calls.select.map(call => call.address), ['A1', 'A1:B2'])
     assert.equal(calls.select[0].sheetName, SHEET)
     assert.equal(calls.scan.length, 1)
@@ -1133,6 +1254,88 @@ describe('page.workbookSearchArea dispatch safety', () => {
       ].join('\n'),
       values: [['v:A1', 'v:B1'], ['v:A2', 'v:B2']],
     })
+  })
+
+  it('reads the configured area limit and scales the scan budget', async () => {
+    const { dispatch, calls } = loadAreaDispatch({
+      workbookSettings: { areaCellLimit: 500 },
+      constants: {
+        MAX_WORKBOOK_AREA_SCAN_MS: backgroundConstant('MAX_WORKBOOK_AREA_SCAN_MS'),
+        WORKBOOK_AREA_CELL_TIMEOUT_MS: backgroundConstant('WORKBOOK_AREA_CELL_TIMEOUT_MS'),
+      },
+    })
+    const result = await dispatch('page.workbookSearchArea', { tabId: 7, address: 'A1:AA5' }, undefined, {})
+    assert.equal(calls.settingsGet, 1)
+    assert.equal(result.complete, true)
+    assert.equal(result.cellsRead, 135)
+    assert.equal(calls.scan[0].area.cellCount, 135)
+    assert.equal(calls.scan[0].budgetMs, 135_000)
+    assert.deepEqual(calls.select.map(call => call.address), ['A1', 'A1:AA5'])
+  })
+
+  it('rejects a large scan by default even when the stored cell limit is higher', async () => {
+    const { dispatch, calls } = loadAreaDispatch({
+      workbookSettings: { areaCellLimit: 50_000, allowLargeScans: false },
+    })
+    await assert.rejects(
+      dispatch('page.workbookSearchArea', { tabId: 7, address: 'A1:AA400' }, undefined, {}),
+      error => {
+        assert.match(error.message, /scans over 100 x 100 cells \(10,000 cells\) are disabled by default/u)
+        assert.match(error.message, /Chrome Controller settings \(Excel Settings tab\)/u)
+        assert.match(error.message, /Estimated scan time: about 1 hour 48 minutes/u)
+        return true
+      },
+    )
+    assert.equal(calls.settingsGet, 1)
+    assert.equal(calls.select.length, 0)
+  })
+
+  it('allows a large scan when enabled and scales its budget', async () => {
+    const { dispatch, calls } = loadAreaDispatch({
+      workbookSettings: { areaCellLimit: 20_000, allowLargeScans: true },
+      constants: {
+        MAX_WORKBOOK_AREA_SCAN_MS: backgroundConstant('MAX_WORKBOOK_AREA_SCAN_MS'),
+        WORKBOOK_AREA_CELL_TIMEOUT_MS: backgroundConstant('WORKBOOK_AREA_CELL_TIMEOUT_MS'),
+      },
+    })
+    const result = await dispatch('page.workbookSearchArea', { tabId: 7, address: 'A1:AA400' }, undefined, {})
+    assert.equal(calls.settingsGet, 1)
+    assert.equal(result.complete, true)
+    assert.equal(result.cellsRead, 10_800)
+    assert.equal(result.rowCount, 400)
+    assert.equal(result.columnCount, 27)
+    assert.equal(result.values.length, 400)
+    assert.equal(result.values[399].length, 27)
+    assert.equal(calls.scan[0].area.cellCount, 10_800)
+    assert.equal(calls.scan[0].budgetMs, 10_800_000)
+    assert.deepEqual(calls.select.map(call => call.address), ['A1', 'A1:AA400'])
+  })
+
+  it('falls back to the default limit when the stored setting is invalid', async () => {
+    const { dispatch, calls } = loadAreaDispatch({ workbookSettings: { areaCellLimit: 1_100_000 } })
+    await assert.rejects(
+      dispatch('page.workbookSearchArea', { tabId: 7, address: 'A1:AA5' }, undefined, {}),
+      /limit is 100 cells/u,
+    )
+    assert.equal(calls.select.length, 0)
+  })
+
+  it('falls back to the default limit when the stored setting cannot be read', async () => {
+    const { dispatch, calls } = loadAreaDispatch({
+      workbookSettingsError: new Error('storage unavailable'),
+      constants: {
+        MAX_WORKBOOK_AREA_SCAN_MS: backgroundConstant('MAX_WORKBOOK_AREA_SCAN_MS'),
+        WORKBOOK_AREA_CELL_TIMEOUT_MS: backgroundConstant('WORKBOOK_AREA_CELL_TIMEOUT_MS'),
+      },
+    })
+    const small = await dispatch('page.workbookSearchArea', { tabId: 7, address: 'A1:J10' }, undefined, {})
+    assert.equal(small.complete, true)
+    assert.equal(small.cellsRead, 100)
+    await assert.rejects(
+      dispatch('page.workbookSearchArea', { tabId: 7, address: 'A1:K10' }, undefined, {}),
+      /limit is 100 cells/u,
+    )
+    assert.equal(calls.settingsGet, 2)
   })
 
   it('includes truncatedCells and failedAt in the assembled result when present', async () => {

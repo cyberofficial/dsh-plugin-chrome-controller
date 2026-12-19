@@ -38,6 +38,11 @@ import {
 import { buildFindQueryExpression } from './find-query.js'
 import { readTypeFastEnabled } from './type-fast-settings.js'
 import {
+  DEFAULT_WORKBOOK_AREA_CELLS, LARGE_WORKBOOK_AREA_CELL_THRESHOLD, MAX_WORKBOOK_AREA_COLUMNS,
+  MAX_WORKBOOK_AREA_ROWS, MAX_WORKBOOK_AREA_SETTING_CELLS, formatWorkbookAreaScanEstimate,
+  readWorkbookSettings,
+} from './workbook-settings.js'
+import {
   chooseFrameContext,
   createFrameStamp,
   frameAmbiguousError,
@@ -113,16 +118,18 @@ const EXCEL_BLUR_RECOVERY_DELAY_MS = 150
 // Idle keyboard sink inside the Excel Online grid; the area scan uses it to
 // confirm Tab keys land on the grid instead of a retained Name Box.
 const EXCEL_GRID_KEYBOARD_ID = 'gridKeyboardContentEditable_textElement'
-// Workbook area scan (navigation-based range read). The cell cap keeps one Tab
-// walk bounded; live tables such as A1:C8 fit comfortably.
-const MAX_WORKBOOK_AREA_CELLS = 100
+// Workbook area scan (navigation-based range read). The per-call cell limit is
+// a user setting (default 100, maximum 1020); the character cap keeps each
+// returned cell bounded.
 const MAX_WORKBOOK_AREA_CELL_CHARS = 500
 const WORKBOOK_AREA_POLL_MS = 60
 const WORKBOOK_AREA_CELL_TIMEOUT_MS = 1_000
 const MAX_WORKBOOK_AREA_SCAN_MS = 45_000
 // Response upload timeout for a completed area scan; the operation itself can
-// legitimately run longer than the default 10 s response window.
+// legitimately run longer than the default 10 s response window, and a large
+// scan result can add up to about a megabyte of table and values.
 const WORKBOOK_AREA_RESPONSE_TIMEOUT_MS = 30_000
+const WORKBOOK_AREA_RESPONSE_PER_MB_MS = 15_000
 const MAX_FIND_QUERY_CHARS = 2_000
 const MAX_FIND_RESULTS = 50
 const MAX_FIND_TEXT_CHARS = 300
@@ -1750,7 +1757,15 @@ function delay(ms, signal) {
  * Every other operation keeps the default 10 s.
  */
 function responseTimeoutMs(method, result) {
-  if (method === 'page.workbookSearchArea') return WORKBOOK_AREA_RESPONSE_TIMEOUT_MS
+  if (method === 'page.workbookSearchArea') {
+    let payloadChars = 0
+    if (typeof result?.table === 'string') payloadChars += result.table.length
+    if (Array.isArray(result?.values)) {
+      try { payloadChars += JSON.stringify(result.values).length } catch {}
+    }
+    return WORKBOOK_AREA_RESPONSE_TIMEOUT_MS
+      + Math.floor(payloadChars / (1024 * 1024)) * WORKBOOK_AREA_RESPONSE_PER_MB_MS
+  }
   const carriesFileBytes = method === 'page.fetchFile' || method === 'page.fetchFileRetry'
     || method === 'page.captureDownload'
   if (!carriesFileBytes || typeof result?.base64 !== 'string') return 10_000
@@ -3296,7 +3311,9 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
     case 'page.workbookSearchArea': {
       const tabId = requireTabId(params.tabId)
       const requestedFrameId = params.frameId === undefined ? undefined : requireFrameId(params.frameId)
-      const area = requireWorkbookArea(params.address)
+      const workbookSettings = await readWorkbookSettings(chrome.storage)
+      const area = requireWorkbookArea(
+        params.address, workbookSettings.areaCellLimit, workbookSettings.allowLargeScans)
       if (params.sheetName !== undefined
         && (typeof params.sheetName !== 'string' || params.sheetName.length < 1 || params.sheetName.length > 31)) {
         throw new Error('sheetName must be a non-empty Excel sheet name of at most 31 characters')
@@ -3323,10 +3340,11 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
       // Go To quirk cannot leave the first Tab on the wrong internal cell.
       await selectWorkbookArea(tabId, frameId, area, expectedSheetName, signal, policy)
 
+      const scanBudgetMs = workbookAreaScanBudget(area.cellCount)
       let scan
       try {
         scan = await withDebugger(tabId, target =>
-          scanWorkbookAreaCells(target, tabId, frameId, area, expectedSheetName, signal))
+          scanWorkbookAreaCells(target, tabId, frameId, area, expectedSheetName, signal, scanBudgetMs))
       } catch (error) {
         if (signal?.aborted || error?.name === 'AbortError') throw error
         // The range selection already committed, so return an explicit partial
@@ -4902,18 +4920,39 @@ function excelColumnIndex(letters) {
 /**
  * Validate a requested workbook area and build its row-major cell addresses.
  * requireExcelA1Address supplies the A1 grammar, Excel row/column bounds, and
- * parsed numbers, including multi-letter columns such as AA, AZ, and BBZ. The
- * cell limit keeps one Tab walk bounded.
+ * parsed numbers, including multi-letter columns such as AA, AZ, and BBZ.
+ *
+ * Hard shape cap: 1020 rows by 1020 columns (1,040,400 cells). Scans over
+ * 100 x 100 cells (10,000 cells) require the large-scan setting, and the
+ * configured cell limit (default 100) applies on top of that. Address arrays
+ * are only built after those checks pass.
  */
-function requireWorkbookArea(value) {
+function requireWorkbookArea(value, maxCells = DEFAULT_WORKBOOK_AREA_CELLS, allowLargeScans = false) {
   const parsed = requireExcelA1Address(value)
   const { startRow, endRow, startColumn, endColumn } = parsed
   const rowCount = endRow - startRow + 1
   const columnCount = endColumn - startColumn + 1
+  if (rowCount > MAX_WORKBOOK_AREA_ROWS || columnCount > MAX_WORKBOOK_AREA_COLUMNS) {
+    throw new Error('The requested area is ' + String(rowCount) + ' rows x ' + String(columnCount)
+      + ' columns; the maximum workbook area is ' + String(MAX_WORKBOOK_AREA_ROWS) + ' rows x '
+      + String(MAX_WORKBOOK_AREA_COLUMNS) + ' columns (1,040,400 cells). Split it into smaller ranges.')
+  }
   const cellCount = rowCount * columnCount
-  if (cellCount > MAX_WORKBOOK_AREA_CELLS) {
+  // A malformed limit falls back to the default, never to an unlimited scan.
+  const limit = Number.isSafeInteger(maxCells) && maxCells >= 1 && maxCells <= MAX_WORKBOOK_AREA_SETTING_CELLS
+    ? maxCells : DEFAULT_WORKBOOK_AREA_CELLS
+  if (cellCount > LARGE_WORKBOOK_AREA_CELL_THRESHOLD && allowLargeScans !== true) {
+    const raiseLimit = cellCount > limit
+      ? ' Enable "Allow large scans" in Chrome Controller settings (Excel Settings tab) and raise the area scan cell limit to at least ' + String(cellCount) + ' cells.'
+      : ' Enable "Allow large scans" in Chrome Controller settings (Excel Settings tab).'
+    const largeScanCells = String(LARGE_WORKBOOK_AREA_CELL_THRESHOLD).replace(/\B(?=(\d{3})+(?!\d))/gu, ',')
+    throw new Error('The requested area has ' + String(cellCount) + ' cells; scans over 100 x 100 cells ('
+      + largeScanCells + ' cells) are disabled by default.' + raiseLimit
+      + ' Estimated scan time: ' + formatWorkbookAreaScanEstimate(cellCount) + '.')
+  }
+  if (cellCount > limit) {
     throw new Error('The requested area has ' + String(cellCount) + ' cells; the workbook area read limit is '
-      + String(MAX_WORKBOOK_AREA_CELLS) + ' cells. Split it into smaller ranges.')
+      + String(limit) + ' cells. Split it into smaller ranges.')
   }
   const columnLabels = []
   for (let column = startColumn; column <= endColumn; column++) columnLabels.push(excelColumnName(column))
@@ -4931,6 +4970,16 @@ function requireWorkbookArea(value) {
     columnLabels,
     cells,
   }
+}
+
+/**
+ * Total scan budget. The 45 s base covers small areas; larger configured
+ * limits grow the budget by one per-cell timeout per cell, up to about 12 days
+ * for the 1020 x 1020 maximum, so a slow but successful scan is not cut off
+ * early by the extension itself.
+ */
+function workbookAreaScanBudget(cellCount) {
+  return Math.max(MAX_WORKBOOK_AREA_SCAN_MS, cellCount * WORKBOOK_AREA_CELL_TIMEOUT_MS)
 }
 
 /** Escape one cell for a Markdown table (pipe, backslash, newlines, tabs). */
@@ -5450,8 +5499,10 @@ function workbookAreaGuardReason(state, expectedSheetName, phase) {
  * Returns { complete, cells, cellsRead, failedAt? }. A failed cell leaves its
  * entry null so the table marks it [unread]; empty cells are recorded as "".
  */
-async function scanWorkbookAreaCells(target, tabId, frameId, area, expectedSheetName, signal) {
-  const deadline = Date.now() + MAX_WORKBOOK_AREA_SCAN_MS
+async function scanWorkbookAreaCells(target, tabId, frameId, area, expectedSheetName, signal,
+  scanBudgetMs = MAX_WORKBOOK_AREA_SCAN_MS) {
+  const budgetMs = Number.isFinite(scanBudgetMs) && scanBudgetMs >= 0 ? scanBudgetMs : MAX_WORKBOOK_AREA_SCAN_MS
+  const deadline = Date.now() + budgetMs
   const cells = new Array(area.cellCount).fill(null)
   let cellsRead = 0
   let activeIndex = 0

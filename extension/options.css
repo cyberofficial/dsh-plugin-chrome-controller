@@ -320,6 +320,10 @@ summary {
   width: min(100%, 15ch);
 }
 
+#workbook-area-cell-limit {
+  width: min(100%, 15ch);
+}
+
 .timing-example {
   margin-top: 9px;
   font-size: 0.9rem;

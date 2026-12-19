@@ -1,6 +1,10 @@
 import { applyDownloadDialogSetting, readSkipSaveDialogEnabled, saveDownloadDialogSetting } from './download-settings.js'
 import { applyTypeFastSetting, loadTypeFastSettingInto, saveTypeFastEnabled, saveTypeFastSettingOnSubmit } from './type-fast-settings.js'
 import { applyDevtoolsEditSetting, applyDevtoolsInspectSetting, loadDevtoolsSettingsInto, saveDevtoolsSettings } from './devtools-settings.js'
+import {
+  LARGE_WORKBOOK_AREA_CELL_THRESHOLD, MAX_WORKBOOK_AREA_SETTING_CELLS, formatWorkbookAreaScanEstimate,
+  loadWorkbookSettingsInto, saveWorkbookSettings,
+} from './workbook-settings.js'
 import { DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, NOTE_CONTEXT_MATCHING_KEY, normalizeDshOrigin, parseDomainFilterEntries } from './origin.js'
 import './overlay.js'
 
@@ -197,6 +201,11 @@ const devtoolsForm = document.querySelector('#devtools-form')
 const allowDevtoolsInspectInput = document.querySelector('#allow-devtools-inspect')
 const allowDevtoolsEditInput = document.querySelector('#allow-devtools-edit')
 const devtoolsStatusNode = document.querySelector('#devtools-status')
+const workbookSettingsForm = document.querySelector('#workbook-settings-form')
+const workbookAreaCellLimitInput = document.querySelector('#workbook-area-cell-limit')
+const workbookAllowLargeScansInput = document.querySelector('#workbook-allow-large-scans')
+const workbookAreaEstimateNode = document.querySelector('#workbook-area-estimate')
+const workbookSettingsStatusNode = document.querySelector('#workbook-settings-status')
 const groupsNode = document.querySelector('#settings-groups')
 const statusNode = document.querySelector('#status')
 const resetButton = document.querySelector('#reset')
@@ -214,6 +223,7 @@ let savedPairingCode = ''
 let activeTypingPreview
 let typeFastSettingLoaded = false
 let devtoolsSettingsLoaded = false
+let workbookSettingsLoaded = false
 
 const tabs = [...document.querySelectorAll('.settings-tabs [role="tab"]')]
 const panels = tabs.map(tab => document.getElementById(tab.getAttribute('aria-controls')))
@@ -780,6 +790,21 @@ async function initialize() {
     devtoolsStatusNode.textContent = 'Could not load the developer tools settings. Reload this page before changing them.'
     devtoolsStatusNode.dataset.error = 'true'
   }
+  try {
+    const setting = await loadWorkbookSettingsInto(chrome.storage, workbookAreaCellLimitInput, workbookAllowLargeScansInput)
+    workbookSettingsLoaded = setting.available
+    if (!setting.available) {
+      workbookSettingsStatusNode.textContent = 'Could not load the workbook area settings. Reload this page before changing them.'
+      workbookSettingsStatusNode.dataset.error = 'true'
+    }
+  } catch {
+    workbookSettingsLoaded = false
+    if (workbookAreaCellLimitInput !== null) workbookAreaCellLimitInput.disabled = true
+    if (workbookAllowLargeScansInput !== null) workbookAllowLargeScansInput.disabled = true
+    workbookSettingsStatusNode.textContent = 'Could not load the workbook area settings. Reload this page before changing them.'
+    workbookSettingsStatusNode.dataset.error = 'true'
+  }
+  updateWorkbookEstimate()
   const showInitializeError = message => {
     showStatus(fastTypingWarning === '' ? message : fastTypingWarning + ' ' + message, true)
   }
@@ -962,6 +987,69 @@ devtoolsForm.addEventListener('submit', async event => {
   } catch (error) {
     devtoolsStatusNode.textContent = error instanceof Error ? error.message : String(error)
     devtoolsStatusNode.dataset.error = 'true'
+  }
+})
+
+/** Refresh the input bounds and the rough time estimate for the current form state. */
+function updateWorkbookEstimate() {
+  const raw = workbookAreaCellLimitInput.value.trim()
+  const limit = Number(raw)
+  const allowLargeScans = workbookAllowLargeScansInput.checked
+  const maximum = allowLargeScans ? MAX_WORKBOOK_AREA_SETTING_CELLS : LARGE_WORKBOOK_AREA_CELL_THRESHOLD
+  workbookAreaCellLimitInput.max = String(maximum)
+  if (raw === '' || !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_WORKBOOK_AREA_SETTING_CELLS) {
+    workbookAreaEstimateNode.textContent = 'Enter a whole number from 1 to ' + String(MAX_WORKBOOK_AREA_SETTING_CELLS)
+      + ' cells to see a time estimate.'
+    workbookAreaEstimateNode.dataset.error = 'true'
+    return false
+  }
+  if (!allowLargeScans && limit > LARGE_WORKBOOK_AREA_CELL_THRESHOLD) {
+    workbookAreaEstimateNode.textContent = 'Enable "Allow large scans" to use more than '
+      + String(LARGE_WORKBOOK_AREA_CELL_THRESHOLD) + ' cells (100 x 100).'
+    workbookAreaEstimateNode.dataset.error = 'true'
+    return false
+  }
+  workbookAreaEstimateNode.textContent = 'Estimated scan time for ' + String(limit) + ' cells: '
+    + formatWorkbookAreaScanEstimate(limit) + '. The 1020 x 1020 maximum ('
+    + String(MAX_WORKBOOK_AREA_SETTING_CELLS) + ' cells): '
+    + formatWorkbookAreaScanEstimate(MAX_WORKBOOK_AREA_SETTING_CELLS)
+    + '. Actual time varies with Excel and connection responsiveness.'
+  workbookAreaEstimateNode.dataset.error = 'false'
+  return true
+}
+
+workbookAreaCellLimitInput.addEventListener('input', updateWorkbookEstimate)
+workbookAllowLargeScansInput.addEventListener('change', updateWorkbookEstimate)
+
+workbookSettingsForm.addEventListener('submit', async event => {
+  event.preventDefault()
+  if (!workbookSettingsLoaded) {
+    workbookSettingsStatusNode.textContent = 'Could not load the workbook area settings. Reload this page before changing them.'
+    workbookSettingsStatusNode.dataset.error = 'true'
+    return
+  }
+  const allowLargeScans = workbookAllowLargeScansInput.checked
+  const raw = workbookAreaCellLimitInput.value.trim()
+  const limit = Number(raw)
+  const maximum = allowLargeScans ? MAX_WORKBOOK_AREA_SETTING_CELLS : LARGE_WORKBOOK_AREA_CELL_THRESHOLD
+  if (raw === '' || !Number.isSafeInteger(limit) || limit < 1 || limit > maximum) {
+    workbookSettingsStatusNode.textContent = allowLargeScans
+      ? 'Area scan cell limit must be a whole number from 1 to ' + String(MAX_WORKBOOK_AREA_SETTING_CELLS) + '.'
+      : 'Area scan cell limit must be a whole number from 1 to ' + String(LARGE_WORKBOOK_AREA_CELL_THRESHOLD) + ' unless large scans are enabled.'
+    workbookSettingsStatusNode.dataset.error = 'true'
+    updateWorkbookEstimate()
+    return
+  }
+  try {
+    await saveWorkbookSettings(chrome.storage, { areaCellLimit: limit, allowLargeScans })
+    updateWorkbookEstimate()
+    workbookSettingsStatusNode.textContent = 'Workbook settings saved: cell limit ' + String(limit) + ' cells, large scans '
+      + (allowLargeScans ? 'enabled' : 'disabled') + '. Estimated scan time: ' + formatWorkbookAreaScanEstimate(limit)
+      + '. Takes effect on the next area scan.'
+    workbookSettingsStatusNode.dataset.error = 'false'
+  } catch (error) {
+    workbookSettingsStatusNode.textContent = error instanceof Error ? error.message : String(error)
+    workbookSettingsStatusNode.dataset.error = 'true'
   }
 })
 
