@@ -110,6 +110,19 @@ const EXCEL_FOCUS_RETAINED_COMMIT_SAMPLES = 2
 // Pause after the edit-layer retry blurs a leftover focused Name Box before
 // re-dispatching the full selection flow.
 const EXCEL_BLUR_RECOVERY_DELAY_MS = 150
+// Idle keyboard sink inside the Excel Online grid; the area scan uses it to
+// confirm Tab keys land on the grid instead of a retained Name Box.
+const EXCEL_GRID_KEYBOARD_ID = 'gridKeyboardContentEditable_textElement'
+// Workbook area scan (navigation-based range read). The cell cap keeps one Tab
+// walk bounded; live tables such as A1:C8 fit comfortably.
+const MAX_WORKBOOK_AREA_CELLS = 100
+const MAX_WORKBOOK_AREA_CELL_CHARS = 500
+const WORKBOOK_AREA_POLL_MS = 60
+const WORKBOOK_AREA_CELL_TIMEOUT_MS = 1_000
+const MAX_WORKBOOK_AREA_SCAN_MS = 45_000
+// Response upload timeout for a completed area scan; the operation itself can
+// legitimately run longer than the default 10 s response window.
+const WORKBOOK_AREA_RESPONSE_TIMEOUT_MS = 30_000
 const MAX_FIND_QUERY_CHARS = 2_000
 const MAX_FIND_RESULTS = 50
 const MAX_FIND_TEXT_CHARS = 300
@@ -1731,11 +1744,13 @@ function delay(ms, signal) {
 }
 
 /**
- * Response upload timeout. Only operations whose results carry file bytes large enough to need more
- * get it: 10 s plus 10 s per MB of base64. Every other operation keeps the
- * default 10 s.
+ * Response upload timeout. Operations whose results carry file bytes large enough to need more
+ * get it: 10 s plus 10 s per MB of base64. A completed workbook area scan gets a longer fixed
+ * window because its table can be large and its operation may already have run for tens of seconds.
+ * Every other operation keeps the default 10 s.
  */
 function responseTimeoutMs(method, result) {
+  if (method === 'page.workbookSearchArea') return WORKBOOK_AREA_RESPONSE_TIMEOUT_MS
   const carriesFileBytes = method === 'page.fetchFile' || method === 'page.fetchFileRetry'
     || method === 'page.captureDownload'
   if (!carriesFileBytes || typeof result?.base64 !== 'string') return 10_000
@@ -3278,6 +3293,69 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         return editResult
       })
     }
+    case 'page.workbookSearchArea': {
+      const tabId = requireTabId(params.tabId)
+      const requestedFrameId = params.frameId === undefined ? undefined : requireFrameId(params.frameId)
+      const area = requireWorkbookArea(params.address)
+      if (params.sheetName !== undefined
+        && (typeof params.sheetName !== 'string' || params.sheetName.length < 1 || params.sheetName.length > 31)) {
+        throw new Error('sheetName must be a non-empty Excel sheet name of at most 31 characters')
+      }
+      const tab = await chrome.tabs.get(tabId)
+      if (tab.active !== true) throw new Error('Activate the target workbook tab before reading an area')
+      signal?.throwIfAborted()
+      const workbook = await resolveWorkbookFrame(tabId, requestedFrameId)
+      if (workbook.state.provider !== 'excel-online') {
+        throw new Error('Workbook area reads are currently available only for Excel Online')
+      }
+      const frameId = workbook.frameId
+      const expectedSheetName = workbook.state.activeSheetName
+      if (typeof expectedSheetName !== 'string' || expectedSheetName === '') {
+        throw new Error('The active sheet name is unavailable')
+      }
+      if (params.sheetName !== undefined && !sameExcelSheetName(params.sheetName, expectedSheetName)) {
+        throw new Error('The requested sheet does not match the active Excel sheet; sheet switching is not supported')
+      }
+      if (workbook.state.editing === true) throw workbookNavigationEditError(workbook.state)
+
+      // Select the area through the same bounded retry used by edits; for
+      // multi-cell areas this first selects the anchor so Excel's same-range
+      // Go To quirk cannot leave the first Tab on the wrong internal cell.
+      await selectWorkbookArea(tabId, frameId, area, expectedSheetName, signal, policy)
+
+      let scan
+      try {
+        scan = await withDebugger(tabId, target =>
+          scanWorkbookAreaCells(target, tabId, frameId, area, expectedSheetName, signal))
+      } catch (error) {
+        if (signal?.aborted || error?.name === 'AbortError') throw error
+        // The range selection already committed, so return an explicit partial
+        // result rather than losing it to a debugger/attach error.
+        scan = {
+          complete: false,
+          cells: new Array(area.cellCount).fill(null),
+          cellsRead: 0,
+          failedAt: { address: area.cells[0] ?? null, reason: String(error?.message ?? error).slice(0, 240) },
+        }
+      }
+      const rendered = renderWorkbookAreaTable(area, scan.cells)
+      const result = {
+        tabId,
+        frameId,
+        provider: 'excel-online',
+        sheetName: expectedSheetName,
+        address: area.normalized,
+        rowCount: area.rowCount,
+        columnCount: area.columnCount,
+        complete: scan.complete === true,
+        cellsRead: scan.cellsRead,
+        table: rendered.table,
+        values: rendered.values,
+      }
+      if (rendered.truncatedCells.length > 0) result.truncatedCells = rendered.truncatedCells
+      if (scan.complete !== true) result.failedAt = scan.failedAt
+      return result
+    }
     case 'page.workbookValues': {
       const tabId = requireTabId(params.tabId)
       const frameId = requireFrameId(params.frameId)
@@ -4782,14 +4860,12 @@ function requireExcelA1Address(value) {
   }
   const match = /^\$?([A-Za-z]{1,3})\$?([1-9]\d{0,6})(?::\$?([A-Za-z]{1,3})\$?([1-9]\d{0,6}))?$/u.exec(value)
   if (match === null) throw new Error('address must be an A1 cell or range such as A1 or B2:D9')
-  const columnIndex = letters => Array.from(letters.toUpperCase()).reduce(
-    (total, character) => total * 26 + character.charCodeAt(0) - 64, 0)
-  const firstColumn = columnIndex(match[1])
-  const firstRow = Number(match[2])
-  const lastColumn = match[3] === undefined ? firstColumn : columnIndex(match[3])
-  const lastRow = match[4] === undefined ? firstRow : Number(match[4])
-  if (firstColumn > 16_384 || lastColumn > 16_384 || firstRow > 1_048_576 || lastRow > 1_048_576
-    || firstColumn > lastColumn || firstRow > lastRow) {
+  const startColumn = excelColumnIndex(match[1])
+  const startRow = Number(match[2])
+  const endColumn = match[3] === undefined ? startColumn : excelColumnIndex(match[3])
+  const endRow = match[4] === undefined ? startRow : Number(match[4])
+  if (startColumn > 16_384 || endColumn > 16_384 || startRow > 1_048_576 || endRow > 1_048_576
+    || startColumn > endColumn || startRow > endRow) {
     throw new Error('address is outside Excel limits or has its range bounds reversed')
   }
   const normalized = value.replace(/\$/gu, '').toUpperCase()
@@ -4798,7 +4874,116 @@ function requireExcelA1Address(value) {
     normalized,
     // Excel's name box shows the active cell, which is the range's top-left.
     anchor: normalized.includes(':') ? normalized.split(':')[0] : normalized,
+    startRow,
+    endRow,
+    startColumn,
+    endColumn,
   }
+}
+
+/** Convert an Excel column number (1-based) to its letters (1 -> A, 16384 -> XFD). */
+function excelColumnName(columnNumber) {
+  let value = columnNumber
+  let name = ''
+  while (value > 0) {
+    const remainder = (value - 1) % 26
+    name = String.fromCharCode(65 + remainder) + name
+    value = Math.floor((value - 1) / 26)
+  }
+  return name
+}
+
+/** Convert Excel column letters to a 1-based number (A -> 1, XFD -> 16384). */
+function excelColumnIndex(letters) {
+  return Array.from(String(letters).toUpperCase()).reduce(
+    (total, character) => total * 26 + character.charCodeAt(0) - 64, 0)
+}
+
+/**
+ * Validate a requested workbook area and build its row-major cell addresses.
+ * requireExcelA1Address supplies the A1 grammar, Excel row/column bounds, and
+ * parsed numbers, including multi-letter columns such as AA, AZ, and BBZ. The
+ * cell limit keeps one Tab walk bounded.
+ */
+function requireWorkbookArea(value) {
+  const parsed = requireExcelA1Address(value)
+  const { startRow, endRow, startColumn, endColumn } = parsed
+  const rowCount = endRow - startRow + 1
+  const columnCount = endColumn - startColumn + 1
+  const cellCount = rowCount * columnCount
+  if (cellCount > MAX_WORKBOOK_AREA_CELLS) {
+    throw new Error('The requested area has ' + String(cellCount) + ' cells; the workbook area read limit is '
+      + String(MAX_WORKBOOK_AREA_CELLS) + ' cells. Split it into smaller ranges.')
+  }
+  const columnLabels = []
+  for (let column = startColumn; column <= endColumn; column++) columnLabels.push(excelColumnName(column))
+  const cells = []
+  for (let row = startRow; row <= endRow; row++) {
+    for (const columnLabel of columnLabels) cells.push(columnLabel + String(row))
+  }
+  return {
+    normalized: parsed.normalized,
+    anchor: parsed.anchor,
+    startRow,
+    rowCount,
+    columnCount,
+    cellCount,
+    columnLabels,
+    cells,
+  }
+}
+
+/** Escape one cell for a Markdown table (pipe, backslash, newlines, tabs). */
+function escapeMarkdownWorkbookCell(text) {
+  return String(text)
+    .replace(/\\/gu, '\\\\')
+    .replace(/\|/gu, '\\|')
+    .replace(/\r\n|\r|\n/gu, '<br>')
+    .replace(/\t/gu, ' ')
+}
+
+/**
+ * Turn scanned area values into the Markdown reply and values matrix.
+ * A null/undefined entry is an unread cell ([unread] in the table, null in
+ * values). Values are formula-bar strings. Characters are counted as Unicode
+ * code points so an astral character is never split; cells longer than
+ * MAX_WORKBOOK_AREA_CELL_CHARS are capped and listed in truncatedCells, and
+ * visible truncation is marked with "...".
+ */
+function renderWorkbookAreaTable(area, cells) {
+  const cap = MAX_WORKBOOK_AREA_CELL_CHARS
+  const values = []
+  const displayCells = []
+  const truncatedCells = []
+  for (let index = 0; index < area.cellCount; index++) {
+    const value = Array.isArray(cells) ? cells[index] : null
+    if (value === null || value === undefined) {
+      values.push(null)
+      displayCells.push('[unread]')
+      continue
+    }
+    const text = String(value)
+    const codePoints = Array.from(text)
+    const truncated = codePoints.length > cap
+    const kept = truncated ? codePoints.slice(0, cap).join('') : text
+    if (truncated) truncatedCells.push(area.cells[index] ?? null)
+    values.push(kept)
+    displayCells.push(escapeMarkdownWorkbookCell(kept) + (truncated ? '...' : ''))
+  }
+  const rows = []
+  for (let row = 0; row < area.rowCount; row++) {
+    rows.push(values.slice(row * area.columnCount, (row + 1) * area.columnCount))
+  }
+  const lines = [
+    '| × | ' + area.columnLabels.join(' | ') + ' |',
+    '| --- | ' + area.columnLabels.map(() => '---').join(' | ') + ' |',
+  ]
+  for (let row = 0; row < area.rowCount; row++) {
+    const start = row * area.columnCount
+    lines.push('| ' + String(area.startRow + row) + ' | '
+      + displayCells.slice(start, start + area.columnCount).join(' | ') + ' |')
+  }
+  return { table: lines.join('\n'), values: rows, truncatedCells }
 }
 
 function normalizeExcelAddress(value) {
@@ -4897,7 +5082,9 @@ function workbookNavigationEditError(state) {
     editGuard: state.editGuard ?? null,
     focusedControl: state.focusedControl ?? null,
   })
-  return new Error('Workbook navigation stopped because focus is in an editable control. ' + details)
+  // The details include page-derived control state; the prefix lets the plugin
+  // fence this page-authored text instead of surfacing it as extension text.
+  return new Error(PAGE_ERROR_PREFIX + 'Workbook navigation stopped because focus is in an editable control. ' + details)
 }
 
 function requireWorkbookNavigationReady(state) {
@@ -5081,6 +5268,52 @@ async function selectWorkbookCellWithRetry(tabId, frameId, address, sheetName, s
   return navigation
 }
 
+/**
+ * Select the requested area and return the confirmed range navigation result.
+ *
+ * Excel can keep the previous internal active cell after a Name Box Go To to
+ * the range that is already selected: the Name Box and formula bar show the
+ * new anchor, but the next Tab starts from the old active cell (or appears to
+ * do nothing). That breaks the scan's first move. For a multi-cell area, select
+ * the anchor cell first to change the selection away from the range, then
+ * select the full rectangle. Single-cell areas press no Tab and go direct.
+ */
+async function selectWorkbookArea(tabId, frameId, area, expectedSheetName, signal, policy) {
+  if (area.cellCount > 1) {
+    const anchorNavigation = await selectWorkbookCellWithRetry(
+      tabId, frameId, area.anchor, expectedSheetName, signal, policy)
+    if (!isRecord(anchorNavigation) || anchorNavigation.confirmed !== true) {
+      // The navigation reason includes page-derived diagnostics; the prefix
+      // lets the plugin fence the message instead of surfacing it as extension text.
+      throw new Error(PAGE_ERROR_PREFIX + 'Workbook area could not prepare ' + area.anchor + ' for selection: '
+        + String(anchorNavigation?.reason ?? 'the anchor selection was not confirmed'))
+    }
+    const anchorSelection = anchorNavigation.selection
+    if (!isRecord(anchorSelection)
+      || !sameExcelSheetName(anchorSelection.sheetName, expectedSheetName)
+      || normalizeExcelAddress(anchorSelection.address) !== area.anchor) {
+      throw new Error('Workbook area anchor selection did not confirm ' + area.anchor)
+    }
+  }
+  const navigation = await selectWorkbookCellWithRetry(
+    tabId, frameId, area.normalized, expectedSheetName, signal, policy)
+  if (!isRecord(navigation) || navigation.confirmed !== true) {
+    // The navigation reason includes page-derived diagnostics; the prefix lets
+    // the plugin fence the message instead of surfacing it as extension text.
+    throw new Error(PAGE_ERROR_PREFIX + 'Workbook area could not select ' + area.normalized + ': '
+      + String(navigation?.reason ?? 'the selection was not confirmed'))
+  }
+  const selection = navigation.selection
+  const selectionConfirmed = isRecord(selection)
+    && sameExcelSheetName(selection.sheetName, expectedSheetName)
+    && normalizeExcelAddress(selection.address) === area.anchor
+    && (area.cellCount === 1 || normalizeExcelAddress(selection.range) === area.normalized)
+  if (!selectionConfirmed) {
+    throw new Error('Workbook area selection did not confirm the requested range ' + area.normalized)
+  }
+  return navigation
+}
+
 async function settleWorkbookNavigation(tabId, frameId, expectedSheetName, parsedAddress, signal) {
   const deadline = Date.now() + EXCEL_NAVIGATION_SETTLE_TIMEOUT_MS
   const pollSignal = signal ?? new AbortController().signal
@@ -5184,6 +5417,170 @@ async function settleWorkbookNavigation(tabId, frameId, expectedSheetName, parse
     focusRetained,
     recoverable: focusRetained,
     diagnostics,
+  }
+}
+
+/**
+ * Return the failure reason when a scanned workbook state is no longer safe to
+ * read, or null when the scan may continue. phase is 'before' (pre-scan),
+ * 'restore' (after focus-grid), or 'scan' (inside the poll loop).
+ */
+function workbookAreaGuardReason(state, expectedSheetName, phase) {
+  if (state.editing === true) {
+    if (phase === 'restore') return 'A cell edit became active while restoring grid focus'
+    return 'A cell edit became active ' + (phase === 'scan' ? 'during the scan' : 'before the scan could start')
+      + ' (' + String(state.editGuard ?? 'edit guard') + ')'
+  }
+  if (!sameExcelSheetName(state.activeSheetName, expectedSheetName)) {
+    return phase === 'scan'
+      ? 'The active sheet changed during the scan'
+      : 'The active sheet changed before the scan could start'
+  }
+  if (phase === 'scan' && state.focused === true) {
+    return 'Focus moved back to the Name Box during the scan'
+  }
+  return null
+}
+
+/**
+ * Walk the selected workbook rectangle and read one formula-bar value per cell.
+ * The caller must already have selected area.normalized. Every step verifies the
+ * Name Box address (and grid keyboard focus) before recording a value; any
+ * mismatch stops the scan instead of guessing a cell or pressing Tab again.
+ * Returns { complete, cells, cellsRead, failedAt? }. A failed cell leaves its
+ * entry null so the table marks it [unread]; empty cells are recorded as "".
+ */
+async function scanWorkbookAreaCells(target, tabId, frameId, area, expectedSheetName, signal) {
+  const deadline = Date.now() + MAX_WORKBOOK_AREA_SCAN_MS
+  const cells = new Array(area.cellCount).fill(null)
+  let cellsRead = 0
+  let activeIndex = 0
+  const incomplete = (index, reason) => ({
+    complete: false,
+    cells,
+    cellsRead,
+    failedAt: {
+      address: area.cells[index] ?? null,
+      reason: String(reason ?? 'The workbook area scan stopped').slice(0, 240),
+    },
+  })
+  const inspect = async () => {
+    const state = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['inspect'], 'MAIN')
+    if (!isRecord(state) || state.recognized !== true) {
+      throw new Error('The Excel workbook state is unavailable')
+    }
+    return state
+  }
+  try {
+    signal?.throwIfAborted()
+    let state = await inspect()
+    const beforeReason = workbookAreaGuardReason(state, expectedSheetName, 'before')
+    if (beforeReason !== null) return incomplete(0, beforeReason)
+    if (state.focused === true || state.activeElementId !== EXCEL_GRID_KEYBOARD_ID) {
+      let focusedState = null
+      try {
+        focusedState = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['focus-grid'], 'MAIN')
+      } catch (error) {
+        if (signal?.aborted || error?.name === 'AbortError') throw error
+        return incomplete(0, 'The Excel grid keyboard focus could not be restored: '
+          + String(error?.message ?? error))
+      }
+      if (!isRecord(focusedState) || focusedState.error !== undefined) {
+        return incomplete(0, String(focusedState?.error ?? 'The Excel grid keyboard focus could not be restored'))
+      }
+      state = focusedState
+      const restoreReason = workbookAreaGuardReason(state, expectedSheetName, 'restore')
+      if (restoreReason !== null) return incomplete(0, restoreReason)
+    }
+
+    for (let index = 0; index < area.cellCount; index++) {
+      activeIndex = index
+      signal?.throwIfAborted()
+      if (Date.now() >= deadline) return incomplete(index, 'The area scan time budget was reached')
+      if (index > 0) await pressKey(target, KEYS.Tab)
+      const expectedAddress = area.cells[index]
+      const cellDeadline = Math.min(deadline, Date.now() + WORKBOOK_AREA_CELL_TIMEOUT_MS)
+      let previousSignature = null
+      let stableSamples = 0
+      let lastState = null
+      let lastPollError = null
+      let formulaUnavailable = false
+      let read = null
+      while (Date.now() < cellDeadline) {
+        signal?.throwIfAborted()
+        let current
+        try {
+          current = await inspect()
+          lastPollError = null
+        } catch (error) {
+          if (signal?.aborted || error?.name === 'AbortError') throw error
+          lastPollError = String(error?.message ?? error)
+          if (Date.now() >= cellDeadline) break
+          await delay(Math.min(WORKBOOK_AREA_POLL_MS, Math.max(1, cellDeadline - Date.now())),
+            signal ?? new AbortController().signal)
+          continue
+        }
+        lastState = current
+        const guardFailure = workbookAreaGuardReason(current, expectedSheetName, 'scan')
+        if (guardFailure !== null) {
+          read = { ok: false, reason: guardFailure }
+          break
+        }
+        const onExpected = current.nameBoxReady === true
+          && normalizeExcelAddress(current.address) === expectedAddress
+          && current.activeElementId === EXCEL_GRID_KEYBOARD_ID
+        if (onExpected && typeof current.formulaText === 'string') {
+          formulaUnavailable = false
+          const signature = expectedAddress + '|' + current.formulaText
+          stableSamples = signature === previousSignature ? stableSamples + 1 : 1
+          previousSignature = signature
+          if (stableSamples >= 2) {
+            read = { ok: true, value: current.formulaText }
+            break
+          }
+        } else {
+          if (onExpected && typeof current.formulaText !== 'string') formulaUnavailable = true
+          stableSamples = 0
+          previousSignature = null
+        }
+        const remaining = cellDeadline - Date.now()
+        if (remaining <= 0) break
+        await delay(Math.min(WORKBOOK_AREA_POLL_MS, remaining), signal ?? new AbortController().signal)
+      }
+      if (read === null) {
+        const budgetHit = Date.now() >= deadline
+        const shown = lastState === null ? '' : normalizeExcelAddress(lastState.address)
+        const focusMoved = lastState !== null
+          && lastState.focused !== true
+          && lastState.activeElementId !== EXCEL_GRID_KEYBOARD_ID
+        const lastOnExpected = lastState !== null
+          && lastState.focused !== true
+          && lastState.activeElementId === EXCEL_GRID_KEYBOARD_ID
+          && shown === expectedAddress
+        let reason = 'The Name Box did not show ' + expectedAddress + ' within '
+          + String(WORKBOOK_AREA_CELL_TIMEOUT_MS) + ' ms'
+          + (shown === '' ? '' : ' (last shown: ' + shown + ')')
+        if (budgetHit) reason = 'The area scan time budget was reached'
+        else if (lastPollError !== null) reason = 'The workbook state could not be read: ' + lastPollError
+        else if (formulaUnavailable) reason = 'The formula bar value was unavailable for ' + expectedAddress
+        else if (lastOnExpected && lastState.nameBoxReady === true) {
+          reason = 'The formula bar value did not stabilize for ' + expectedAddress + ' within '
+            + String(WORKBOOK_AREA_CELL_TIMEOUT_MS) + ' ms'
+        } else if (focusMoved) reason = 'Keyboard focus left the Excel grid during the scan'
+        else if (lastOnExpected) {
+          reason = 'The Name Box was not ready for ' + expectedAddress + ' within '
+            + String(WORKBOOK_AREA_CELL_TIMEOUT_MS) + ' ms'
+        }
+        return incomplete(index, reason)
+      }
+      if (read.ok !== true) return incomplete(index, read.reason)
+      cells[index] = read.value
+      cellsRead += 1
+    }
+    return { complete: true, cells, cellsRead }
+  } catch (error) {
+    if (signal?.aborted || error?.name === 'AbortError') throw error
+    return incomplete(activeIndex, String(error?.message ?? error))
   }
 }
 
@@ -8974,12 +9371,39 @@ function frameWorkbookNavigationPayload(action, expectedSheetName, expectedAddre
   }
 
   let state = readState()
-  if (!['focus', 'locate', 'formula', 'clear-formula', 'blur'].includes(action)) return state
+  if (!['focus', 'locate', 'formula', 'clear-formula', 'blur', 'focus-grid'].includes(action)) return state
   if (state.recognized !== true) return { ...state, error: 'No workbook was found in this frame' }
   if (action === 'blur') {
     const nameBox = document.querySelector(nameBoxSelector)
     if (nameBox instanceof HTMLInputElement) nameBox.blur()
     return readState()
+  }
+  if (action === 'focus-grid') {
+    // Area scans need keyboard events on the grid. Excel can retain Name Box
+    // focus after a committed Go To (issue #51); move focus to its idle grid
+    // keyboard sink without changing the selected range or cell content.
+    if (state.editing === true) {
+      return { ...state, error: 'The workbook grid cannot be focused while a cell edit is active (' + String(state.editGuard ?? 'edit guard') + ')' }
+    }
+    const nameBox = document.querySelector(nameBoxSelector)
+    if (nameBox !== null && document.activeElement === nameBox && typeof nameBox.blur === 'function') {
+      try { nameBox.blur() } catch {}
+    }
+    const grid = document.querySelector('#gridKeyboardContentEditable_textElement')
+    if (grid === null || grid.isConnected === false || typeof grid.focus !== 'function') {
+      return { ...readState(), error: 'The Excel grid keyboard focus target is unavailable' }
+    }
+    try { grid.focus() } catch (error) {
+      return { ...readState(), error: 'The Excel grid keyboard focus could not be restored: ' + String(error?.message ?? error) }
+    }
+    const next = readState()
+    if (next.editing === true) {
+      return { ...next, error: 'The workbook grid cannot be focused while a cell edit is active (' + String(next.editGuard ?? 'edit guard') + ')' }
+    }
+    if (next.focused === true || next.activeElementId !== 'gridKeyboardContentEditable_textElement') {
+      return { ...next, error: 'The Excel grid keyboard focus could not be restored' }
+    }
+    return next
   }
   if (action === 'clear-formula') {
     const editor = document.querySelector('#formulaBarTextDivId_textElement')

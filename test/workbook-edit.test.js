@@ -19,7 +19,17 @@ function makeButton(disabled) {
   }
 }
 
-function makePayload({ editing = false, activeControl = 'grid' } = {}) {
+function makePayload({
+  editing = false,
+  activeControl = 'grid',
+  gridMissing = false,
+  gridDisconnected = false,
+  gridFocusThrows = false,
+  gridFocusNoop = false,
+  editingAfterFocus = false,
+} = {}) {
+  const calls = { nameBoxBlur: 0, gridFocus: 0 }
+  let editingState = editing
   class FakeInput {
     constructor() {
       this.value = 'A1'
@@ -33,6 +43,10 @@ function makePayload({ editing = false, activeControl = 'grid' } = {}) {
     getClientRects() { return [{ width: 120, height: 20 }] }
     getAttribute(name) { return name === 'aria-expanded' ? 'false' : null }
     focus() { active = this }
+    blur() {
+      if (this === nameBox) calls.nameBoxBlur += 1
+      if (active === this) active = null
+    }
   }
   class FakeTextArea extends FakeInput {}
   const nameBox = new FakeInput()
@@ -56,25 +70,33 @@ function makePayload({ editing = false, activeControl = 'grid' } = {}) {
   }
   const grid = {
     id: 'gridKeyboardContentEditable_textElement',
-    isConnected: true,
+    isConnected: !gridDisconnected,
     isContentEditable: true,
     offsetWidth: 0,
     textContent: '',
     getClientRects: () => [{ width: 1, height: 1 }],
     getAttribute: name => name === 'role' ? 'textbox' : null,
+    focus() {
+      calls.gridFocus += 1
+      if (gridFocusThrows) throw new Error('focus blocked')
+      if (gridFocusNoop) return
+      active = this
+      if (editingAfterFocus) editingState = true
+    },
   }
-  let active = activeControl === 'ribbon' ? ribbonInput : grid
+  let active = activeControl === 'ribbon' ? ribbonInput : activeControl === 'nameBox' ? nameBox : grid
   const document = {
     activeElement: null,
     hasFocus: () => true,
     querySelector(selector) {
       if (selector === '#FormulaBar-NameBox-input') return nameBox
       if (selector === '#formulaBarTextDivId_textElement') return formula
+      if (selector === '#gridKeyboardContentEditable_textElement') return gridMissing ? null : grid
       if (selector === '#m_excelWebRenderer_ewaCtl_m_workbookContextJson') {
         return { value: JSON.stringify({ ActiveSheetName: PANEL }) }
       }
-      if (selector === '#m_excelWebRenderer_ewaCtl_okboxButton') return makeButton(!editing)
-      if (selector === '#m_excelWebRenderer_ewaCtl_cancelboxButton') return makeButton(!editing)
+      if (selector === '#m_excelWebRenderer_ewaCtl_okboxButton') return makeButton(!editingState)
+      if (selector === '#m_excelWebRenderer_ewaCtl_cancelboxButton') return makeButton(!editingState)
       return null
     },
   }
@@ -85,6 +107,7 @@ function makePayload({ editing = false, activeControl = 'grid' } = {}) {
     payloadMatch[0] + '\nreturn frameWorkbookNavigationPayload')(window, location, document, FakeInput, FakeTextArea, () => ({
     display: 'block', visibility: 'visible', opacity: '1',
   }))
+  payload.calls = calls
   return payload
 }
 
@@ -124,6 +147,69 @@ describe('workbook edit state detection', () => {
     assert.equal(matches('DSH test 123', 'DSH test 123'), true)
     assert.equal(matches('686.30', '686.31'), false)
     assert.equal(matches('DSH test 123', 'DSH test 123TEST'), false)
+  })
+})
+
+describe('workbook focus-grid recovery action', () => {
+  it('moves focus from a retained Name Box to the grid keyboard sink', () => {
+    const payload = makePayload({ activeControl: 'nameBox' })
+    const state = payload('focus-grid')
+    assert.equal(state.error, undefined)
+    assert.equal(state.focused, false)
+    assert.equal(state.activeElementId, 'gridKeyboardContentEditable_textElement')
+    assert.equal(state.editing, false)
+    assert.equal(payload.calls.nameBoxBlur, 1)
+    assert.equal(payload.calls.gridFocus, 1)
+  })
+
+  it('refuses to move focus while a cell edit is active', () => {
+    const state = makePayload({ editing: true })('focus-grid')
+    assert.match(String(state.error), /cell edit is active/u)
+  })
+
+  it('reports an unavailable grid focus target when the grid is missing', () => {
+    const payload = makePayload({ activeControl: 'nameBox', gridMissing: true })
+    const state = payload('focus-grid')
+    assert.match(String(state.error), /grid keyboard focus target is unavailable/u)
+    assert.equal(state.activeElementId, null)
+    assert.equal(state.focused, false)
+    assert.equal(payload.calls.nameBoxBlur, 1)
+  })
+
+  it('reports an unavailable grid focus target when the grid is disconnected', () => {
+    const payload = makePayload({ activeControl: 'nameBox', gridDisconnected: true })
+    const state = payload('focus-grid')
+    assert.match(String(state.error), /grid keyboard focus target is unavailable/u)
+    assert.equal(state.activeElementId, null)
+    assert.equal(state.focused, false)
+    assert.equal(payload.calls.gridFocus, 0)
+  })
+
+  it('reports a grid focus exception and leaves focus off the grid', () => {
+    const payload = makePayload({ activeControl: 'nameBox', gridFocusThrows: true })
+    const state = payload('focus-grid')
+    assert.match(String(state.error), /grid keyboard focus could not be restored: focus blocked/u)
+    assert.equal(state.activeElementId, null)
+    assert.equal(state.focused, false)
+    assert.equal(payload.calls.gridFocus, 1)
+  })
+
+  it('reports when focusing the grid is a no-op and focus does not land on the grid', () => {
+    const payload = makePayload({ activeControl: 'nameBox', gridFocusNoop: true })
+    const state = payload('focus-grid')
+    assert.equal(state.error, 'The Excel grid keyboard focus could not be restored')
+    assert.equal(state.activeElementId, null)
+    assert.equal(state.focused, false)
+  })
+
+  it('reports a cell edit that becomes active immediately after grid focus', () => {
+    const payload = makePayload({ activeControl: 'nameBox', editingAfterFocus: true })
+    const state = payload('focus-grid')
+    assert.match(String(state.error), /workbook grid cannot be focused while a cell edit is active/u)
+    assert.match(String(state.error), /editable-control-focus/u)
+    assert.equal(state.editing, true)
+    assert.equal(state.activeElementId, 'gridKeyboardContentEditable_textElement')
+    assert.equal(state.focused, false)
   })
 })
 
