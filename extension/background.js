@@ -19,6 +19,18 @@ import {
   elideDataUrl, sanitizeEvaluationValue,
 } from './evaluation-sanitize.js'
 import { PAGE_ERROR_PREFIX } from './page-content.js'
+import { frameGoogleSheetsPayload } from './google-sheets-page.js'
+import {
+  GOOGLE_SHEETS_MAX_EDIT_VALUE_CHARS,
+  extractAreaCellsFromTsv,
+  googleSheetsEditReadbackMatches,
+  normalizeGoogleSheetsFormulaText,
+  parseGoogleSheetsAddress,
+  renderGoogleSheetsAreaTable,
+  requireGoogleSheetsArea,
+  truncateGoogleSheetsFileText,
+} from './google-sheets.js'
+import { readGoogleSheetsSettings } from './google-sheets-settings.js'
 import { readSkipSaveDialogEnabled } from './download-settings.js'
 import { readDevtoolsEditEnabled, readDevtoolsInspectEnabled } from './devtools-settings.js'
 import {
@@ -37,6 +49,11 @@ import {
 } from './find-accessible.js'
 import { buildFindQueryExpression } from './find-query.js'
 import { readTypeFastEnabled } from './type-fast-settings.js'
+import {
+  DEFAULT_WORKBOOK_AREA_CELLS, LARGE_WORKBOOK_AREA_CELL_THRESHOLD, MAX_WORKBOOK_AREA_COLUMNS,
+  MAX_WORKBOOK_AREA_ROWS, MAX_WORKBOOK_AREA_SETTING_CELLS, formatWorkbookAreaScanEstimate,
+  readWorkbookSettings,
+} from './workbook-settings.js'
 import {
   chooseFrameContext,
   createFrameStamp,
@@ -110,6 +127,69 @@ const EXCEL_FOCUS_RETAINED_COMMIT_SAMPLES = 2
 // Pause after the edit-layer retry blurs a leftover focused Name Box before
 // re-dispatching the full selection flow.
 const EXCEL_BLUR_RECOVERY_DELAY_MS = 150
+// Settle pause after bringing a background workbook tab and its window forward;
+// Excel can drop early input while the newly active tab is becoming visible.
+const WORKBOOK_TAB_ACTIVATION_SETTLE_MS = 1_500
+// Excel Online clipboard commands. Trusted Ctrl+C/Ctrl+X/Ctrl+V keyboard events
+// run the same CopyPasteCommandHandler commands as the grid context menu.
+// Copy/cut write TSV, HTML, and Excel's custom clipboard formats; paste applies
+// whatever is on the clipboard. Cancellation presses Escape.
+const WORKBOOK_CLIPBOARD_ACTIONS = ['copy', 'cut', 'paste', 'cancel']
+const WORKBOOK_CLIPBOARD_SHORTCUTS = {
+  copy: { key: 'c', code: 'KeyC', virtualKey: 67, modifiers: 2 },
+  cut: { key: 'x', code: 'KeyX', virtualKey: 88, modifiers: 2 },
+  paste: { key: 'v', code: 'KeyV', virtualKey: 86, modifiers: 2 },
+}
+// Copy/cut can write synchronously and then replace the clipboard with the rich
+// Excel formats when the server copy finishes. Poll for a clipboard item, then
+// allow a short grace period for the async write. Paste waits for the server
+// apply and checks again for error dialogs before returning.
+const WORKBOOK_CLIPBOARD_COPY_CONFIRM_TIMEOUT_MS = 2_500
+const WORKBOOK_CLIPBOARD_COPY_FALLBACK_WAIT_MS = 800
+const WORKBOOK_CLIPBOARD_COPY_ASYNC_GRACE_MS = 250
+const WORKBOOK_CLIPBOARD_PASTE_SETTLE_MS = 1_800
+const WORKBOOK_CLIPBOARD_PASTE_EXTRA_WAIT_MS = 3_000
+const WORKBOOK_CLIPBOARD_POLL_MS = 120
+// A previous operation can briefly leave Excel's edit controls active; wait
+// this long for the transient guard to clear before failing the command.
+const WORKBOOK_CLIPBOARD_EDIT_GRACE_MS = 1_200
+// Google Sheets tool timing. Its UI is slower than the native Excel frame for
+// some transitions, and range reads wait for the copy event and clipboard store.
+const GOOGLE_SHEETS_SELECT_POLL_MS = 80
+const GOOGLE_SHEETS_SELECT_TIMEOUT_MS = 4_000
+const GOOGLE_SHEETS_COPY_TIMEOUT_MS = 2_500
+// Protected-range and similar prompts can render just after Tab commits or an
+// edit ends. Wait this long after editing stops so a delayed dialog is caught.
+const GOOGLE_SHEETS_EDIT_DIALOG_GRACE_MS = 400
+// Google Sheets clipboard commands. Trusted Ctrl+C/Ctrl+X/Ctrl+V reach the
+// docs-copy/docs-cut/docs-paste controller used by the grid context menu. A
+// page probe captures the native clipboard event's formats and text length
+// (never its text) for verification; paste rejects an event with no payload.
+const GOOGLE_SHEETS_CLIPBOARD_ACTIONS = ['copy', 'cut', 'paste', 'cancel']
+const GOOGLE_SHEETS_CLIPBOARD_SHORTCUTS = {
+  copy: { key: 'c', code: 'KeyC', virtualKey: 67, modifiers: 2 },
+  cut: { key: 'x', code: 'KeyX', virtualKey: 88, modifiers: 2 },
+  paste: { key: 'v', code: 'KeyV', virtualKey: 86, modifiers: 2 },
+}
+const GOOGLE_SHEETS_CLIPBOARD_EVENT_TIMEOUT_MS = 2_500
+const GOOGLE_SHEETS_CLIPBOARD_POLL_MS = 60
+const GOOGLE_SHEETS_CLIPBOARD_WRITE_SETTLE_MS = 300
+const GOOGLE_SHEETS_CLIPBOARD_PASTE_SETTLE_MS = 1_400
+// Idle keyboard sink inside the Excel Online grid; the area scan uses it to
+// confirm Tab keys land on the grid instead of a retained Name Box.
+const EXCEL_GRID_KEYBOARD_ID = 'gridKeyboardContentEditable_textElement'
+// Workbook area scan (navigation-based range read). The per-call cell limit is
+// a user setting (default 100, maximum 1020); the character cap keeps each
+// returned cell bounded.
+const MAX_WORKBOOK_AREA_CELL_CHARS = 500
+const WORKBOOK_AREA_POLL_MS = 60
+const WORKBOOK_AREA_CELL_TIMEOUT_MS = 1_000
+const MAX_WORKBOOK_AREA_SCAN_MS = 45_000
+// Response upload timeout for a completed area scan; the operation itself can
+// legitimately run longer than the default 10 s response window, and a large
+// scan result can add up to about a megabyte of table and values.
+const WORKBOOK_AREA_RESPONSE_TIMEOUT_MS = 30_000
+const WORKBOOK_AREA_RESPONSE_PER_MB_MS = 15_000
 const MAX_FIND_QUERY_CHARS = 2_000
 const MAX_FIND_RESULTS = 50
 const MAX_FIND_TEXT_CHARS = 300
@@ -526,7 +606,7 @@ function typingExamplePlans(name, values) {
 const KEY_MODIFIER_BITS = { alt: 1, ctrl: 2, control: 2, meta: 4, cmd: 4, command: 4, super: 4, shift: 8 }
 
 /**
- * Parse a key name or chord like "Enter", "A", "Ctrl+L", "Control+Shift+ArrowRight".
+ * Parse a key name or chord like "Enter", "A", "Ctrl+l", "Control+Shift+ArrowRight".
  * Returns a key descriptor with a CDP `modifiers` bitmask, or undefined if unsupported.
  * Dangerous browser chords are refused: Alt+F4 (closes the window), Ctrl/Cmd+W and
  * Ctrl+Shift+W (close tab/window), Ctrl+Shift+Q (quit).
@@ -562,6 +642,29 @@ function parseKeyChord(value) {
     text,
     modifiers,
   }
+}
+
+/**
+ * Non-enforcing reminder for a chord written with an uppercase letter.
+ * parseKeyChord treats an uppercase letter as a shifted key, so "Ctrl+C" is
+ * dispatched as Ctrl+Shift+C and is not copy. The requested chord still runs
+ * unchanged; the hint only points at the lowercase form. It stays quiet when
+ * Shift was named explicitly, when the key is not one uppercase ASCII letter,
+ * or when no other modifier is present (a plain capital letter is normal text).
+ */
+function keyChordCaseHint(value) {
+  if (typeof value !== 'string') return undefined
+  const parts = value.split('+').map(part => part.trim()).filter(part => part !== '')
+  if (parts.length < 2) return undefined
+  const modifierNames = parts.slice(0, -1).map(part => part.toLowerCase())
+  if (modifierNames.includes('shift')) return undefined
+  const hasOtherModifier = modifierNames.some(name => ['ctrl', 'control', 'alt', 'meta', 'cmd', 'command', 'super'].includes(name))
+  if (!hasOtherModifier) return undefined
+  const keyName = parts[parts.length - 1]
+  if (!/^[A-Z]$/u.test(keyName)) return undefined
+  const prefix = parts.slice(0, -1).join('+')
+  return 'The uppercase letter ' + keyName + ' adds Shift to this chord, so "' + value + '" is sent as '
+    + prefix + '+Shift+' + keyName + '. Use "' + prefix + '+' + keyName.toLowerCase() + '" unless Shift is intended.'
 }
 
 /** Modifier keys, dispatched around a chord so Chromium's input tracker stays balanced. */
@@ -1731,11 +1834,21 @@ function delay(ms, signal) {
 }
 
 /**
- * Response upload timeout. Only operations whose results carry file bytes large enough to need more
- * get it: 10 s plus 10 s per MB of base64. Every other operation keeps the
- * default 10 s.
+ * Response upload timeout. Operations whose results carry file bytes large enough to need more
+ * get it: 10 s plus 10 s per MB of base64. A completed workbook area scan gets a longer fixed
+ * window because its table can be large and its operation may already have run for tens of seconds.
+ * Every other operation keeps the default 10 s.
  */
 function responseTimeoutMs(method, result) {
+  if (method === 'page.workbookSearchArea') {
+    let payloadChars = 0
+    if (typeof result?.table === 'string') payloadChars += result.table.length
+    if (Array.isArray(result?.values)) {
+      try { payloadChars += JSON.stringify(result.values).length } catch {}
+    }
+    return WORKBOOK_AREA_RESPONSE_TIMEOUT_MS
+      + Math.floor(payloadChars / (1024 * 1024)) * WORKBOOK_AREA_RESPONSE_PER_MB_MS
+  }
   const carriesFileBytes = method === 'page.fetchFile' || method === 'page.fetchFileRetry'
     || method === 'page.captureDownload'
   if (!carriesFileBytes || typeof result?.base64 !== 'string') return 10_000
@@ -2757,7 +2870,37 @@ async function runPageSequence(sequence, signal) {
   return { ok: true, completedSteps: results.length, results }
 }
 
+/**
+ * Make one tab active in its window and bring that window to the front.
+ * Workbook navigation, editing, and scans require a focused tab and window;
+ * calling this at workbook dispatch keeps callers from forgetting to activate
+ * the workbook after working in another tab. Window-focus failures are ignored
+ * so platforms without window activation can still use the active tab.
+ */
+async function activateTab(tabId) {
+  const tab = await chrome.tabs.update(tabId, { active: true })
+  if (Number.isSafeInteger(tab?.windowId)) {
+    await chrome.windows?.update(tab.windowId, { focused: true }).catch(() => {})
+  }
+  return tab
+}
+
 async function dispatchBrowserOperation(method, params, signal, policy) {
+  if (typeof method === 'string' && (method.startsWith('page.workbook') || method === 'page.googleSheets')) {
+    // Every workbook command targets a dedicated Excel Online or Google Sheets
+    // tab. Activate it before validation/resolution and before any UI work so
+    // LLM callers do not have to remember a separate tabs.activate step.
+    signal?.throwIfAborted()
+    const tabId = requireTabId(params?.tabId)
+    const previousTab = await chrome.tabs.get(tabId)
+    await activateTab(tabId)
+    // Switching to a background tab and window takes a moment to settle; wait
+    // before typing or pressing keys so Excel does not drop early keystrokes.
+    if (previousTab?.active !== true) {
+      await delay(WORKBOOK_TAB_ACTIVATION_SETTLE_MS, signal ?? new AbortController().signal)
+    }
+    signal?.throwIfAborted()
+  }
   switch (method) {
     case 'page.formReviewPrepare':
     case 'page.formReviewClick':
@@ -2954,13 +3097,7 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
     }
     case 'tabs.activate': {
       const tabId = requireTabId(params.tabId)
-      const tab = await chrome.tabs.update(tabId, { active: true })
-      // Activating a tab in an unfocused window leaves document.hasFocus()
-      // false, which blocks the focused-input checks used by workbook
-      // navigation and editing. Focus the window too when the API exposes it.
-      if (Number.isSafeInteger(tab.windowId)) {
-        await chrome.windows?.update(tab.windowId, { focused: true }).catch(() => {})
-      }
+      const tab = await activateTab(tabId)
       return { tabId, active: tab.active === true, url: tab.url ?? '' }
     }
     case 'tabs.close': {
@@ -2972,6 +3109,9 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
     case 'page.frames': {
       const tabId = requireTabId(params.tabId)
       return listFrames(tabId)
+    }
+    case 'page.googleSheets': {
+      return await dispatchGoogleSheets(params, signal)
     }
     case 'page.workbookStatus': {
       const tabId = requireTabId(params.tabId)
@@ -3007,8 +3147,6 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         throw new Error('sheetName must be a non-empty Excel sheet name of at most 31 characters')
       }
       const requestedSheetName = params.sheetName
-      const tab = await chrome.tabs.get(tabId)
-      if (tab.active !== true) throw new Error('Activate the target workbook tab before navigating')
       return withDebugger(tabId, async target => {
         signal?.throwIfAborted()
         const workbook = await resolveWorkbookFrame(tabId, requestedFrameId)
@@ -3110,6 +3248,9 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         return settleWorkbookNavigation(tabId, frameId, expectedSheetName, parsedAddress, signal)
       })
     }
+    case 'page.workbookClipboard': {
+      return await dispatchWorkbookClipboard(params, signal, policy)
+    }
     case 'page.workbookEdit': {
       const tabId = requireTabId(params.tabId)
       const requestedFrameId = params.frameId === undefined ? undefined : requireFrameId(params.frameId)
@@ -3130,8 +3271,6 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         && (typeof params.sheetName !== 'string' || params.sheetName.length < 1 || params.sheetName.length > 31)) {
         throw new Error('sheetName must be a non-empty Excel sheet name of at most 31 characters')
       }
-      const tab = await chrome.tabs.get(tabId)
-      if (tab.active !== true) throw new Error('Activate the target workbook tab before editing')
       const workbook = await resolveWorkbookFrame(tabId, requestedFrameId)
       if (workbook.state.provider !== 'excel-online') {
         throw new Error('Workbook cell editing is currently available only for Excel Online')
@@ -3277,6 +3416,70 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         }
         return editResult
       })
+    }
+    case 'page.workbookSearchArea': {
+      const tabId = requireTabId(params.tabId)
+      const requestedFrameId = params.frameId === undefined ? undefined : requireFrameId(params.frameId)
+      const workbookSettings = await readWorkbookSettings(chrome.storage)
+      const area = requireWorkbookArea(
+        params.address, workbookSettings.areaCellLimit, workbookSettings.allowLargeScans)
+      if (params.sheetName !== undefined
+        && (typeof params.sheetName !== 'string' || params.sheetName.length < 1 || params.sheetName.length > 31)) {
+        throw new Error('sheetName must be a non-empty Excel sheet name of at most 31 characters')
+      }
+      signal?.throwIfAborted()
+      const workbook = await resolveWorkbookFrame(tabId, requestedFrameId)
+      if (workbook.state.provider !== 'excel-online') {
+        throw new Error('Workbook area reads are currently available only for Excel Online')
+      }
+      const frameId = workbook.frameId
+      const expectedSheetName = workbook.state.activeSheetName
+      if (typeof expectedSheetName !== 'string' || expectedSheetName === '') {
+        throw new Error('The active sheet name is unavailable')
+      }
+      if (params.sheetName !== undefined && !sameExcelSheetName(params.sheetName, expectedSheetName)) {
+        throw new Error('The requested sheet does not match the active Excel sheet; sheet switching is not supported')
+      }
+      if (workbook.state.editing === true) throw workbookNavigationEditError(workbook.state)
+
+      // Select the area through the same bounded retry used by edits; for
+      // multi-cell areas this first selects the anchor so Excel's same-range
+      // Go To quirk cannot leave the first Tab on the wrong internal cell.
+      await selectWorkbookArea(tabId, frameId, area, expectedSheetName, signal, policy)
+
+      const scanBudgetMs = workbookAreaScanBudget(area.cellCount)
+      let scan
+      try {
+        scan = await withDebugger(tabId, target =>
+          scanWorkbookAreaCells(target, tabId, frameId, area, expectedSheetName, signal, scanBudgetMs))
+      } catch (error) {
+        if (signal?.aborted || error?.name === 'AbortError') throw error
+        // The range selection already committed, so return an explicit partial
+        // result rather than losing it to a debugger/attach error.
+        scan = {
+          complete: false,
+          cells: new Array(area.cellCount).fill(null),
+          cellsRead: 0,
+          failedAt: { address: area.cells[0] ?? null, reason: String(error?.message ?? error).slice(0, 240) },
+        }
+      }
+      const rendered = renderWorkbookAreaTable(area, scan.cells)
+      const result = {
+        tabId,
+        frameId,
+        provider: 'excel-online',
+        sheetName: expectedSheetName,
+        address: area.normalized,
+        rowCount: area.rowCount,
+        columnCount: area.columnCount,
+        complete: scan.complete === true,
+        cellsRead: scan.cellsRead,
+        table: rendered.table,
+        values: rendered.values,
+      }
+      if (rendered.truncatedCells.length > 0) result.truncatedCells = rendered.truncatedCells
+      if (scan.complete !== true) result.failedAt = scan.failedAt
+      return result
     }
     case 'page.workbookValues': {
       const tabId = requireTabId(params.tabId)
@@ -3629,7 +3832,7 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         // Try the real Ctrl+V when the clipboard write succeeded; verify by reading the field back.
         if (clipboardEnabled && clipboardError === undefined) {
           await focusTarget()
-          const chord = parseKeyChord('Control+V')
+          const chord = parseKeyChord('Control+v')
           if (chord === undefined) throw new Error('Could not build the paste key chord')
           await pressKey(target, chord)
           const after = await readFieldText(target, params.selector)
@@ -4300,11 +4503,18 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
       const tabId = requireTabId(params.tabId)
       const key = KEYS[params.key] ?? parseKeyChord(params.key)
       if (key === undefined) {
-        throw new Error('The requested key is not supported; use a key name (Enter, Tab, Escape, arrows, Home, End, PageUp, PageDown, Space, letters, digits) or a chord like Ctrl+L, Control+Shift+ArrowRight. Window/tab-closing chords (Alt+F4, Ctrl+W, Cmd+W, Ctrl+Shift+Q) are refused')
+        throw new Error('The requested key is not supported; use a key name (Enter, Tab, Escape, arrows, Home, End, PageUp, PageDown, Space, letters, digits) or a chord like Ctrl+l, Control+Shift+ArrowRight (lowercase chord letters do not add Shift). Window/tab-closing chords (Alt+F4, Ctrl+W, Cmd+W, Ctrl+Shift+Q) are refused')
       }
       return withDebugger(tabId, async target => {
         await pressKey(target, key)
-        return { tabId, key: params.key, pressed: true, modifiers: key.modifiers ?? 0 }
+        const hint = keyChordCaseHint(params.key)
+        return {
+          tabId,
+          key: params.key,
+          pressed: true,
+          modifiers: key.modifiers ?? 0,
+          ...(hint === undefined ? {} : { hint }),
+        }
       })
     }
     case 'page.screenshot': {
@@ -4782,14 +4992,12 @@ function requireExcelA1Address(value) {
   }
   const match = /^\$?([A-Za-z]{1,3})\$?([1-9]\d{0,6})(?::\$?([A-Za-z]{1,3})\$?([1-9]\d{0,6}))?$/u.exec(value)
   if (match === null) throw new Error('address must be an A1 cell or range such as A1 or B2:D9')
-  const columnIndex = letters => Array.from(letters.toUpperCase()).reduce(
-    (total, character) => total * 26 + character.charCodeAt(0) - 64, 0)
-  const firstColumn = columnIndex(match[1])
-  const firstRow = Number(match[2])
-  const lastColumn = match[3] === undefined ? firstColumn : columnIndex(match[3])
-  const lastRow = match[4] === undefined ? firstRow : Number(match[4])
-  if (firstColumn > 16_384 || lastColumn > 16_384 || firstRow > 1_048_576 || lastRow > 1_048_576
-    || firstColumn > lastColumn || firstRow > lastRow) {
+  const startColumn = excelColumnIndex(match[1])
+  const startRow = Number(match[2])
+  const endColumn = match[3] === undefined ? startColumn : excelColumnIndex(match[3])
+  const endRow = match[4] === undefined ? startRow : Number(match[4])
+  if (startColumn > 16_384 || endColumn > 16_384 || startRow > 1_048_576 || endRow > 1_048_576
+    || startColumn > endColumn || startRow > endRow) {
     throw new Error('address is outside Excel limits or has its range bounds reversed')
   }
   const normalized = value.replace(/\$/gu, '').toUpperCase()
@@ -4798,7 +5006,147 @@ function requireExcelA1Address(value) {
     normalized,
     // Excel's name box shows the active cell, which is the range's top-left.
     anchor: normalized.includes(':') ? normalized.split(':')[0] : normalized,
+    startRow,
+    endRow,
+    startColumn,
+    endColumn,
   }
+}
+
+/** Convert an Excel column number (1-based) to its letters (1 -> A, 16384 -> XFD). */
+function excelColumnName(columnNumber) {
+  let value = columnNumber
+  let name = ''
+  while (value > 0) {
+    const remainder = (value - 1) % 26
+    name = String.fromCharCode(65 + remainder) + name
+    value = Math.floor((value - 1) / 26)
+  }
+  return name
+}
+
+/** Convert Excel column letters to a 1-based number (A -> 1, XFD -> 16384). */
+function excelColumnIndex(letters) {
+  return Array.from(String(letters).toUpperCase()).reduce(
+    (total, character) => total * 26 + character.charCodeAt(0) - 64, 0)
+}
+
+/**
+ * Validate a requested workbook area and build its row-major cell addresses.
+ * requireExcelA1Address supplies the A1 grammar, Excel row/column bounds, and
+ * parsed numbers, including multi-letter columns such as AA, AZ, and BBZ.
+ *
+ * Hard shape cap: 1020 rows by 1020 columns (1,040,400 cells). Scans over
+ * 100 x 100 cells (10,000 cells) require the large-scan setting, and the
+ * configured cell limit (default 100) applies on top of that. Address arrays
+ * are only built after those checks pass.
+ */
+function requireWorkbookArea(value, maxCells = DEFAULT_WORKBOOK_AREA_CELLS, allowLargeScans = false) {
+  const parsed = requireExcelA1Address(value)
+  const { startRow, endRow, startColumn, endColumn } = parsed
+  const rowCount = endRow - startRow + 1
+  const columnCount = endColumn - startColumn + 1
+  if (rowCount > MAX_WORKBOOK_AREA_ROWS || columnCount > MAX_WORKBOOK_AREA_COLUMNS) {
+    throw new Error('The requested area is ' + String(rowCount) + ' rows x ' + String(columnCount)
+      + ' columns; the maximum workbook area is ' + String(MAX_WORKBOOK_AREA_ROWS) + ' rows x '
+      + String(MAX_WORKBOOK_AREA_COLUMNS) + ' columns (1,040,400 cells). Split it into smaller ranges.')
+  }
+  const cellCount = rowCount * columnCount
+  // A malformed limit falls back to the default, never to an unlimited scan.
+  const limit = Number.isSafeInteger(maxCells) && maxCells >= 1 && maxCells <= MAX_WORKBOOK_AREA_SETTING_CELLS
+    ? maxCells : DEFAULT_WORKBOOK_AREA_CELLS
+  if (cellCount > LARGE_WORKBOOK_AREA_CELL_THRESHOLD && allowLargeScans !== true) {
+    const raiseLimit = cellCount > limit
+      ? ' Enable "Allow large scans" in Chrome Controller settings (Spreadsheet Settings tab, Excel Online section) and raise the area scan cell limit to at least ' + String(cellCount) + ' cells.'
+      : ' Enable "Allow large scans" in Chrome Controller settings (Spreadsheet Settings tab, Excel Online section).'
+    const largeScanCells = String(LARGE_WORKBOOK_AREA_CELL_THRESHOLD).replace(/\B(?=(\d{3})+(?!\d))/gu, ',')
+    throw new Error('The requested area has ' + String(cellCount) + ' cells; scans over 100 x 100 cells ('
+      + largeScanCells + ' cells) are disabled by default.' + raiseLimit
+      + ' Estimated scan time: ' + formatWorkbookAreaScanEstimate(cellCount) + '.')
+  }
+  if (cellCount > limit) {
+    throw new Error('The requested area has ' + String(cellCount) + ' cells; the workbook area read limit is '
+      + String(limit) + ' cells. Split it into smaller ranges.')
+  }
+  const columnLabels = []
+  for (let column = startColumn; column <= endColumn; column++) columnLabels.push(excelColumnName(column))
+  const cells = []
+  for (let row = startRow; row <= endRow; row++) {
+    for (const columnLabel of columnLabels) cells.push(columnLabel + String(row))
+  }
+  return {
+    normalized: parsed.normalized,
+    anchor: parsed.anchor,
+    startRow,
+    rowCount,
+    columnCount,
+    cellCount,
+    columnLabels,
+    cells,
+  }
+}
+
+/**
+ * Total scan budget. The 45 s base covers small areas; larger configured
+ * limits grow the budget by one per-cell timeout per cell, up to about 12 days
+ * for the 1020 x 1020 maximum, so a slow but successful scan is not cut off
+ * early by the extension itself.
+ */
+function workbookAreaScanBudget(cellCount) {
+  return Math.max(MAX_WORKBOOK_AREA_SCAN_MS, cellCount * WORKBOOK_AREA_CELL_TIMEOUT_MS)
+}
+
+/** Escape one cell for a Markdown table (pipe, backslash, newlines, tabs). */
+function escapeMarkdownWorkbookCell(text) {
+  return String(text)
+    .replace(/\\/gu, '\\\\')
+    .replace(/\|/gu, '\\|')
+    .replace(/\r\n|\r|\n/gu, '<br>')
+    .replace(/\t/gu, ' ')
+}
+
+/**
+ * Turn scanned area values into the Markdown reply and values matrix.
+ * A null/undefined entry is an unread cell ([unread] in the table, null in
+ * values). Values are formula-bar strings. Characters are counted as Unicode
+ * code points so an astral character is never split; cells longer than
+ * MAX_WORKBOOK_AREA_CELL_CHARS are capped and listed in truncatedCells, and
+ * visible truncation is marked with "...".
+ */
+function renderWorkbookAreaTable(area, cells) {
+  const cap = MAX_WORKBOOK_AREA_CELL_CHARS
+  const values = []
+  const displayCells = []
+  const truncatedCells = []
+  for (let index = 0; index < area.cellCount; index++) {
+    const value = Array.isArray(cells) ? cells[index] : null
+    if (value === null || value === undefined) {
+      values.push(null)
+      displayCells.push('[unread]')
+      continue
+    }
+    const text = String(value)
+    const codePoints = Array.from(text)
+    const truncated = codePoints.length > cap
+    const kept = truncated ? codePoints.slice(0, cap).join('') : text
+    if (truncated) truncatedCells.push(area.cells[index] ?? null)
+    values.push(kept)
+    displayCells.push(escapeMarkdownWorkbookCell(kept) + (truncated ? '...' : ''))
+  }
+  const rows = []
+  for (let row = 0; row < area.rowCount; row++) {
+    rows.push(values.slice(row * area.columnCount, (row + 1) * area.columnCount))
+  }
+  const lines = [
+    '| × | ' + area.columnLabels.join(' | ') + ' |',
+    '| --- | ' + area.columnLabels.map(() => '---').join(' | ') + ' |',
+  ]
+  for (let row = 0; row < area.rowCount; row++) {
+    const start = row * area.columnCount
+    lines.push('| ' + String(area.startRow + row) + ' | '
+      + displayCells.slice(start, start + area.columnCount).join(' | ') + ' |')
+  }
+  return { table: lines.join('\n'), values: rows, truncatedCells }
 }
 
 function normalizeExcelAddress(value) {
@@ -4820,6 +5168,937 @@ function workbookEditReadbackMatches(requested, actual) {
 function sameExcelSheetName(left, right) {
   return typeof left === 'string' && typeof right === 'string'
     && left.toLowerCase() === right.toLowerCase()
+}
+
+
+/**
+ * Wait for a transient Excel edit guard to clear, then require a clean
+ * non-editing state. Persisted edit controls mean the user is mid-edit.
+ */
+async function waitForWorkbookClipboardReady(tabId, frameId, expectedSheetName, signal) {
+  let state = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['inspect'], 'MAIN')
+  if (!isRecord(state) || state.recognized !== true) throw new Error('The Excel workbook frame is unavailable')
+  if (!sameExcelSheetName(state.activeSheetName, expectedSheetName)) {
+    throw new Error('The active sheet changed before the clipboard command could start')
+  }
+  const deadline = Date.now() + WORKBOOK_CLIPBOARD_EDIT_GRACE_MS
+  while (state.editing === true && Date.now() < deadline) {
+    signal?.throwIfAborted()
+    await delay(EXCEL_NAVIGATION_POLL_MS, signal ?? new AbortController().signal)
+    state = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['inspect'], 'MAIN')
+    if (!isRecord(state) || state.recognized !== true) throw new Error('The Excel workbook frame is unavailable')
+    if (!sameExcelSheetName(state.activeSheetName, expectedSheetName)) {
+      throw new Error('The active sheet changed before the clipboard command could start')
+    }
+  }
+  if (state.editing === true) throw workbookNavigationEditError(state)
+  return state
+}
+
+/**
+ * Move keyboard focus to Excel's idle grid sink without changing the selected
+ * range. Clipboard shortcuts only reach the grid's command handler when the
+ * grid has focus; a retained Name Box would swallow them.
+ */
+async function focusWorkbookClipboardGrid(tabId, frameId, expectedSheetName) {
+  const focused = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['focus-grid'], 'MAIN')
+  if (!isRecord(focused) || typeof focused.error === 'string') {
+    throw new Error(PAGE_ERROR_PREFIX + String(focused?.error ?? 'The Excel grid keyboard focus could not be restored'))
+  }
+  if (!sameExcelSheetName(focused.activeSheetName, expectedSheetName)) {
+    throw new Error('The active sheet changed before the clipboard command could run')
+  }
+  if (focused.editing === true) throw workbookNavigationEditError(focused)
+  if (focused.activeElementId !== EXCEL_GRID_KEYBOARD_ID) {
+    throw new Error('The Excel grid did not take keyboard focus')
+  }
+  return focused
+}
+
+/** Send one trusted Excel clipboard shortcut through CDP. */
+async function sendWorkbookClipboardShortcut(tabId, action, signal) {
+  const key = WORKBOOK_CLIPBOARD_SHORTCUTS[action]
+  if (key === undefined) throw new Error('Unsupported workbook clipboard action: ' + String(action))
+  await withDebugger(tabId, async target => {
+    signal?.throwIfAborted()
+    await delay(60, signal ?? new AbortController().signal)
+    await pressKey(target, key)
+  })
+}
+
+/**
+ * Read only clipboard format names, text length, and Excel-format presence from
+ * the page. Content stays in the page; page-level clipboard failures become an
+ * unavailable summary instead of leaking a page error string.
+ */
+async function inspectWorkbookClipboardSummary(tabId, frameId) {
+  const unavailable = { available: false, formats: [], textLength: 0, hasText: false, hasExcelFormats: false }
+  try {
+    const payload = await runInFrame(tabId, frameId, frameWorkbookClipboardPayload, ['clipboard-summary'], 'MAIN')
+    if (!isRecord(payload) || payload.available !== true || !Array.isArray(payload.formats)) return unavailable
+    return {
+      available: true,
+      formats: payload.formats.filter(type => typeof type === 'string').slice(0, 32).map(type => type.slice(0, 80)),
+      textLength: Number.isFinite(payload.textLength) ? Math.max(0, Math.trunc(payload.textLength)) : 0,
+      hasText: payload.hasText === true,
+      hasExcelFormats: payload.hasExcelFormats === true,
+    }
+  } catch {
+    return unavailable
+  }
+}
+
+/** Return page-authored dialog text, capped; callers must fence it in errors. */
+async function inspectWorkbookClipboardDialogs(tabId, frameId) {
+  try {
+    const payload = await runInFrame(tabId, frameId, frameWorkbookClipboardPayload, ['dialogs'], 'MAIN')
+    if (!isRecord(payload) || !Array.isArray(payload.dialogs)) return []
+    return payload.dialogs.filter(text => typeof text === 'string' && text.trim() !== '').slice(0, 4)
+  } catch {
+    return []
+  }
+}
+
+function workbookClipboardDialogError(dialogs) {
+  return new Error(PAGE_ERROR_PREFIX + 'Excel is showing a dialog: ' + dialogs.join(' | ').slice(0, 400))
+}
+
+function workbookClipboardSummaryResult(summary) {
+  return {
+    formats: summary.formats,
+    textLength: summary.textLength,
+    hasText: summary.hasText,
+    hasExcelFormats: summary.hasExcelFormats,
+  }
+}
+
+/**
+ * After Ctrl+C/Ctrl+X, poll until the clipboard contains something (Excel
+ * formats on the normal async path, or text on a fallback path). When the
+ * clipboard cannot be inspected, wait a shorter fixed period and report
+ * verification as unavailable rather than failing a dispatched command.
+ */
+async function confirmWorkbookClipboardWrite(tabId, frameId, signal) {
+  const deadline = Date.now() + WORKBOOK_CLIPBOARD_COPY_CONFIRM_TIMEOUT_MS
+  let lastSummary = { available: false, formats: [], textLength: 0, hasText: false, hasExcelFormats: false }
+  while (Date.now() < deadline) {
+    signal?.throwIfAborted()
+    const dialogs = await inspectWorkbookClipboardDialogs(tabId, frameId)
+    if (dialogs.length > 0) throw workbookClipboardDialogError(dialogs)
+    const summary = await inspectWorkbookClipboardSummary(tabId, frameId)
+    lastSummary = summary
+    if (summary.available === true) {
+      if (summary.formats.length > 0 || summary.textLength > 0) {
+        // The sync phase is on the clipboard; give the async rich-content write
+        // a brief grace period before returning to the caller.
+        await delay(WORKBOOK_CLIPBOARD_COPY_ASYNC_GRACE_MS, signal ?? new AbortController().signal)
+        return { summary, verified: true }
+      }
+    } else {
+      await delay(WORKBOOK_CLIPBOARD_COPY_FALLBACK_WAIT_MS, signal ?? new AbortController().signal)
+      return { summary, verified: null }
+    }
+    await delay(WORKBOOK_CLIPBOARD_POLL_MS, signal ?? new AbortController().signal)
+  }
+  const lateDialogs = await inspectWorkbookClipboardDialogs(tabId, frameId)
+  if (lateDialogs.length > 0) throw workbookClipboardDialogError(lateDialogs)
+  return { summary: lastSummary, verified: lastSummary.available === true ? false : null }
+}
+
+/**
+ * Wait for a paste to apply and settle. Returns the observed post-paste state.
+ * Error dialogs abort immediately; an edit guard that persists past the extra
+ * wait is reported rather than claiming a clean paste.
+ */
+async function waitForWorkbookClipboardPaste(tabId, frameId, expectedSheetName, signal) {
+  const minimumDeadline = Date.now() + WORKBOOK_CLIPBOARD_PASTE_SETTLE_MS
+  const finalDeadline = minimumDeadline + WORKBOOK_CLIPBOARD_PASTE_EXTRA_WAIT_MS
+  let lastState = null
+  while (Date.now() <= finalDeadline) {
+    signal?.throwIfAborted()
+    const dialogs = await inspectWorkbookClipboardDialogs(tabId, frameId)
+    if (dialogs.length > 0) throw workbookClipboardDialogError(dialogs)
+    let state = null
+    try {
+      state = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['inspect'], 'MAIN')
+    } catch {
+      state = null
+    }
+    if (isRecord(state) && state.recognized === true) {
+      if (!sameExcelSheetName(state.activeSheetName, expectedSheetName)) {
+        throw new Error('The active sheet changed during paste')
+      }
+      lastState = state
+      if (Date.now() >= minimumDeadline && state.editing !== true) {
+        await delay(160, signal ?? new AbortController().signal)
+        const lateDialogs = await inspectWorkbookClipboardDialogs(tabId, frameId)
+        if (lateDialogs.length > 0) throw workbookClipboardDialogError(lateDialogs)
+        return state
+      }
+    }
+    await delay(WORKBOOK_CLIPBOARD_POLL_MS, signal ?? new AbortController().signal)
+  }
+  if (lastState?.editing === true) throw workbookNavigationEditError(lastState)
+  if (lastState === null) throw new Error('The workbook state could not be read after pasting')
+  return lastState
+}
+
+/**
+ * Excel Online clipboard tool. Copy/cut/paste are triggered through trusted
+ * Ctrl+C/Ctrl+X/Ctrl+V key events after selecting the target through the name
+ * box and focusing Excel's grid keyboard sink. The commands are the same
+ * CopyPasteCommandHandler commands used by the grid context menu.
+ */
+async function dispatchWorkbookClipboard(params, signal, policy) {
+  const tabId = requireTabId(params.tabId)
+  const requestedFrameId = params.frameId === undefined ? undefined : requireFrameId(params.frameId)
+  const action = params.action
+  if (typeof action !== 'string' || !WORKBOOK_CLIPBOARD_ACTIONS.includes(action)) {
+    throw new Error('action must be one of ' + WORKBOOK_CLIPBOARD_ACTIONS.join(', '))
+  }
+  const requestedAddress = params.address === undefined ? null : requireExcelA1Address(params.address)
+  if (params.sheetName !== undefined
+    && (typeof params.sheetName !== 'string' || params.sheetName.length < 1 || params.sheetName.length > 31)) {
+    throw new Error('sheetName must be a non-empty Excel sheet name of at most 31 characters')
+  }
+  if (action !== 'cancel' && !(await clipboardAccessAllowed())) {
+    throw new Error('Clipboard access is disabled. Enable Clipboard access in the extension Settings page to use Excel workbook clipboard commands.')
+  }
+  signal?.throwIfAborted()
+  const workbook = await resolveWorkbookFrame(tabId, requestedFrameId)
+  if (workbook.state.provider !== 'excel-online') {
+    throw new Error('Workbook clipboard commands are currently available only for Excel Online')
+  }
+  const frameId = workbook.frameId
+  let expectedSheetName = workbook.state.activeSheetName
+  if (typeof expectedSheetName !== 'string' || expectedSheetName === '') {
+    throw new Error('The active Excel sheet name is unavailable')
+  }
+  if (params.sheetName !== undefined) {
+    if (!sameExcelSheetName(params.sheetName, expectedSheetName)) {
+      throw new Error('The requested sheet does not match the active Excel sheet; sheet switching is not supported')
+    }
+    expectedSheetName = params.sheetName
+  }
+  let state = await waitForWorkbookClipboardReady(tabId, frameId, expectedSheetName, signal)
+
+  if (action === 'cancel') {
+    await focusWorkbookClipboardGrid(tabId, frameId, expectedSheetName)
+    const dialogs = await inspectWorkbookClipboardDialogs(tabId, frameId)
+    if (dialogs.length > 0) throw workbookClipboardDialogError(dialogs)
+    await withDebugger(tabId, async target => {
+      signal?.throwIfAborted()
+      await pressKey(target, KEYS.Escape)
+    })
+    await delay(350, signal ?? new AbortController().signal)
+    let after = null
+    try {
+      after = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['inspect'], 'MAIN')
+    } catch {
+      after = null
+    }
+    if (!isRecord(after) || after.recognized !== true) after = state
+    return {
+      tabId,
+      frameId,
+      provider: 'excel-online',
+      action: 'cancel',
+      sheetName: expectedSheetName,
+      confirmed: true,
+      cancelled: true,
+      address: normalizeExcelAddress(after.address) || null,
+      selection: {
+        sheetName: after.activeSheetName ?? expectedSheetName,
+        address: after.address ?? null,
+      },
+    }
+  }
+
+  let clipboardSummary = null
+  if (action === 'paste') {
+    clipboardSummary = await inspectWorkbookClipboardSummary(tabId, frameId)
+    if (clipboardSummary.available === true && clipboardSummary.formats.length === 0 && clipboardSummary.textLength === 0) {
+      throw new Error('The clipboard is empty. Copy an Excel range or write text to the clipboard before pasting.')
+    }
+  }
+
+  let selection
+  let targetAddress
+  if (requestedAddress !== null) {
+    const navigation = await selectWorkbookCellWithRetry(
+      tabId, frameId, requestedAddress.normalized, expectedSheetName, signal, policy)
+    if (!isRecord(navigation) || navigation.confirmed !== true) {
+      throw new Error(PAGE_ERROR_PREFIX + 'Workbook clipboard could not select ' + requestedAddress.normalized + ': '
+        + String(navigation?.reason ?? 'the selection was not confirmed'))
+    }
+    selection = navigation.selection
+    targetAddress = requestedAddress.normalized
+  } else {
+    if (typeof state.address !== 'string' || state.address === '') {
+      throw new Error('The current workbook selection is unavailable in the name box')
+    }
+    selection = { sheetName: expectedSheetName, address: state.address }
+    targetAddress = normalizeExcelAddress(state.address) || state.address
+  }
+
+  await focusWorkbookClipboardGrid(tabId, frameId, expectedSheetName)
+  const preDialogs = await inspectWorkbookClipboardDialogs(tabId, frameId)
+  if (preDialogs.length > 0) throw workbookClipboardDialogError(preDialogs)
+
+  if (action === 'paste') {
+    await sendWorkbookClipboardShortcut(tabId, 'paste', signal)
+    const after = await waitForWorkbookClipboardPaste(tabId, frameId, expectedSheetName, signal)
+    const result = {
+      tabId,
+      frameId,
+      provider: 'excel-online',
+      action,
+      sheetName: expectedSheetName,
+      address: targetAddress,
+      confirmed: true,
+      selection: {
+        sheetName: after.activeSheetName ?? expectedSheetName,
+        address: after.address ?? null,
+      },
+    }
+    if (clipboardSummary?.available === true) result.clipboard = workbookClipboardSummaryResult(clipboardSummary)
+    else result.clipboardVerification = 'unavailable'
+    return result
+  }
+
+  await sendWorkbookClipboardShortcut(tabId, action, signal)
+  const confirmation = await confirmWorkbookClipboardWrite(tabId, frameId, signal)
+  if (confirmation.verified === false) {
+    throw new Error('Excel did not write the selection to the clipboard. Check the selection and grid focus, then retry.')
+  }
+  const result = {
+    tabId,
+    frameId,
+    provider: 'excel-online',
+    action,
+    sheetName: expectedSheetName,
+    address: targetAddress,
+    confirmed: true,
+    selection,
+    clipboardVerified: confirmation.verified,
+  }
+  if (confirmation.summary.available === true) result.clipboard = workbookClipboardSummaryResult(confirmation.summary)
+  else result.clipboardVerification = 'unavailable'
+  if (action === 'cut') result.pending = true
+  return result
+}
+
+// ---------------------------------------------------------------------------
+// Experimental Google Sheets tool (page.googleSheets). Kept separate from the
+// Excel workbook handlers so the existing workbook_* tools and their payloads
+// are not changed. All page-derived text in errors is fenced with
+// PAGE_ERROR_PREFIX; range reads use the Clipboard setting and restore it.
+// ---------------------------------------------------------------------------
+
+async function inspectGoogleSheetsState(tabId) {
+  const state = await runInFrame(tabId, 0, frameGoogleSheetsPayload, ['state'], 'MAIN')
+  if (!isRecord(state)) throw new Error('The Google Sheets frame returned no state')
+  if (state.recognized !== true) throw new Error('The requested tab is not a Google Sheets spreadsheet')
+  return state
+}
+
+async function requireGoogleSheetsMainFrame(tabId) {
+  let frame
+  try {
+    frame = await chrome.webNavigation.getFrame({ tabId, frameId: 0 })
+  } catch {
+    throw new Error('The requested tab is not a Google Sheets spreadsheet')
+  }
+  if (!isGoogleSheetsUrl(frame?.url)) throw new Error('The requested tab is not a Google Sheets spreadsheet')
+}
+
+function sameGoogleSheetsSheetName(left, right) {
+  return typeof left === 'string' && typeof right === 'string'
+    && left.trim().toLowerCase() === right.trim().toLowerCase()
+}
+
+function requireGoogleSheetsSheet(state, requestedSheetName) {
+  if (typeof state.activeSheetName !== 'string' || state.activeSheetName === '') {
+    throw new Error('The active Google Sheets sheet name is unavailable')
+  }
+  if (requestedSheetName !== undefined && !sameGoogleSheetsSheetName(state.activeSheetName, requestedSheetName)) {
+    throw new Error('The requested sheet does not match the active Google Sheets sheet; sheet switching is not supported')
+  }
+  return state.activeSheetName
+}
+
+function throwGoogleSheetsDialog(state) {
+  throw new Error(PAGE_ERROR_PREFIX + 'Google Sheets shows a dialog: ' + String(state?.dialogText ?? '').slice(0, 240)
+    + '. Dismiss or respond to the dialog in Chrome before retrying.')
+}
+
+function googleSheetsEditingError() {
+  return new Error('Google Sheets is currently editing a cell. Commit or cancel the edit, or set discardExistingEdit: true.')
+}
+
+function googleSheetsSelectionCovers(selection, requested) {
+  return selection.startRow <= requested.startRow && selection.endRow >= requested.endRow
+    && selection.startColumn <= requested.startColumn && selection.endColumn >= requested.endColumn
+}
+
+async function saveGoogleSheetsClipboard(tabId) {
+  if (!(await clipboardAccessAllowed())) {
+    throw new Error('Google Sheets range reads use the clipboard. Enable Clipboard access in the extension Settings page after acknowledging the risks, then retry.')
+  }
+  let original
+  try {
+    original = await readClipboardFromTab(tabId)
+  } catch (error) {
+    throw new Error('Could not read the current clipboard before copying the Google Sheets range: ' + String(error?.message ?? error))
+  }
+  if (!isRecord(original) || typeof original.text !== 'string') {
+    throw new Error('Could not read the current clipboard before copying the Google Sheets range')
+  }
+  return original.text
+}
+
+async function copyGoogleSheetsSelectionWithOriginal(tabId, originalText, signal) {
+  let captured = null
+  let failure = null
+  try {
+    const armed = await runInFrame(tabId, 0, frameGoogleSheetsPayload, ['arm-copy'], 'MAIN')
+    if (!isRecord(armed) || armed.armed !== true) throw new Error('The Google Sheets copy listener could not be armed')
+    await delay(120, signal ?? new AbortController().signal)
+    await withDebugger(tabId, async target => {
+      await pressKey(target, { key: 'c', code: 'KeyC', virtualKey: 67, modifiers: 2 })
+    })
+    const deadline = Date.now() + GOOGLE_SHEETS_COPY_TIMEOUT_MS
+    while (Date.now() < deadline) {
+      signal?.throwIfAborted()
+      const probe = await runInFrame(tabId, 0, frameGoogleSheetsPayload, ['read-copy'], 'MAIN')
+      if (isRecord(probe) && probe.captured === true) {
+        captured = {
+          text: typeof probe.text === 'string' ? probe.text : '',
+          types: Array.isArray(probe.types) ? probe.types : [],
+        }
+        break
+      }
+      await delay(60, signal ?? new AbortController().signal)
+    }
+    if (captured === null) {
+      throw new Error('Google Sheets did not copy the selected range; make sure the range is selected in the grid and retry')
+    }
+  } catch (error) {
+    failure = error
+  }
+  await runInFrame(tabId, 0, frameGoogleSheetsPayload, ['clear-copy'], 'MAIN').catch(() => {})
+  let restoreFailure = null
+  try {
+    await clipboardOperation('write', originalText)
+  } catch (error) {
+    restoreFailure = error
+  }
+  if (failure) {
+    if (restoreFailure) {
+      throw new Error(String(failure.message ?? failure) + ' The original clipboard also could not be restored.')
+    }
+    throw failure
+  }
+  if (restoreFailure) {
+    throw new Error('The Google Sheets range was copied but the original clipboard could not be restored. Copy the desired content again if needed.')
+  }
+  return captured
+}
+
+async function selectGoogleSheetsRange(tabId, address, expectedSheetName, signal) {
+  const requested = parseGoogleSheetsAddress(address)
+  return withDebugger(tabId, async target => {
+    signal?.throwIfAborted()
+    let state = await inspectGoogleSheetsState(tabId)
+    if (state.dialogVisible) throwGoogleSheetsDialog(state)
+    if (state.editing) throw googleSheetsEditingError()
+    if (!sameGoogleSheetsSheetName(state.activeSheetName, expectedSheetName)) {
+      throw new Error('The active Google Sheets sheet changed before navigation')
+    }
+    const located = await runInFrame(tabId, 0, frameGoogleSheetsPayload, ['locate-name-box'], 'MAIN')
+    if (!isRecord(located)) throw new Error('The Google Sheets name box could not be located')
+    if (typeof located.error === 'string') throw new Error(located.error)
+    const point = located.nameBoxPoint
+    if (!Number.isFinite(point?.x) || !Number.isFinite(point?.y)) {
+      throw new Error('The Google Sheets name box has no clickable point')
+    }
+    if (located.nameBoxObscured === true) {
+      throw new Error('The Google Sheets name box is covered or outside the viewport')
+    }
+    signal?.throwIfAborted()
+    await dispatchClickAt(target, tabId, point.x, point.y)
+    state = await inspectGoogleSheetsState(tabId)
+    if (state.dialogVisible) throwGoogleSheetsDialog(state)
+    if (state.editing) throw googleSheetsEditingError()
+    if (state.nameBoxFocused !== true) throw new Error('The Google Sheets name box did not take focus')
+    await pressKey(target, { key: 'a', code: 'KeyA', virtualKey: 65, modifiers: 2 })
+    let previousCharacter = ''
+    for (const character of requested.normalized) {
+      signal?.throwIfAborted()
+      await typeCharacter(target, character, previousCharacter, 0, FAST_TYPE_SETTINGS, signal)
+      previousCharacter = character
+    }
+    state = await inspectGoogleSheetsState(tabId)
+    if (state.dialogVisible) throwGoogleSheetsDialog(state)
+    if (state.nameBoxFocused !== true) throw new Error('The Google Sheets name box lost focus before Enter')
+    if (String(state.nameBox ?? '').replace(/\s+/gu, '').toUpperCase() !== requested.normalized) {
+      throw new Error('The Google Sheets name box does not contain the requested address; Enter was not pressed')
+    }
+    await pressKey(target, KEYS.Enter)
+    const deadline = Date.now() + GOOGLE_SHEETS_SELECT_TIMEOUT_MS
+    while (Date.now() < deadline) {
+      signal?.throwIfAborted()
+      state = await inspectGoogleSheetsState(tabId)
+      if (state.dialogVisible) throwGoogleSheetsDialog(state)
+      if (!sameGoogleSheetsSheetName(state.activeSheetName, expectedSheetName)) {
+        throw new Error('The active Google Sheets sheet changed during navigation')
+      }
+      if (state.nameBoxFocused !== true && state.nameBoxReady === true
+        && typeof state.nameBox === 'string' && state.nameBox !== '') {
+        let actual = null
+        try { actual = parseGoogleSheetsAddress(state.nameBox) } catch {}
+        if (actual !== null && googleSheetsSelectionCovers(actual, requested)) {
+          return { state, requested, selection: actual }
+        }
+      }
+      await delay(GOOGLE_SHEETS_SELECT_POLL_MS, signal ?? new AbortController().signal)
+    }
+    throw new Error('Google Sheets did not confirm selecting ' + requested.normalized
+      + '; the address may be outside the sheet bounds or the selection may still be pending')
+  })
+}
+
+async function readGoogleSheetsArea(tabId, area, expectedSheetName, signal) {
+  const originalText = await saveGoogleSheetsClipboard(tabId)
+  const selected = await selectGoogleSheetsRange(tabId, area.normalized, expectedSheetName, signal)
+  const captured = await copyGoogleSheetsSelectionWithOriginal(tabId, originalText, signal)
+  const extracted = extractAreaCellsFromTsv(captured.text, area, selected.selection.normalized)
+  return { cells: extracted.cells, selection: extracted.selection, state: selected.state, copyTypes: captured.types }
+}
+
+async function dispatchGoogleSheetsEdit(tabId, params, expectedSheetName, signal) {
+  const parsed = parseGoogleSheetsAddress(params.address)
+  if (parsed.isRange) throw new Error('address must be a single Google Sheets cell such as B14')
+  if (typeof params.value !== 'string' || params.value.length > GOOGLE_SHEETS_MAX_EDIT_VALUE_CHARS) {
+    throw new Error('value must be a string of at most ' + String(GOOGLE_SHEETS_MAX_EDIT_VALUE_CHARS) + ' characters')
+  }
+  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\t\r\n]/u.test(params.value)) {
+    throw new Error('value must be a single line and must not contain control characters or tabs')
+  }
+  if (params.discardExistingEdit !== undefined && typeof params.discardExistingEdit !== 'boolean') {
+    throw new Error('discardExistingEdit must be a boolean')
+  }
+  let state = await inspectGoogleSheetsState(tabId)
+  if (state.dialogVisible) throwGoogleSheetsDialog(state)
+  const activeSheet = requireGoogleSheetsSheet(state, expectedSheetName)
+  if (state.editing) {
+    if (params.discardExistingEdit !== true) throw googleSheetsEditingError()
+    await withDebugger(tabId, async target => {
+      await pressKey(target, KEYS.Escape)
+    })
+    const discardDeadline = Date.now() + GOOGLE_SHEETS_SELECT_TIMEOUT_MS
+    let discarded = false
+    while (Date.now() < discardDeadline) {
+      signal?.throwIfAborted()
+      state = await inspectGoogleSheetsState(tabId)
+      if (state.dialogVisible) throwGoogleSheetsDialog(state)
+      if (state.editing !== true) { discarded = true; break }
+      await delay(GOOGLE_SHEETS_SELECT_POLL_MS, signal ?? new AbortController().signal)
+    }
+    if (!discarded) throw new Error('The current Google Sheets edit could not be discarded')
+  }
+  await selectGoogleSheetsRange(tabId, parsed.normalized, activeSheet, signal)
+  await withDebugger(tabId, async target => {
+    signal?.throwIfAborted()
+    await delay(100, signal ?? new AbortController().signal)
+    if (params.value === '') {
+      await pressKey(target, KEYS.Delete)
+    } else {
+      await typeFastIntoTarget(target, params.value, signal)
+      await pressKey(target, KEYS.Tab)
+    }
+  })
+  let settledState = null
+  let editEndedAt = null
+  const settleDeadline = Date.now() + GOOGLE_SHEETS_SELECT_TIMEOUT_MS + 1_000
+  while (Date.now() < settleDeadline) {
+    signal?.throwIfAborted()
+    state = await inspectGoogleSheetsState(tabId)
+    if (state.dialogVisible) throwGoogleSheetsDialog(state)
+    if (state.editing !== true) {
+      if (editEndedAt === null) editEndedAt = Date.now()
+      if (Date.now() - editEndedAt >= GOOGLE_SHEETS_EDIT_DIALOG_GRACE_MS) {
+        settledState = state
+        break
+      }
+    } else {
+      editEndedAt = null
+    }
+    await delay(GOOGLE_SHEETS_SELECT_POLL_MS, signal ?? new AbortController().signal)
+  }
+  if (settledState === null) {
+    throw new Error('Google Sheets is still editing ' + parsed.normalized + '; the edit was not committed')
+  }
+  let actual = null
+  try { actual = typeof settledState.nameBox === 'string' ? parseGoogleSheetsAddress(settledState.nameBox) : null } catch {}
+  if (actual === null || !googleSheetsSelectionCovers(actual, parsed)) {
+    const reselected = await selectGoogleSheetsRange(tabId, parsed.normalized, activeSheet, signal)
+    settledState = reselected.state
+    actual = reselected.selection
+  }
+  const text = normalizeGoogleSheetsFormulaText(settledState.formulaText)
+  const verified = googleSheetsEditReadbackMatches(params.value, text)
+  const selectionSheet = settledState.activeSheetName ?? activeSheet
+  const result = {
+    tabId,
+    frameId: 0,
+    provider: 'google-sheets',
+    requested: { sheetName: activeSheet, address: parsed.normalized },
+    committed: true,
+    verified,
+    selection: {
+      sheetName: selectionSheet,
+      address: actual.normalized,
+      ...(actual.isRange ? { range: actual.normalized } : {}),
+    },
+    readback: text === null
+      ? null
+      : { address: actual.normalized, sheetName: selectionSheet, text, editing: false },
+  }
+  if (text === null) result.readbackReason = 'readback-unavailable'
+  state = await inspectGoogleSheetsState(tabId)
+  if (state.dialogVisible) throwGoogleSheetsDialog(state)
+  return result
+}
+
+async function dispatchGoogleSheetsRead(action, tabId, params, expectedSheetName, signal) {
+  const sheetsSettings = await readGoogleSheetsSettings(chrome.storage)
+  const area = requireGoogleSheetsArea(params.address, sheetsSettings.areaCellLimit, sheetsSettings.allowLargeReads)
+  const read = await readGoogleSheetsArea(tabId, area, expectedSheetName, signal)
+  const rendered = renderGoogleSheetsAreaTable(area, read.cells)
+  const selectionSheet = read.state.activeSheetName ?? expectedSheetName
+  const base = {
+    tabId,
+    frameId: 0,
+    provider: 'google-sheets',
+    sheetName: selectionSheet,
+    address: area.normalized,
+    rowCount: area.rowCount,
+    columnCount: area.columnCount,
+    selection: {
+      sheetName: selectionSheet,
+      address: read.selection.normalized,
+      ...(read.selection.isRange ? { range: read.selection.normalized } : {}),
+    },
+    source: 'clipboard-tsv',
+    fieldAvailability: { displayed: true, raw: false, formulas: false },
+    limits: { areaCellLimit: sheetsSettings.areaCellLimit, allowLargeReads: sheetsSettings.allowLargeReads },
+  }
+  if (action === 'values') {
+    return {
+      ...base,
+      cellsRead: area.cellCount,
+      values: rendered.values,
+      ...(rendered.truncatedCells.length > 0 ? { truncatedCells: rendered.truncatedCells } : {}),
+    }
+  }
+  return {
+    ...base,
+    complete: true,
+    cellsRead: area.cellCount,
+    table: rendered.table,
+    values: rendered.values,
+    ...(rendered.truncatedCells.length > 0 ? { truncatedCells: rendered.truncatedCells } : {}),
+  }
+}
+
+async function armGoogleSheetsClipboardProbe(tabId, guardEmptyPaste = false) {
+  const args = guardEmptyPaste ? ['arm-clipboard', true] : ['arm-clipboard']
+  const armed = await runInFrame(tabId, 0, frameGoogleSheetsPayload, args, 'MAIN')
+  if (!isRecord(armed) || armed.armed !== true) {
+    throw new Error('The Google Sheets clipboard event listener could not be armed')
+  }
+}
+
+async function clearGoogleSheetsClipboardProbe(tabId) {
+  try {
+    await runInFrame(tabId, 0, frameGoogleSheetsPayload, ['clear-clipboard-probe'], 'MAIN')
+  } catch {
+    // Best effort; the probe is inert once the action returns.
+  }
+}
+
+/**
+ * Wait for the native clipboard event produced by Ctrl+C/X/V and summarize its
+ * formats and text length without returning clipboard content.
+ */
+async function waitForGoogleSheetsClipboardEvent(tabId, expectedType, signal) {
+  const deadline = Date.now() + GOOGLE_SHEETS_CLIPBOARD_EVENT_TIMEOUT_MS
+  while (Date.now() < deadline) {
+    signal?.throwIfAborted()
+    let probe = null
+    try {
+      probe = await runInFrame(tabId, 0, frameGoogleSheetsPayload, ['read-clipboard-probe'], 'MAIN')
+    } catch {
+      probe = null
+    }
+    if (isRecord(probe) && Array.isArray(probe.events)) {
+      const event = probe.events.find(item => isRecord(item) && item.type === expectedType)
+      if (event !== undefined) {
+        const formats = Array.isArray(event.types)
+          ? event.types.filter(type => typeof type === 'string' && type !== '').slice(0, 40)
+          : []
+        const textLength = Number.isFinite(event.textLength) ? Math.max(0, Math.trunc(event.textLength)) : 0
+        const fileCount = Number.isFinite(event.fileCount) ? Math.max(0, Math.trunc(event.fileCount)) : 0
+        return {
+          event: expectedType,
+          formats,
+          textLength,
+          fileCount,
+          hasText: formats.includes('text/plain') || textLength > 0,
+          hasInternalFormats: formats.some(type => type.startsWith('application/x-vnd.google')
+            || type.startsWith('web application/x-vnd.google')),
+        }
+      }
+    }
+    await delay(GOOGLE_SHEETS_CLIPBOARD_POLL_MS, signal ?? new AbortController().signal)
+  }
+  return null
+}
+
+function googleSheetsClipboardSelection(address, sheetName) {
+  return {
+    sheetName,
+    address: address.normalized,
+    ...(address.isRange ? { range: address.normalized } : {}),
+  }
+}
+
+/**
+ * Google Sheets clipboard tool. Copy/cut/paste are triggered by trusted
+ * Ctrl+C/Ctrl+X/Ctrl+V key events after selecting the target in the Name Box;
+ * these reach the same docs-copy/docs-cut/docs-paste controller as the grid
+ * context menu. Cut leaves the source in place until a paste resolves it.
+ */
+async function dispatchGoogleSheetsClipboard(tabId, action, params, expectedSheet, signal) {
+  let state = await inspectGoogleSheetsState(tabId)
+  if (state.dialogVisible) throwGoogleSheetsDialog(state)
+  if (!sameGoogleSheetsSheetName(state.activeSheetName, expectedSheet)) {
+    throw new Error('The active Google Sheets sheet changed before the clipboard command could start')
+  }
+  if (state.editing) throw googleSheetsEditingError()
+  if (action !== 'cancel' && !(await clipboardAccessAllowed())) {
+    throw new Error('Clipboard access is disabled. Enable Clipboard access in the extension Settings page to use Google Sheets clipboard commands.')
+  }
+
+  let targetAddress = null
+  if (action !== 'cancel' && typeof params.address === 'string' && params.address.trim() !== '') {
+    targetAddress = parseGoogleSheetsAddress(params.address).normalized
+  }
+  if (targetAddress === null) {
+    let current = null
+    if (typeof state.nameBox === 'string' && state.nameBox.trim() !== '') {
+      try { current = parseGoogleSheetsAddress(state.nameBox) } catch {}
+    }
+    if (current !== null) targetAddress = current.normalized
+    else if (action !== 'cancel') throw new Error('The current Google Sheets selection is unavailable in the name box')
+  }
+
+  let selected = null
+  if (targetAddress !== null) {
+    selected = await selectGoogleSheetsRange(tabId, targetAddress, expectedSheet, signal)
+    state = selected.state
+    if (state.dialogVisible) throwGoogleSheetsDialog(state)
+    if (state.editing) throw googleSheetsEditingError()
+  }
+
+  if (action === 'cancel') {
+    await withDebugger(tabId, async target => {
+      signal?.throwIfAborted()
+      await delay(60, signal ?? new AbortController().signal)
+      await pressKey(target, KEYS.Escape)
+    })
+    await delay(350, signal ?? new AbortController().signal)
+    let after = null
+    try { after = await inspectGoogleSheetsState(tabId) } catch { after = null }
+    if (!isRecord(after)) after = state
+    if (after.dialogVisible === true) throwGoogleSheetsDialog(after)
+    let afterParsed = null
+    try { afterParsed = typeof after.nameBox === 'string' ? parseGoogleSheetsAddress(after.nameBox) : null } catch {}
+    return {
+      tabId,
+      frameId: 0,
+      provider: 'google-sheets',
+      action: 'cancel',
+      sheetName: expectedSheet,
+      confirmed: true,
+      cancelled: true,
+      ...(targetAddress === null ? {} : { address: targetAddress }),
+      selection: afterParsed === null
+        ? { sheetName: after.activeSheetName ?? expectedSheet, address: after.nameBox ?? null }
+        : googleSheetsClipboardSelection(afterParsed, after.activeSheetName ?? expectedSheet),
+    }
+  }
+
+  const shortcut = GOOGLE_SHEETS_CLIPBOARD_SHORTCUTS[action]
+  if (shortcut === undefined) throw new Error('Unsupported Google Sheets clipboard action: ' + String(action))
+  let clipboardEvent = null
+  await armGoogleSheetsClipboardProbe(tabId, action === 'paste')
+  try {
+    await withDebugger(tabId, async target => {
+      signal?.throwIfAborted()
+      await delay(80, signal ?? new AbortController().signal)
+      await pressKey(target, shortcut)
+    })
+    const expectedEvent = action === 'paste' ? 'paste' : action
+    clipboardEvent = await waitForGoogleSheetsClipboardEvent(tabId, expectedEvent, signal)
+    if (clipboardEvent === null) {
+      let current = null
+      try { current = await inspectGoogleSheetsState(tabId) } catch { current = null }
+      if (isRecord(current) && current.dialogVisible === true) throwGoogleSheetsDialog(current)
+      throw new Error('Google Sheets did not produce a clipboard ' + action + ' event; make sure the range is selected in the grid and retry')
+    }
+    if (action === 'paste' && clipboardEvent.formats.length === 0 && clipboardEvent.textLength === 0
+      && clipboardEvent.fileCount === 0) {
+      throw new Error('The clipboard is empty. Copy a Google Sheets range or write text to the clipboard before pasting.')
+    }
+    if (action === 'copy' || action === 'cut') {
+      if (clipboardEvent.formats.length === 0 && clipboardEvent.textLength === 0 && clipboardEvent.fileCount === 0) {
+        throw new Error('Google Sheets did not put the selection on the clipboard')
+      }
+      await delay(GOOGLE_SHEETS_CLIPBOARD_WRITE_SETTLE_MS, signal ?? new AbortController().signal)
+    } else {
+      await delay(GOOGLE_SHEETS_CLIPBOARD_PASTE_SETTLE_MS, signal ?? new AbortController().signal)
+    }
+  } finally {
+    await clearGoogleSheetsClipboardProbe(tabId)
+  }
+
+  let after = null
+  try { after = await inspectGoogleSheetsState(tabId) } catch { after = null }
+  if (isRecord(after) && after.dialogVisible === true) throwGoogleSheetsDialog(after)
+  let afterParsed = null
+  try { afterParsed = isRecord(after) && typeof after.nameBox === 'string' ? parseGoogleSheetsAddress(after.nameBox) : null } catch {}
+  const selectionSheet = (isRecord(after) ? after.activeSheetName : null) ?? expectedSheet
+  const parsedSelection = action === 'paste'
+    ? (afterParsed ?? selected.selection)
+    : selected.selection
+  const result = {
+    tabId,
+    frameId: 0,
+    provider: 'google-sheets',
+    action,
+    sheetName: expectedSheet,
+    address: targetAddress,
+    confirmed: true,
+    selection: googleSheetsClipboardSelection(parsedSelection, selectionSheet),
+    clipboard: clipboardEvent,
+    clipboardVerified: true,
+  }
+  if (action === 'cut') result.pending = true
+  return result
+}
+
+async function dispatchGoogleSheets(params, signal) {
+  if (!isRecord(params)) throw new Error('Google Sheets parameters are required')
+  const action = params.action
+  const actions = ['status', 'navigate', 'edit', 'copy', 'cut', 'paste', 'cancel', 'values', 'search_area', 'probe', 'file']
+  if (typeof action !== 'string' || !actions.includes(action)) {
+    throw new Error('action must be one of ' + actions.join(', '))
+  }
+  const tabId = requireTabId(params.tabId)
+  if (params.sheetName !== undefined
+    && (typeof params.sheetName !== 'string' || params.sheetName.length < 1 || params.sheetName.length > 100)) {
+    throw new Error('sheetName must be a non-empty Google Sheets sheet name of at most 100 characters')
+  }
+  await requireGoogleSheetsMainFrame(tabId)
+
+  if (action === 'status') {
+    const state = await inspectGoogleSheetsState(tabId)
+    const limits = await readGoogleSheetsSettings(chrome.storage)
+    return {
+      tabId,
+      frameId: 0,
+      ...state,
+      clipboardAccess: await clipboardAccessAllowed(),
+      limits: {
+        areaCellLimit: limits.areaCellLimit,
+        allowLargeReads: limits.allowLargeReads,
+        available: limits.available,
+      },
+      capabilities: {
+        status: true, navigate: true, edit: true, copy: true, cut: true, paste: true, cancel: true,
+        values: true, searchArea: true, probe: true, file: true,
+      },
+    }
+  }
+  if (action === 'probe') {
+    const payload = await runInFrame(tabId, 0, frameGoogleSheetsPayload, ['probe'], 'MAIN')
+    if (!isRecord(payload)) throw new Error('The Google Sheets frame returned no probe result')
+    const limits = await readGoogleSheetsSettings(chrome.storage)
+    return {
+      tabId,
+      frameId: 0,
+      clipboardAccess: await clipboardAccessAllowed(),
+      limits: { areaCellLimit: limits.areaCellLimit, allowLargeReads: limits.allowLargeReads, available: limits.available },
+      ...payload,
+    }
+  }
+  if (action === 'file') {
+    let state = await inspectGoogleSheetsState(tabId)
+    if (state.dialogVisible) throwGoogleSheetsDialog(state)
+    const activeSheet = requireGoogleSheetsSheet(state, params.sheetName)
+    const payload = await runInFrame(tabId, 0, frameGoogleSheetsPayload, ['fetch-csv'], 'MAIN')
+    if (!isRecord(payload)) throw new Error('The Google Sheets frame returned no CSV result')
+    if (typeof payload.error === 'string') throw new Error(payload.error)
+    const truncated = truncateGoogleSheetsFileText(payload.text)
+    const result = {
+      tabId,
+      frameId: 0,
+      provider: 'google-sheets',
+      sheetName: payload.sheetName ?? activeSheet,
+      kind: 'text',
+      format: 'csv',
+      text: truncated.text,
+      truncated: truncated.truncated,
+      source: 'gviz-csv',
+    }
+    if (truncated.truncated) result.originalChars = Array.from(String(payload.text ?? '')).length
+    return result
+  }
+
+  if (['navigate', 'edit', 'values', 'search_area'].includes(action)
+    && (typeof params.address !== 'string' || params.address.trim() === '')) {
+    throw new Error('address is required for the ' + action + ' action')
+  }
+  let state = await inspectGoogleSheetsState(tabId)
+  if (state.dialogVisible) throwGoogleSheetsDialog(state)
+  const expectedSheet = requireGoogleSheetsSheet(state, params.sheetName)
+  if (state.editing && action !== 'edit') throw googleSheetsEditingError()
+  if (GOOGLE_SHEETS_CLIPBOARD_ACTIONS.includes(action)) {
+    return await dispatchGoogleSheetsClipboard(tabId, action, params, expectedSheet, signal)
+  }
+  if (action === 'navigate') {
+    const selected = await selectGoogleSheetsRange(tabId, params.address, expectedSheet, signal)
+    return {
+      tabId,
+      frameId: 0,
+      provider: 'google-sheets',
+      requested: { sheetName: expectedSheet, address: selected.requested.normalized },
+      confirmed: true,
+      selection: {
+        sheetName: selected.state.activeSheetName ?? expectedSheet,
+        address: selected.selection.normalized,
+        ...(selected.selection.isRange ? { range: selected.selection.normalized } : {}),
+      },
+      confirmationSignal: 'name-box-selected',
+    }
+  }
+  if (action === 'edit') return await dispatchGoogleSheetsEdit(tabId, params, expectedSheet, signal)
+  if (action === 'values' || action === 'search_area') {
+    return await dispatchGoogleSheetsRead(action, tabId, params, expectedSheet, signal)
+  }
+  throw new Error('Unsupported Google Sheets action')
 }
 
 async function resolveWorkbookFrame(tabId, requestedFrameId) {
@@ -4897,7 +6176,9 @@ function workbookNavigationEditError(state) {
     editGuard: state.editGuard ?? null,
     focusedControl: state.focusedControl ?? null,
   })
-  return new Error('Workbook navigation stopped because focus is in an editable control. ' + details)
+  // The details include page-derived control state; the prefix lets the plugin
+  // fence this page-authored text instead of surfacing it as extension text.
+  return new Error(PAGE_ERROR_PREFIX + 'Workbook navigation stopped because focus is in an editable control. ' + details)
 }
 
 function requireWorkbookNavigationReady(state) {
@@ -5081,6 +6362,52 @@ async function selectWorkbookCellWithRetry(tabId, frameId, address, sheetName, s
   return navigation
 }
 
+/**
+ * Select the requested area and return the confirmed range navigation result.
+ *
+ * Excel can keep the previous internal active cell after a Name Box Go To to
+ * the range that is already selected: the Name Box and formula bar show the
+ * new anchor, but the next Tab starts from the old active cell (or appears to
+ * do nothing). That breaks the scan's first move. For a multi-cell area, select
+ * the anchor cell first to change the selection away from the range, then
+ * select the full rectangle. Single-cell areas press no Tab and go direct.
+ */
+async function selectWorkbookArea(tabId, frameId, area, expectedSheetName, signal, policy) {
+  if (area.cellCount > 1) {
+    const anchorNavigation = await selectWorkbookCellWithRetry(
+      tabId, frameId, area.anchor, expectedSheetName, signal, policy)
+    if (!isRecord(anchorNavigation) || anchorNavigation.confirmed !== true) {
+      // The navigation reason includes page-derived diagnostics; the prefix
+      // lets the plugin fence the message instead of surfacing it as extension text.
+      throw new Error(PAGE_ERROR_PREFIX + 'Workbook area could not prepare ' + area.anchor + ' for selection: '
+        + String(anchorNavigation?.reason ?? 'the anchor selection was not confirmed'))
+    }
+    const anchorSelection = anchorNavigation.selection
+    if (!isRecord(anchorSelection)
+      || !sameExcelSheetName(anchorSelection.sheetName, expectedSheetName)
+      || normalizeExcelAddress(anchorSelection.address) !== area.anchor) {
+      throw new Error('Workbook area anchor selection did not confirm ' + area.anchor)
+    }
+  }
+  const navigation = await selectWorkbookCellWithRetry(
+    tabId, frameId, area.normalized, expectedSheetName, signal, policy)
+  if (!isRecord(navigation) || navigation.confirmed !== true) {
+    // The navigation reason includes page-derived diagnostics; the prefix lets
+    // the plugin fence the message instead of surfacing it as extension text.
+    throw new Error(PAGE_ERROR_PREFIX + 'Workbook area could not select ' + area.normalized + ': '
+      + String(navigation?.reason ?? 'the selection was not confirmed'))
+  }
+  const selection = navigation.selection
+  const selectionConfirmed = isRecord(selection)
+    && sameExcelSheetName(selection.sheetName, expectedSheetName)
+    && normalizeExcelAddress(selection.address) === area.anchor
+    && (area.cellCount === 1 || normalizeExcelAddress(selection.range) === area.normalized)
+  if (!selectionConfirmed) {
+    throw new Error('Workbook area selection did not confirm the requested range ' + area.normalized)
+  }
+  return navigation
+}
+
 async function settleWorkbookNavigation(tabId, frameId, expectedSheetName, parsedAddress, signal) {
   const deadline = Date.now() + EXCEL_NAVIGATION_SETTLE_TIMEOUT_MS
   const pollSignal = signal ?? new AbortController().signal
@@ -5184,6 +6511,172 @@ async function settleWorkbookNavigation(tabId, frameId, expectedSheetName, parse
     focusRetained,
     recoverable: focusRetained,
     diagnostics,
+  }
+}
+
+/**
+ * Return the failure reason when a scanned workbook state is no longer safe to
+ * read, or null when the scan may continue. phase is 'before' (pre-scan),
+ * 'restore' (after focus-grid), or 'scan' (inside the poll loop).
+ */
+function workbookAreaGuardReason(state, expectedSheetName, phase) {
+  if (state.editing === true) {
+    if (phase === 'restore') return 'A cell edit became active while restoring grid focus'
+    return 'A cell edit became active ' + (phase === 'scan' ? 'during the scan' : 'before the scan could start')
+      + ' (' + String(state.editGuard ?? 'edit guard') + ')'
+  }
+  if (!sameExcelSheetName(state.activeSheetName, expectedSheetName)) {
+    return phase === 'scan'
+      ? 'The active sheet changed during the scan'
+      : 'The active sheet changed before the scan could start'
+  }
+  if (phase === 'scan' && state.focused === true) {
+    return 'Focus moved back to the Name Box during the scan'
+  }
+  return null
+}
+
+/**
+ * Walk the selected workbook rectangle and read one formula-bar value per cell.
+ * The caller must already have selected area.normalized. Every step verifies the
+ * Name Box address (and grid keyboard focus) before recording a value; any
+ * mismatch stops the scan instead of guessing a cell or pressing Tab again.
+ * Returns { complete, cells, cellsRead, failedAt? }. A failed cell leaves its
+ * entry null so the table marks it [unread]; empty cells are recorded as "".
+ */
+async function scanWorkbookAreaCells(target, tabId, frameId, area, expectedSheetName, signal,
+  scanBudgetMs = MAX_WORKBOOK_AREA_SCAN_MS) {
+  const budgetMs = Number.isFinite(scanBudgetMs) && scanBudgetMs >= 0 ? scanBudgetMs : MAX_WORKBOOK_AREA_SCAN_MS
+  const deadline = Date.now() + budgetMs
+  const cells = new Array(area.cellCount).fill(null)
+  let cellsRead = 0
+  let activeIndex = 0
+  const incomplete = (index, reason) => ({
+    complete: false,
+    cells,
+    cellsRead,
+    failedAt: {
+      address: area.cells[index] ?? null,
+      reason: String(reason ?? 'The workbook area scan stopped').slice(0, 240),
+    },
+  })
+  const inspect = async () => {
+    const state = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['inspect'], 'MAIN')
+    if (!isRecord(state) || state.recognized !== true) {
+      throw new Error('The Excel workbook state is unavailable')
+    }
+    return state
+  }
+  try {
+    signal?.throwIfAborted()
+    let state = await inspect()
+    const beforeReason = workbookAreaGuardReason(state, expectedSheetName, 'before')
+    if (beforeReason !== null) return incomplete(0, beforeReason)
+    if (state.focused === true || state.activeElementId !== EXCEL_GRID_KEYBOARD_ID) {
+      let focusedState = null
+      try {
+        focusedState = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['focus-grid'], 'MAIN')
+      } catch (error) {
+        if (signal?.aborted || error?.name === 'AbortError') throw error
+        return incomplete(0, 'The Excel grid keyboard focus could not be restored: '
+          + String(error?.message ?? error))
+      }
+      if (!isRecord(focusedState) || focusedState.error !== undefined) {
+        return incomplete(0, String(focusedState?.error ?? 'The Excel grid keyboard focus could not be restored'))
+      }
+      state = focusedState
+      const restoreReason = workbookAreaGuardReason(state, expectedSheetName, 'restore')
+      if (restoreReason !== null) return incomplete(0, restoreReason)
+    }
+
+    for (let index = 0; index < area.cellCount; index++) {
+      activeIndex = index
+      signal?.throwIfAborted()
+      if (Date.now() >= deadline) return incomplete(index, 'The area scan time budget was reached')
+      if (index > 0) await pressKey(target, KEYS.Tab)
+      const expectedAddress = area.cells[index]
+      const cellDeadline = Math.min(deadline, Date.now() + WORKBOOK_AREA_CELL_TIMEOUT_MS)
+      let previousSignature = null
+      let stableSamples = 0
+      let lastState = null
+      let lastPollError = null
+      let formulaUnavailable = false
+      let read = null
+      while (Date.now() < cellDeadline) {
+        signal?.throwIfAborted()
+        let current
+        try {
+          current = await inspect()
+          lastPollError = null
+        } catch (error) {
+          if (signal?.aborted || error?.name === 'AbortError') throw error
+          lastPollError = String(error?.message ?? error)
+          if (Date.now() >= cellDeadline) break
+          await delay(Math.min(WORKBOOK_AREA_POLL_MS, Math.max(1, cellDeadline - Date.now())),
+            signal ?? new AbortController().signal)
+          continue
+        }
+        lastState = current
+        const guardFailure = workbookAreaGuardReason(current, expectedSheetName, 'scan')
+        if (guardFailure !== null) {
+          read = { ok: false, reason: guardFailure }
+          break
+        }
+        const onExpected = current.nameBoxReady === true
+          && normalizeExcelAddress(current.address) === expectedAddress
+          && current.activeElementId === EXCEL_GRID_KEYBOARD_ID
+        if (onExpected && typeof current.formulaText === 'string') {
+          formulaUnavailable = false
+          const signature = expectedAddress + '|' + current.formulaText
+          stableSamples = signature === previousSignature ? stableSamples + 1 : 1
+          previousSignature = signature
+          if (stableSamples >= 2) {
+            read = { ok: true, value: current.formulaText }
+            break
+          }
+        } else {
+          if (onExpected && typeof current.formulaText !== 'string') formulaUnavailable = true
+          stableSamples = 0
+          previousSignature = null
+        }
+        const remaining = cellDeadline - Date.now()
+        if (remaining <= 0) break
+        await delay(Math.min(WORKBOOK_AREA_POLL_MS, remaining), signal ?? new AbortController().signal)
+      }
+      if (read === null) {
+        const budgetHit = Date.now() >= deadline
+        const shown = lastState === null ? '' : normalizeExcelAddress(lastState.address)
+        const focusMoved = lastState !== null
+          && lastState.focused !== true
+          && lastState.activeElementId !== EXCEL_GRID_KEYBOARD_ID
+        const lastOnExpected = lastState !== null
+          && lastState.focused !== true
+          && lastState.activeElementId === EXCEL_GRID_KEYBOARD_ID
+          && shown === expectedAddress
+        let reason = 'The Name Box did not show ' + expectedAddress + ' within '
+          + String(WORKBOOK_AREA_CELL_TIMEOUT_MS) + ' ms'
+          + (shown === '' ? '' : ' (last shown: ' + shown + ')')
+        if (budgetHit) reason = 'The area scan time budget was reached'
+        else if (lastPollError !== null) reason = 'The workbook state could not be read: ' + lastPollError
+        else if (formulaUnavailable) reason = 'The formula bar value was unavailable for ' + expectedAddress
+        else if (lastOnExpected && lastState.nameBoxReady === true) {
+          reason = 'The formula bar value did not stabilize for ' + expectedAddress + ' within '
+            + String(WORKBOOK_AREA_CELL_TIMEOUT_MS) + ' ms'
+        } else if (focusMoved) reason = 'Keyboard focus left the Excel grid during the scan'
+        else if (lastOnExpected) {
+          reason = 'The Name Box was not ready for ' + expectedAddress + ' within '
+            + String(WORKBOOK_AREA_CELL_TIMEOUT_MS) + ' ms'
+        }
+        return incomplete(index, reason)
+      }
+      if (read.ok !== true) return incomplete(index, read.reason)
+      cells[index] = read.value
+      cellsRead += 1
+    }
+    return { complete: true, cells, cellsRead }
+  } catch (error) {
+    if (signal?.aborted || error?.name === 'AbortError') throw error
+    return incomplete(activeIndex, String(error?.message ?? error))
   }
 }
 
@@ -8852,6 +10345,72 @@ const ELEMENT_WATCH_MAX_VALUE_CHARS = 500
 // the 5000/500 limits as literals because module constants are not serialized into the frame.
 
 /** Read workbook identity and the name-box state, or focus that box after preflight. */
+/**
+ * Inspect the Excel clipboard and dialog state from the editor frame. Only
+ * format names and text lengths leave the page; clipboard content is never
+ * returned by this payload.
+ */
+async function frameWorkbookClipboardPayload(action) {
+  const isVisible = element => {
+    if (element === null || element === undefined || element.isConnected === false || element.getClientRects().length === 0) return false
+    const style = getComputedStyle(element)
+    return style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) !== 0
+  }
+  if (action === 'clipboard-summary') {
+    if (typeof navigator === 'undefined' || navigator.clipboard === undefined || typeof navigator.clipboard.read !== 'function') {
+      return { available: false, error: 'the Async Clipboard API is unavailable in this frame' }
+    }
+    try {
+      const items = await navigator.clipboard.read({ unsanitized: ['text/html'] })
+      const formats = new Set()
+      let textLength = 0
+      let hasText = false
+      for (const item of items) {
+        let types = []
+        try { types = Array.from(item.types ?? []) } catch {}
+        for (const type of types) {
+          if (typeof type !== 'string' || type === '') continue
+          formats.add(type)
+          if (type === 'text/plain') {
+            try {
+              const blob = await item.getType(type)
+              const text = await blob.text()
+              hasText = true
+              textLength += text.length
+            } catch {}
+          }
+        }
+      }
+      const formatList = [...formats].sort()
+      return {
+        available: true,
+        formats: formatList,
+        textLength,
+        hasText,
+        hasExcelFormats: formatList.some(type => type.includes('shadow-workbook') || type.includes('copy-context')
+          || type === 'copyId' || type.startsWith('metadata/')),
+      }
+    } catch (error) {
+      return { available: false, error: String(error?.name || 'clipboard-read-failed') }
+    }
+  }
+  if (action === 'dialogs') {
+    const selectors = ['[role="alertdialog"]', '.modal-dialog', '.ewa-dialog', '.ms-Dialog', '.fui-DialogSurface']
+    const seen = new Set()
+    const dialogs = []
+    for (const selector of selectors) {
+      for (const element of document.querySelectorAll(selector)) {
+        if (seen.has(element) || !isVisible(element)) continue
+        seen.add(element)
+        const text = String(element.textContent ?? '').trim().replace(/\s+/gu, ' ').slice(0, 300)
+        if (text !== '') dialogs.push(text)
+      }
+    }
+    return { dialogs: dialogs.slice(0, 4) }
+  }
+  return { error: 'Unknown workbook clipboard inspection action' }
+}
+
 function frameWorkbookNavigationPayload(action, expectedSheetName, expectedAddress) {
   const googleSheets = window === window.top && location.origin === 'https://docs.google.com'
     && /^\/spreadsheets\/(?:u\/\d+\/)?d\/[A-Za-z0-9_-]+\/edit\/?$/u.test(location.pathname)
@@ -8974,12 +10533,39 @@ function frameWorkbookNavigationPayload(action, expectedSheetName, expectedAddre
   }
 
   let state = readState()
-  if (!['focus', 'locate', 'formula', 'clear-formula', 'blur'].includes(action)) return state
+  if (!['focus', 'locate', 'formula', 'clear-formula', 'blur', 'focus-grid'].includes(action)) return state
   if (state.recognized !== true) return { ...state, error: 'No workbook was found in this frame' }
   if (action === 'blur') {
     const nameBox = document.querySelector(nameBoxSelector)
     if (nameBox instanceof HTMLInputElement) nameBox.blur()
     return readState()
+  }
+  if (action === 'focus-grid') {
+    // Area scans need keyboard events on the grid. Excel can retain Name Box
+    // focus after a committed Go To (issue #51); move focus to its idle grid
+    // keyboard sink without changing the selected range or cell content.
+    if (state.editing === true) {
+      return { ...state, error: 'The workbook grid cannot be focused while a cell edit is active (' + String(state.editGuard ?? 'edit guard') + ')' }
+    }
+    const nameBox = document.querySelector(nameBoxSelector)
+    if (nameBox !== null && document.activeElement === nameBox && typeof nameBox.blur === 'function') {
+      try { nameBox.blur() } catch {}
+    }
+    const grid = document.querySelector('#gridKeyboardContentEditable_textElement')
+    if (grid === null || grid.isConnected === false || typeof grid.focus !== 'function') {
+      return { ...readState(), error: 'The Excel grid keyboard focus target is unavailable' }
+    }
+    try { grid.focus() } catch (error) {
+      return { ...readState(), error: 'The Excel grid keyboard focus could not be restored: ' + String(error?.message ?? error) }
+    }
+    const next = readState()
+    if (next.editing === true) {
+      return { ...next, error: 'The workbook grid cannot be focused while a cell edit is active (' + String(next.editGuard ?? 'edit guard') + ')' }
+    }
+    if (next.focused === true || next.activeElementId !== 'gridKeyboardContentEditable_textElement') {
+      return { ...next, error: 'The Excel grid keyboard focus could not be restored' }
+    }
+    return next
   }
   if (action === 'clear-formula') {
     const editor = document.querySelector('#formulaBarTextDivId_textElement')
