@@ -5812,8 +5812,9 @@ async function dispatchGoogleSheetsRead(action, tabId, params, expectedSheetName
   }
 }
 
-async function armGoogleSheetsClipboardProbe(tabId) {
-  const armed = await runInFrame(tabId, 0, frameGoogleSheetsPayload, ['arm-clipboard'], 'MAIN')
+async function armGoogleSheetsClipboardProbe(tabId, guardEmptyPaste = false) {
+  const args = guardEmptyPaste ? ['arm-clipboard', true] : ['arm-clipboard']
+  const armed = await runInFrame(tabId, 0, frameGoogleSheetsPayload, args, 'MAIN')
   if (!isRecord(armed) || armed.armed !== true) {
     throw new Error('The Google Sheets clipboard event listener could not be armed')
   }
@@ -5848,10 +5849,12 @@ async function waitForGoogleSheetsClipboardEvent(tabId, expectedType, signal) {
           ? event.types.filter(type => typeof type === 'string' && type !== '').slice(0, 40)
           : []
         const textLength = Number.isFinite(event.textLength) ? Math.max(0, Math.trunc(event.textLength)) : 0
+        const fileCount = Number.isFinite(event.fileCount) ? Math.max(0, Math.trunc(event.fileCount)) : 0
         return {
           event: expectedType,
           formats,
           textLength,
+          fileCount,
           hasText: formats.includes('text/plain') || textLength > 0,
           hasInternalFormats: formats.some(type => type.startsWith('application/x-vnd.google')
             || type.startsWith('web application/x-vnd.google')),
@@ -5940,7 +5943,7 @@ async function dispatchGoogleSheetsClipboard(tabId, action, params, expectedShee
   const shortcut = GOOGLE_SHEETS_CLIPBOARD_SHORTCUTS[action]
   if (shortcut === undefined) throw new Error('Unsupported Google Sheets clipboard action: ' + String(action))
   let clipboardEvent = null
-  await armGoogleSheetsClipboardProbe(tabId)
+  await armGoogleSheetsClipboardProbe(tabId, action === 'paste')
   try {
     await withDebugger(tabId, async target => {
       signal?.throwIfAborted()
@@ -5955,11 +5958,12 @@ async function dispatchGoogleSheetsClipboard(tabId, action, params, expectedShee
       if (isRecord(current) && current.dialogVisible === true) throwGoogleSheetsDialog(current)
       throw new Error('Google Sheets did not produce a clipboard ' + action + ' event; make sure the range is selected in the grid and retry')
     }
-    if (action === 'paste' && clipboardEvent.formats.length === 0 && clipboardEvent.textLength === 0) {
+    if (action === 'paste' && clipboardEvent.formats.length === 0 && clipboardEvent.textLength === 0
+      && clipboardEvent.fileCount === 0) {
       throw new Error('The clipboard is empty. Copy a Google Sheets range or write text to the clipboard before pasting.')
     }
     if (action === 'copy' || action === 'cut') {
-      if (clipboardEvent.formats.length === 0 && clipboardEvent.textLength === 0) {
+      if (clipboardEvent.formats.length === 0 && clipboardEvent.textLength === 0 && clipboardEvent.fileCount === 0) {
         throw new Error('Google Sheets did not put the selection on the clipboard')
       }
       await delay(GOOGLE_SHEETS_CLIPBOARD_WRITE_SETTLE_MS, signal ?? new AbortController().signal)

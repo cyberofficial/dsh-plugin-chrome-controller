@@ -19,14 +19,17 @@ class FakeTextArea {}
 
 function installEnvironment() {
   const listeners = new Map()
+  const listenerKey = (type, capture) => type + ':' + (capture ? 'capture' : 'bubble')
+  const resolveCapture = options => options === true || options?.capture === true
   const window = {
     top: null,
-    addEventListener(type, handler) {
-      if (!listeners.has(type)) listeners.set(type, new Set())
-      listeners.get(type).add(handler)
+    addEventListener(type, handler, options) {
+      const key = listenerKey(type, resolveCapture(options))
+      if (!listeners.has(key)) listeners.set(key, new Set())
+      listeners.get(key).add(handler)
     },
-    removeEventListener(type, handler) {
-      listeners.get(type)?.delete(handler)
+    removeEventListener(type, handler, options) {
+      listeners.get(listenerKey(type, resolveCapture(options)))?.delete(handler)
     },
   }
   window.top = window
@@ -72,6 +75,7 @@ function installEnvironment() {
   }
   return {
     listeners,
+    listenerCount(type, phase) { return listeners.get(type + ':' + phase)?.size ?? 0 },
     restore() {
       for (const [key, descriptor] of saved) {
         if (descriptor === undefined) delete globalThis[key]
@@ -81,17 +85,31 @@ function installEnvironment() {
   }
 }
 
-function dispatchEvent(environment, type, { types = [], text = '', defaultPrevented = true } = {}) {
+function dispatchEvent(environment, type, { types = [], text = '', files = [], defaultPrevented = false } = {}) {
+  let stopped = false
+  let immediateStopped = false
   const event = {
     type,
     defaultPrevented,
+    preventDefault() { event.defaultPrevented = true },
+    stopPropagation() { stopped = true },
+    stopImmediatePropagation() { stopped = true; immediateStopped = true },
     clipboardData: {
       types,
       items: types.map(itemType => ({ type: itemType })),
+      files,
       getData(format) { return format === 'text/plain' ? text : '' },
     },
   }
-  for (const handler of [...(environment.listeners.get(type) ?? [])]) handler(event)
+  const runListeners = phase => {
+    for (const handler of [...(environment.listeners.get(type + ':' + phase) ?? [])]) {
+      handler(event)
+      if (immediateStopped) break
+    }
+  }
+  runListeners('capture')
+  if (!stopped) runListeners('bubble')
+  return event
 }
 
 describe('Google Sheets clipboard event probe', () => {
@@ -101,7 +119,8 @@ describe('Google Sheets clipboard event probe', () => {
       const state = await frameGoogleSheetsPayload('state')
       assert.equal(state.recognized, true)
       assert.deepEqual(await frameGoogleSheetsPayload('arm-clipboard'), { armed: true })
-      assert.deepEqual([...environment.listeners.keys()].sort(), ['copy', 'cut', 'paste'])
+      assert.deepEqual([...environment.listeners.keys()].sort(), ['copy:bubble', 'cut:bubble', 'paste:bubble'])
+      assert.equal(environment.listenerCount('paste', 'capture'), 0)
 
       dispatchEvent(environment, 'copy', {
         types: ['text/plain', 'text/html', 'application/x-vnd.google-docs-internal-clip-id'],
@@ -120,18 +139,21 @@ describe('Google Sheets clipboard event probe', () => {
           type: 'copy',
           types: ['text/plain', 'text/html', 'application/x-vnd.google-docs-internal-clip-id'],
           textLength: 'alpha\tbeta'.length,
-          defaultPrevented: true,
+          fileCount: 0,
+          defaultPrevented: false,
         },
         {
           type: 'cut',
           types: ['text/plain', 'application/x-vnd.google-spreadsheet-compact-table+json'],
           textLength: 'gamma'.length,
-          defaultPrevented: true,
+          fileCount: 0,
+          defaultPrevented: false,
         },
         {
           type: 'paste',
           types: [],
           textLength: 0,
+          fileCount: 0,
           defaultPrevented: false,
         },
       ])
@@ -142,12 +164,21 @@ describe('Google Sheets clipboard event probe', () => {
     }
   })
 
-  it('clears listeners on clear and replaces previous listeners when re-armed', async () => {
+  it('clears listeners and replaces both passive and guard handlers on re-arm', async () => {
     const environment = installEnvironment()
     try {
       await frameGoogleSheetsPayload('arm-clipboard')
       await frameGoogleSheetsPayload('arm-clipboard')
       for (const handlers of environment.listeners.values()) assert.equal(handlers.size, 1)
+      assert.equal(environment.listenerCount('paste', 'capture'), 0)
+
+      await frameGoogleSheetsPayload('arm-clipboard', true)
+      assert.equal(environment.listenerCount('paste', 'capture'), 1)
+      assert.equal(environment.listenerCount('paste', 'bubble'), 1)
+
+      await frameGoogleSheetsPayload('arm-clipboard')
+      assert.equal(environment.listenerCount('paste', 'capture'), 0)
+      assert.equal(environment.listenerCount('paste', 'bubble'), 1)
 
       dispatchEvent(environment, 'copy', { types: ['text/plain'], text: 'x' })
       const first = await frameGoogleSheetsPayload('read-clipboard-probe')
@@ -158,6 +189,58 @@ describe('Google Sheets clipboard event probe', () => {
       const cleared = await frameGoogleSheetsPayload('read-clipboard-probe')
       assert.equal(cleared.armed, false)
       assert.deepEqual(cleared.events, [])
+    } finally {
+      environment.restore()
+    }
+  })
+
+  it('blocks entirely empty pastes in capture phase while allowing text, internal, and file pastes', async () => {
+    const environment = installEnvironment()
+    try {
+      await frameGoogleSheetsPayload('arm-clipboard', true)
+      assert.equal(environment.listenerCount('paste', 'capture'), 1)
+      assert.equal(environment.listenerCount('paste', 'bubble'), 1)
+
+      const empty = dispatchEvent(environment, 'paste', { types: [], text: '' })
+      assert.equal(empty.defaultPrevented, true)
+      let probe = await frameGoogleSheetsPayload('read-clipboard-probe')
+      assert.deepEqual(probe.events, [
+        { type: 'paste', types: [], textLength: 0, fileCount: 0, defaultPrevented: true },
+      ])
+
+      const text = dispatchEvent(environment, 'paste', { types: ['text/plain'], text: 'x' })
+      assert.equal(text.defaultPrevented, false)
+      probe = await frameGoogleSheetsPayload('read-clipboard-probe')
+      assert.equal(probe.events.length, 2)
+      assert.deepEqual(probe.events[1], {
+        type: 'paste', types: ['text/plain'], textLength: 1, fileCount: 0, defaultPrevented: false,
+      })
+
+      const internal = dispatchEvent(environment, 'paste', {
+        types: ['application/x-vnd.google-docs-internal-clip-id'], text: '',
+      })
+      assert.equal(internal.defaultPrevented, false)
+      probe = await frameGoogleSheetsPayload('read-clipboard-probe')
+      assert.equal(probe.events.length, 3)
+      assert.deepEqual(probe.events[2].types, ['application/x-vnd.google-docs-internal-clip-id'])
+
+      const emptyTextWithFormat = dispatchEvent(environment, 'paste', { types: ['text/plain'], text: '' })
+      assert.equal(emptyTextWithFormat.defaultPrevented, false)
+      probe = await frameGoogleSheetsPayload('read-clipboard-probe')
+      assert.equal(probe.events.length, 4)
+      assert.equal(probe.events[3].textLength, 0)
+
+      const file = dispatchEvent(environment, 'paste', { types: ['Files'], text: '', files: [{ name: 'a.png' }] })
+      assert.equal(file.defaultPrevented, false)
+      probe = await frameGoogleSheetsPayload('read-clipboard-probe')
+      assert.equal(probe.events.length, 5)
+      assert.equal(probe.events[4].fileCount, 1)
+
+      const fileWithoutTypes = dispatchEvent(environment, 'paste', { types: [], text: '', files: [{ name: 'a.png' }] })
+      assert.equal(fileWithoutTypes.defaultPrevented, false)
+      probe = await frameGoogleSheetsPayload('read-clipboard-probe')
+      assert.equal(probe.events.length, 6)
+      assert.equal(probe.events[5].fileCount, 1)
     } finally {
       environment.restore()
     }

@@ -132,6 +132,10 @@ export async function frameGoogleSheetsPayload(action, arg) {
       }
       window.__dshGoogleSheetsClipboardHandler = null
     }
+    if (window.__dshGoogleSheetsClipboardGuard) {
+      window.removeEventListener('paste', window.__dshGoogleSheetsClipboardGuard, true)
+      window.__dshGoogleSheetsClipboardGuard = null
+    }
     window.__dshGoogleSheetsClipboardProbe = { events: [] }
     window.__dshGoogleSheetsClipboardHandler = event => {
       const clipboardData = event.clipboardData
@@ -149,12 +153,50 @@ export async function frameGoogleSheetsPayload(action, arg) {
         type: String(event.type || ''),
         types,
         textLength: typeof text === 'string' ? text.length : 0,
+        fileCount: clipboardData?.files?.length ?? 0,
         defaultPrevented: event.defaultPrevented === true,
       })
       if (events.length > 12) events.shift()
     }
     for (const type of ['copy', 'cut', 'paste']) {
       window.addEventListener(type, window.__dshGoogleSheetsClipboardHandler, false)
+    }
+    if (arg === true) {
+      // Block an entirely empty paste in the capture phase, before Google's
+      // editor handler runs. Google falls back to its hidden textarea, which is
+      // pre-filled with a single space, and would otherwise insert that space.
+      // Only types + items + files + text all empty counts as empty, so blank
+      // Google copies carrying internal formats and image/file pastes still work.
+      window.__dshGoogleSheetsClipboardGuard = event => {
+        if (event.type !== 'paste') return
+        const clipboardData = event.clipboardData
+        let text = ''
+        let types = []
+        try {
+          text = clipboardData ? clipboardData.getData('text/plain') : ''
+          types = Array.from(new Set([
+            ...(clipboardData?.types ? Array.from(clipboardData.types) : []),
+            ...(clipboardData?.items ? Array.from(clipboardData.items).map(item => item.type) : []),
+          ])).filter(type => typeof type === 'string' && type !== '')
+        } catch {}
+        if (typeof text !== 'string') text = ''
+        const files = clipboardData?.files?.length ?? 0
+        if (types.length !== 0 || files !== 0 || text.length !== 0) return
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        const events = window.__dshGoogleSheetsClipboardProbe?.events
+        if (Array.isArray(events)) {
+          events.push({
+            type: 'paste',
+            types: [],
+            textLength: 0,
+            fileCount: 0,
+            defaultPrevented: event.defaultPrevented === true,
+          })
+          if (events.length > 12) events.shift()
+        }
+      }
+      window.addEventListener('paste', window.__dshGoogleSheetsClipboardGuard, true)
     }
     return { armed: true }
   }
@@ -167,12 +209,17 @@ export async function frameGoogleSheetsPayload(action, arg) {
           type: typeof event.type === 'string' ? event.type : '',
           types: Array.isArray(event.types) ? event.types.filter(type => typeof type === 'string').slice(0, 40) : [],
           textLength: Number.isFinite(event.textLength) ? Math.max(0, Math.trunc(event.textLength)) : 0,
+          fileCount: Number.isFinite(event.fileCount) ? Math.max(0, Math.trunc(event.fileCount)) : 0,
           defaultPrevented: event.defaultPrevented === true,
         }))
         : [],
     }
   }
   if (action === 'clear-clipboard-probe') {
+    if (window.__dshGoogleSheetsClipboardGuard) {
+      window.removeEventListener('paste', window.__dshGoogleSheetsClipboardGuard, true)
+      window.__dshGoogleSheetsClipboardGuard = null
+    }
     if (window.__dshGoogleSheetsClipboardHandler) {
       for (const type of ['copy', 'cut', 'paste']) {
         window.removeEventListener(type, window.__dshGoogleSheetsClipboardHandler, false)
