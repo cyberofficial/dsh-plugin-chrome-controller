@@ -569,7 +569,7 @@ function typingExamplePlans(name, values) {
 const KEY_MODIFIER_BITS = { alt: 1, ctrl: 2, control: 2, meta: 4, cmd: 4, command: 4, super: 4, shift: 8 }
 
 /**
- * Parse a key name or chord like "Enter", "A", "Ctrl+L", "Control+Shift+ArrowRight".
+ * Parse a key name or chord like "Enter", "A", "Ctrl+l", "Control+Shift+ArrowRight".
  * Returns a key descriptor with a CDP `modifiers` bitmask, or undefined if unsupported.
  * Dangerous browser chords are refused: Alt+F4 (closes the window), Ctrl/Cmd+W and
  * Ctrl+Shift+W (close tab/window), Ctrl+Shift+Q (quit).
@@ -605,6 +605,29 @@ function parseKeyChord(value) {
     text,
     modifiers,
   }
+}
+
+/**
+ * Non-enforcing reminder for a chord written with an uppercase letter.
+ * parseKeyChord treats an uppercase letter as a shifted key, so "Ctrl+C" is
+ * dispatched as Ctrl+Shift+C and is not copy. The requested chord still runs
+ * unchanged; the hint only points at the lowercase form. It stays quiet when
+ * Shift was named explicitly, when the key is not one uppercase ASCII letter,
+ * or when no other modifier is present (a plain capital letter is normal text).
+ */
+function keyChordCaseHint(value) {
+  if (typeof value !== 'string') return undefined
+  const parts = value.split('+').map(part => part.trim()).filter(part => part !== '')
+  if (parts.length < 2) return undefined
+  const modifierNames = parts.slice(0, -1).map(part => part.toLowerCase())
+  if (modifierNames.includes('shift')) return undefined
+  const hasOtherModifier = modifierNames.some(name => ['ctrl', 'control', 'alt', 'meta', 'cmd', 'command', 'super'].includes(name))
+  if (!hasOtherModifier) return undefined
+  const keyName = parts[parts.length - 1]
+  if (!/^[A-Z]$/u.test(keyName)) return undefined
+  const prefix = parts.slice(0, -1).join('+')
+  return 'The uppercase letter ' + keyName + ' adds Shift to this chord, so "' + value + '" is sent as '
+    + prefix + '+Shift+' + keyName + '. Use "' + prefix + '+' + keyName.toLowerCase() + '" unless Shift is intended.'
 }
 
 /** Modifier keys, dispatched around a chord so Chromium's input tracker stays balanced. */
@@ -3769,7 +3792,7 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         // Try the real Ctrl+V when the clipboard write succeeded; verify by reading the field back.
         if (clipboardEnabled && clipboardError === undefined) {
           await focusTarget()
-          const chord = parseKeyChord('Control+V')
+          const chord = parseKeyChord('Control+v')
           if (chord === undefined) throw new Error('Could not build the paste key chord')
           await pressKey(target, chord)
           const after = await readFieldText(target, params.selector)
@@ -4440,11 +4463,18 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
       const tabId = requireTabId(params.tabId)
       const key = KEYS[params.key] ?? parseKeyChord(params.key)
       if (key === undefined) {
-        throw new Error('The requested key is not supported; use a key name (Enter, Tab, Escape, arrows, Home, End, PageUp, PageDown, Space, letters, digits) or a chord like Ctrl+L, Control+Shift+ArrowRight. Window/tab-closing chords (Alt+F4, Ctrl+W, Cmd+W, Ctrl+Shift+Q) are refused')
+        throw new Error('The requested key is not supported; use a key name (Enter, Tab, Escape, arrows, Home, End, PageUp, PageDown, Space, letters, digits) or a chord like Ctrl+l, Control+Shift+ArrowRight (lowercase chord letters do not add Shift). Window/tab-closing chords (Alt+F4, Ctrl+W, Cmd+W, Ctrl+Shift+Q) are refused')
       }
       return withDebugger(tabId, async target => {
         await pressKey(target, key)
-        return { tabId, key: params.key, pressed: true, modifiers: key.modifiers ?? 0 }
+        const hint = keyChordCaseHint(params.key)
+        return {
+          tabId,
+          key: params.key,
+          pressed: true,
+          modifiers: key.modifiers ?? 0,
+          ...(hint === undefined ? {} : { hint }),
+        }
       })
     }
     case 'page.screenshot': {

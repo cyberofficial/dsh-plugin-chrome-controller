@@ -2,7 +2,10 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { describe, it } from 'node:test'
 
-const backgroundSource = await readFile(new URL('../extension/background.js', import.meta.url), 'utf8')
+// The checkout may be LF or CRLF; normalize so the function-extraction markers
+// below match on either.
+const backgroundSource = (await readFile(new URL('../extension/background.js', import.meta.url), 'utf8'))
+  .replace(/\r\n?/gu, '\n')
 const libSource = await readFile(new URL('../lib/index.js', import.meta.url), 'utf8')
 const skillSource = await readFile(new URL('../skills/chrome-browser/SKILL.md', import.meta.url), 'utf8')
 const readmeSource = await readFile(new URL('../README.md', import.meta.url), 'utf8')
