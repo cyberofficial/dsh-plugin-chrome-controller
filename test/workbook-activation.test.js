@@ -15,6 +15,7 @@ const WORKBOOK_METHODS = [
   'page.workbookValues',
   'page.workbookProbe',
   'page.workbookFile',
+  'page.googleSheets',
 ]
 
 function extractFunction(name) {

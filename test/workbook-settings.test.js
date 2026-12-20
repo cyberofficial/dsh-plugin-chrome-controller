@@ -223,10 +223,14 @@ describe('workbook area time estimates', () => {
 })
 
 describe('workbook settings extension wiring', () => {
-  it('presents an Excel Settings tab with a large-scan opt-in off by default and an estimate', () => {
-    assert.match(optionsHtml, /id="tab-workbooks"[^>]*aria-controls="workbooks"[^>]*>Excel Settings<\/button>/u)
+  it('presents one Spreadsheet Settings tab with Excel Online and Google Sheets subsections', () => {
+    assert.match(optionsHtml, /id="tab-workbooks"[^>]*aria-controls="workbooks"[^>]*>Spreadsheet Settings<\/button>/u)
     assert.doesNotMatch(optionsHtml, /id="tab-workbooks"[^>]*>Workbooks<\/button>/u)
-    assert.match(optionsHtml, /<h2>Excel Online area scans<\/h2>/u)
+    assert.match(optionsHtml, /<h2>Spreadsheet settings<\/h2>/u)
+    assert.match(optionsHtml, /id="excel-online-settings"/u)
+    assert.match(optionsHtml, /<h3 id="excel-online-settings-heading">Excel Online area scans<\/h3>/u)
+    assert.match(optionsHtml, /id="google-sheets-settings"/u)
+    assert.match(optionsHtml, /<h3 id="google-sheets-settings-heading">Google Sheets range reads<\/h3>/u)
     assert.match(optionsHtml, /<section class="panel" id="workbooks" role="tabpanel" aria-labelledby="tab-workbooks"/u)
     assert.match(optionsHtml, /<form id="workbook-settings-form"/u)
     assert.match(optionsHtml, /<input id="workbook-area-cell-limit"[^>]*type="number"[^>]*min="1" max="1040400" step="1"[^>]*value="100"/u)
@@ -254,7 +258,7 @@ describe('workbook settings extension wiring', () => {
   it('reads both settings in the workbook search handler and passes them to area validation', () => {
     assert.match(backgroundSource, /readWorkbookSettings\(chrome\.storage\)/u)
     assert.match(backgroundSource, /requireWorkbookArea\(\s*params\.address, workbookSettings\.areaCellLimit, workbookSettings\.allowLargeScans\)/u)
-    assert.match(backgroundSource, /Chrome Controller settings \(Excel Settings tab\)/u)
+    assert.match(backgroundSource, /Chrome Controller settings \(Spreadsheet Settings tab, Excel Online section\)/u)
     assert.match(backgroundSource, /LARGE_WORKBOOK_AREA_CELL_THRESHOLD/u)
     assert.match(backgroundSource, /MAX_WORKBOOK_AREA_ROWS/u)
     assert.match(backgroundSource, /MAX_WORKBOOK_AREA_COLUMNS/u)
@@ -265,7 +269,7 @@ describe('workbook settings extension wiring', () => {
     assert.match(readmeSource, /1020 x 1020/u)
     assert.match(readmeSource, /disabled by default/u)
     assert.match(readmeSource, /time estimate/u)
-    assert.match(readmeSource, /Excel Settings tab/u)
+    assert.match(readmeSource, /Spreadsheet Settings tab, Excel Online section/u)
   })
 
   it('keeps the manifest and package versions in sync', () => {

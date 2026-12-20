@@ -19,6 +19,18 @@ import {
   elideDataUrl, sanitizeEvaluationValue,
 } from './evaluation-sanitize.js'
 import { PAGE_ERROR_PREFIX } from './page-content.js'
+import { frameGoogleSheetsPayload } from './google-sheets-page.js'
+import {
+  GOOGLE_SHEETS_MAX_EDIT_VALUE_CHARS,
+  extractAreaCellsFromTsv,
+  googleSheetsEditReadbackMatches,
+  normalizeGoogleSheetsFormulaText,
+  parseGoogleSheetsAddress,
+  renderGoogleSheetsAreaTable,
+  requireGoogleSheetsArea,
+  truncateGoogleSheetsFileText,
+} from './google-sheets.js'
+import { readGoogleSheetsSettings } from './google-sheets-settings.js'
 import { readSkipSaveDialogEnabled } from './download-settings.js'
 import { readDevtoolsEditEnabled, readDevtoolsInspectEnabled } from './devtools-settings.js'
 import {
@@ -118,6 +130,14 @@ const EXCEL_BLUR_RECOVERY_DELAY_MS = 150
 // Settle pause after bringing a background workbook tab and its window forward;
 // Excel can drop early input while the newly active tab is becoming visible.
 const WORKBOOK_TAB_ACTIVATION_SETTLE_MS = 1_500
+// Google Sheets tool timing. Its UI is slower than the native Excel frame for
+// some transitions, and range reads wait for the copy event and clipboard store.
+const GOOGLE_SHEETS_SELECT_POLL_MS = 80
+const GOOGLE_SHEETS_SELECT_TIMEOUT_MS = 4_000
+const GOOGLE_SHEETS_COPY_TIMEOUT_MS = 2_500
+// Protected-range and similar prompts can render just after Tab commits or an
+// edit ends. Wait this long after editing stops so a delayed dialog is caught.
+const GOOGLE_SHEETS_EDIT_DIALOG_GRACE_MS = 400
 // Idle keyboard sink inside the Excel Online grid; the area scan uses it to
 // confirm Tab keys land on the grid instead of a retained Name Box.
 const EXCEL_GRID_KEYBOARD_ID = 'gridKeyboardContentEditable_textElement'
@@ -2806,7 +2826,7 @@ async function activateTab(tabId) {
 }
 
 async function dispatchBrowserOperation(method, params, signal, policy) {
-  if (typeof method === 'string' && method.startsWith('page.workbook')) {
+  if (typeof method === 'string' && (method.startsWith('page.workbook') || method === 'page.googleSheets')) {
     // Every workbook command targets a dedicated Excel Online or Google Sheets
     // tab. Activate it before validation/resolution and before any UI work so
     // LLM callers do not have to remember a separate tabs.activate step.
@@ -3029,6 +3049,9 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
     case 'page.frames': {
       const tabId = requireTabId(params.tabId)
       return listFrames(tabId)
+    }
+    case 'page.googleSheets': {
+      return await dispatchGoogleSheets(params, signal)
     }
     case 'page.workbookStatus': {
       const tabId = requireTabId(params.tabId)
@@ -4964,8 +4987,8 @@ function requireWorkbookArea(value, maxCells = DEFAULT_WORKBOOK_AREA_CELLS, allo
     ? maxCells : DEFAULT_WORKBOOK_AREA_CELLS
   if (cellCount > LARGE_WORKBOOK_AREA_CELL_THRESHOLD && allowLargeScans !== true) {
     const raiseLimit = cellCount > limit
-      ? ' Enable "Allow large scans" in Chrome Controller settings (Excel Settings tab) and raise the area scan cell limit to at least ' + String(cellCount) + ' cells.'
-      : ' Enable "Allow large scans" in Chrome Controller settings (Excel Settings tab).'
+      ? ' Enable "Allow large scans" in Chrome Controller settings (Spreadsheet Settings tab, Excel Online section) and raise the area scan cell limit to at least ' + String(cellCount) + ' cells.'
+      : ' Enable "Allow large scans" in Chrome Controller settings (Spreadsheet Settings tab, Excel Online section).'
     const largeScanCells = String(LARGE_WORKBOOK_AREA_CELL_THRESHOLD).replace(/\B(?=(\d{3})+(?!\d))/gu, ',')
     throw new Error('The requested area has ' + String(cellCount) + ' cells; scans over 100 x 100 cells ('
       + largeScanCells + ' cells) are disabled by default.' + raiseLimit
@@ -5075,6 +5098,428 @@ function workbookEditReadbackMatches(requested, actual) {
 function sameExcelSheetName(left, right) {
   return typeof left === 'string' && typeof right === 'string'
     && left.toLowerCase() === right.toLowerCase()
+}
+
+
+// ---------------------------------------------------------------------------
+// Experimental Google Sheets tool (page.googleSheets). Kept separate from the
+// Excel workbook handlers so the existing workbook_* tools and their payloads
+// are not changed. All page-derived text in errors is fenced with
+// PAGE_ERROR_PREFIX; range reads use the Clipboard setting and restore it.
+// ---------------------------------------------------------------------------
+
+async function inspectGoogleSheetsState(tabId) {
+  const state = await runInFrame(tabId, 0, frameGoogleSheetsPayload, ['state'], 'MAIN')
+  if (!isRecord(state)) throw new Error('The Google Sheets frame returned no state')
+  if (state.recognized !== true) throw new Error('The requested tab is not a Google Sheets spreadsheet')
+  return state
+}
+
+async function requireGoogleSheetsMainFrame(tabId) {
+  let frame
+  try {
+    frame = await chrome.webNavigation.getFrame({ tabId, frameId: 0 })
+  } catch {
+    throw new Error('The requested tab is not a Google Sheets spreadsheet')
+  }
+  if (!isGoogleSheetsUrl(frame?.url)) throw new Error('The requested tab is not a Google Sheets spreadsheet')
+}
+
+function sameGoogleSheetsSheetName(left, right) {
+  return typeof left === 'string' && typeof right === 'string'
+    && left.trim().toLowerCase() === right.trim().toLowerCase()
+}
+
+function requireGoogleSheetsSheet(state, requestedSheetName) {
+  if (typeof state.activeSheetName !== 'string' || state.activeSheetName === '') {
+    throw new Error('The active Google Sheets sheet name is unavailable')
+  }
+  if (requestedSheetName !== undefined && !sameGoogleSheetsSheetName(state.activeSheetName, requestedSheetName)) {
+    throw new Error('The requested sheet does not match the active Google Sheets sheet; sheet switching is not supported')
+  }
+  return state.activeSheetName
+}
+
+function throwGoogleSheetsDialog(state) {
+  throw new Error(PAGE_ERROR_PREFIX + 'Google Sheets shows a dialog: ' + String(state?.dialogText ?? '').slice(0, 240)
+    + '. Dismiss or respond to the dialog in Chrome before retrying.')
+}
+
+function googleSheetsEditingError() {
+  return new Error('Google Sheets is currently editing a cell. Commit or cancel the edit, or set discardExistingEdit: true.')
+}
+
+function googleSheetsSelectionCovers(selection, requested) {
+  return selection.startRow <= requested.startRow && selection.endRow >= requested.endRow
+    && selection.startColumn <= requested.startColumn && selection.endColumn >= requested.endColumn
+}
+
+async function saveGoogleSheetsClipboard(tabId) {
+  if (!(await clipboardAccessAllowed())) {
+    throw new Error('Google Sheets range reads use the clipboard. Enable Clipboard access in the extension Settings page after acknowledging the risks, then retry.')
+  }
+  let original
+  try {
+    original = await readClipboardFromTab(tabId)
+  } catch (error) {
+    throw new Error('Could not read the current clipboard before copying the Google Sheets range: ' + String(error?.message ?? error))
+  }
+  if (!isRecord(original) || typeof original.text !== 'string') {
+    throw new Error('Could not read the current clipboard before copying the Google Sheets range')
+  }
+  return original.text
+}
+
+async function copyGoogleSheetsSelectionWithOriginal(tabId, originalText, signal) {
+  let captured = null
+  let failure = null
+  try {
+    const armed = await runInFrame(tabId, 0, frameGoogleSheetsPayload, ['arm-copy'], 'MAIN')
+    if (!isRecord(armed) || armed.armed !== true) throw new Error('The Google Sheets copy listener could not be armed')
+    await delay(120, signal ?? new AbortController().signal)
+    await withDebugger(tabId, async target => {
+      await pressKey(target, { key: 'c', code: 'KeyC', virtualKey: 67, modifiers: 2 })
+    })
+    const deadline = Date.now() + GOOGLE_SHEETS_COPY_TIMEOUT_MS
+    while (Date.now() < deadline) {
+      signal?.throwIfAborted()
+      const probe = await runInFrame(tabId, 0, frameGoogleSheetsPayload, ['read-copy'], 'MAIN')
+      if (isRecord(probe) && probe.captured === true) {
+        captured = {
+          text: typeof probe.text === 'string' ? probe.text : '',
+          types: Array.isArray(probe.types) ? probe.types : [],
+        }
+        break
+      }
+      await delay(60, signal ?? new AbortController().signal)
+    }
+    if (captured === null) {
+      throw new Error('Google Sheets did not copy the selected range; make sure the range is selected in the grid and retry')
+    }
+  } catch (error) {
+    failure = error
+  }
+  await runInFrame(tabId, 0, frameGoogleSheetsPayload, ['clear-copy'], 'MAIN').catch(() => {})
+  let restoreFailure = null
+  try {
+    await clipboardOperation('write', originalText)
+  } catch (error) {
+    restoreFailure = error
+  }
+  if (failure) {
+    if (restoreFailure) {
+      throw new Error(String(failure.message ?? failure) + ' The original clipboard also could not be restored.')
+    }
+    throw failure
+  }
+  if (restoreFailure) {
+    throw new Error('The Google Sheets range was copied but the original clipboard could not be restored. Copy the desired content again if needed.')
+  }
+  return captured
+}
+
+async function selectGoogleSheetsRange(tabId, address, expectedSheetName, signal) {
+  const requested = parseGoogleSheetsAddress(address)
+  return withDebugger(tabId, async target => {
+    signal?.throwIfAborted()
+    let state = await inspectGoogleSheetsState(tabId)
+    if (state.dialogVisible) throwGoogleSheetsDialog(state)
+    if (state.editing) throw googleSheetsEditingError()
+    if (!sameGoogleSheetsSheetName(state.activeSheetName, expectedSheetName)) {
+      throw new Error('The active Google Sheets sheet changed before navigation')
+    }
+    const located = await runInFrame(tabId, 0, frameGoogleSheetsPayload, ['locate-name-box'], 'MAIN')
+    if (!isRecord(located)) throw new Error('The Google Sheets name box could not be located')
+    if (typeof located.error === 'string') throw new Error(located.error)
+    const point = located.nameBoxPoint
+    if (!Number.isFinite(point?.x) || !Number.isFinite(point?.y)) {
+      throw new Error('The Google Sheets name box has no clickable point')
+    }
+    if (located.nameBoxObscured === true) {
+      throw new Error('The Google Sheets name box is covered or outside the viewport')
+    }
+    signal?.throwIfAborted()
+    await dispatchClickAt(target, tabId, point.x, point.y)
+    state = await inspectGoogleSheetsState(tabId)
+    if (state.dialogVisible) throwGoogleSheetsDialog(state)
+    if (state.editing) throw googleSheetsEditingError()
+    if (state.nameBoxFocused !== true) throw new Error('The Google Sheets name box did not take focus')
+    await pressKey(target, { key: 'a', code: 'KeyA', virtualKey: 65, modifiers: 2 })
+    let previousCharacter = ''
+    for (const character of requested.normalized) {
+      signal?.throwIfAborted()
+      await typeCharacter(target, character, previousCharacter, 0, FAST_TYPE_SETTINGS, signal)
+      previousCharacter = character
+    }
+    state = await inspectGoogleSheetsState(tabId)
+    if (state.dialogVisible) throwGoogleSheetsDialog(state)
+    if (state.nameBoxFocused !== true) throw new Error('The Google Sheets name box lost focus before Enter')
+    if (String(state.nameBox ?? '').replace(/\s+/gu, '').toUpperCase() !== requested.normalized) {
+      throw new Error('The Google Sheets name box does not contain the requested address; Enter was not pressed')
+    }
+    await pressKey(target, KEYS.Enter)
+    const deadline = Date.now() + GOOGLE_SHEETS_SELECT_TIMEOUT_MS
+    while (Date.now() < deadline) {
+      signal?.throwIfAborted()
+      state = await inspectGoogleSheetsState(tabId)
+      if (state.dialogVisible) throwGoogleSheetsDialog(state)
+      if (!sameGoogleSheetsSheetName(state.activeSheetName, expectedSheetName)) {
+        throw new Error('The active Google Sheets sheet changed during navigation')
+      }
+      if (state.nameBoxFocused !== true && state.nameBoxReady === true
+        && typeof state.nameBox === 'string' && state.nameBox !== '') {
+        let actual = null
+        try { actual = parseGoogleSheetsAddress(state.nameBox) } catch {}
+        if (actual !== null && googleSheetsSelectionCovers(actual, requested)) {
+          return { state, requested, selection: actual }
+        }
+      }
+      await delay(GOOGLE_SHEETS_SELECT_POLL_MS, signal ?? new AbortController().signal)
+    }
+    throw new Error('Google Sheets did not confirm selecting ' + requested.normalized
+      + '; the address may be outside the sheet bounds or the selection may still be pending')
+  })
+}
+
+async function readGoogleSheetsArea(tabId, area, expectedSheetName, signal) {
+  const originalText = await saveGoogleSheetsClipboard(tabId)
+  const selected = await selectGoogleSheetsRange(tabId, area.normalized, expectedSheetName, signal)
+  const captured = await copyGoogleSheetsSelectionWithOriginal(tabId, originalText, signal)
+  const extracted = extractAreaCellsFromTsv(captured.text, area, selected.selection.normalized)
+  return { cells: extracted.cells, selection: extracted.selection, state: selected.state, copyTypes: captured.types }
+}
+
+async function dispatchGoogleSheetsEdit(tabId, params, expectedSheetName, signal) {
+  const parsed = parseGoogleSheetsAddress(params.address)
+  if (parsed.isRange) throw new Error('address must be a single Google Sheets cell such as B14')
+  if (typeof params.value !== 'string' || params.value.length > GOOGLE_SHEETS_MAX_EDIT_VALUE_CHARS) {
+    throw new Error('value must be a string of at most ' + String(GOOGLE_SHEETS_MAX_EDIT_VALUE_CHARS) + ' characters')
+  }
+  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\t\r\n]/u.test(params.value)) {
+    throw new Error('value must be a single line and must not contain control characters or tabs')
+  }
+  if (params.discardExistingEdit !== undefined && typeof params.discardExistingEdit !== 'boolean') {
+    throw new Error('discardExistingEdit must be a boolean')
+  }
+  let state = await inspectGoogleSheetsState(tabId)
+  if (state.dialogVisible) throwGoogleSheetsDialog(state)
+  const activeSheet = requireGoogleSheetsSheet(state, expectedSheetName)
+  if (state.editing) {
+    if (params.discardExistingEdit !== true) throw googleSheetsEditingError()
+    await withDebugger(tabId, async target => {
+      await pressKey(target, KEYS.Escape)
+    })
+    const discardDeadline = Date.now() + GOOGLE_SHEETS_SELECT_TIMEOUT_MS
+    let discarded = false
+    while (Date.now() < discardDeadline) {
+      signal?.throwIfAborted()
+      state = await inspectGoogleSheetsState(tabId)
+      if (state.dialogVisible) throwGoogleSheetsDialog(state)
+      if (state.editing !== true) { discarded = true; break }
+      await delay(GOOGLE_SHEETS_SELECT_POLL_MS, signal ?? new AbortController().signal)
+    }
+    if (!discarded) throw new Error('The current Google Sheets edit could not be discarded')
+  }
+  await selectGoogleSheetsRange(tabId, parsed.normalized, activeSheet, signal)
+  await withDebugger(tabId, async target => {
+    signal?.throwIfAborted()
+    await delay(100, signal ?? new AbortController().signal)
+    if (params.value === '') {
+      await pressKey(target, KEYS.Delete)
+    } else {
+      await typeFastIntoTarget(target, params.value, signal)
+      await pressKey(target, KEYS.Tab)
+    }
+  })
+  let settledState = null
+  let editEndedAt = null
+  const settleDeadline = Date.now() + GOOGLE_SHEETS_SELECT_TIMEOUT_MS + 1_000
+  while (Date.now() < settleDeadline) {
+    signal?.throwIfAborted()
+    state = await inspectGoogleSheetsState(tabId)
+    if (state.dialogVisible) throwGoogleSheetsDialog(state)
+    if (state.editing !== true) {
+      if (editEndedAt === null) editEndedAt = Date.now()
+      if (Date.now() - editEndedAt >= GOOGLE_SHEETS_EDIT_DIALOG_GRACE_MS) {
+        settledState = state
+        break
+      }
+    } else {
+      editEndedAt = null
+    }
+    await delay(GOOGLE_SHEETS_SELECT_POLL_MS, signal ?? new AbortController().signal)
+  }
+  if (settledState === null) {
+    throw new Error('Google Sheets is still editing ' + parsed.normalized + '; the edit was not committed')
+  }
+  let actual = null
+  try { actual = typeof settledState.nameBox === 'string' ? parseGoogleSheetsAddress(settledState.nameBox) : null } catch {}
+  if (actual === null || !googleSheetsSelectionCovers(actual, parsed)) {
+    const reselected = await selectGoogleSheetsRange(tabId, parsed.normalized, activeSheet, signal)
+    settledState = reselected.state
+    actual = reselected.selection
+  }
+  const text = normalizeGoogleSheetsFormulaText(settledState.formulaText)
+  const verified = googleSheetsEditReadbackMatches(params.value, text)
+  const selectionSheet = settledState.activeSheetName ?? activeSheet
+  const result = {
+    tabId,
+    frameId: 0,
+    provider: 'google-sheets',
+    requested: { sheetName: activeSheet, address: parsed.normalized },
+    committed: true,
+    verified,
+    selection: {
+      sheetName: selectionSheet,
+      address: actual.normalized,
+      ...(actual.isRange ? { range: actual.normalized } : {}),
+    },
+    readback: text === null
+      ? null
+      : { address: actual.normalized, sheetName: selectionSheet, text, editing: false },
+  }
+  if (text === null) result.readbackReason = 'readback-unavailable'
+  state = await inspectGoogleSheetsState(tabId)
+  if (state.dialogVisible) throwGoogleSheetsDialog(state)
+  return result
+}
+
+async function dispatchGoogleSheetsRead(action, tabId, params, expectedSheetName, signal) {
+  const sheetsSettings = await readGoogleSheetsSettings(chrome.storage)
+  const area = requireGoogleSheetsArea(params.address, sheetsSettings.areaCellLimit, sheetsSettings.allowLargeReads)
+  const read = await readGoogleSheetsArea(tabId, area, expectedSheetName, signal)
+  const rendered = renderGoogleSheetsAreaTable(area, read.cells)
+  const selectionSheet = read.state.activeSheetName ?? expectedSheetName
+  const base = {
+    tabId,
+    frameId: 0,
+    provider: 'google-sheets',
+    sheetName: selectionSheet,
+    address: area.normalized,
+    rowCount: area.rowCount,
+    columnCount: area.columnCount,
+    selection: {
+      sheetName: selectionSheet,
+      address: read.selection.normalized,
+      ...(read.selection.isRange ? { range: read.selection.normalized } : {}),
+    },
+    source: 'clipboard-tsv',
+    fieldAvailability: { displayed: true, raw: false, formulas: false },
+    limits: { areaCellLimit: sheetsSettings.areaCellLimit, allowLargeReads: sheetsSettings.allowLargeReads },
+  }
+  if (action === 'values') {
+    return {
+      ...base,
+      cellsRead: area.cellCount,
+      values: rendered.values,
+      ...(rendered.truncatedCells.length > 0 ? { truncatedCells: rendered.truncatedCells } : {}),
+    }
+  }
+  return {
+    ...base,
+    complete: true,
+    cellsRead: area.cellCount,
+    table: rendered.table,
+    values: rendered.values,
+    ...(rendered.truncatedCells.length > 0 ? { truncatedCells: rendered.truncatedCells } : {}),
+  }
+}
+
+async function dispatchGoogleSheets(params, signal) {
+  if (!isRecord(params)) throw new Error('Google Sheets parameters are required')
+  const action = params.action
+  const actions = ['status', 'navigate', 'edit', 'values', 'search_area', 'probe', 'file']
+  if (typeof action !== 'string' || !actions.includes(action)) {
+    throw new Error('action must be one of ' + actions.join(', '))
+  }
+  const tabId = requireTabId(params.tabId)
+  if (params.sheetName !== undefined
+    && (typeof params.sheetName !== 'string' || params.sheetName.length < 1 || params.sheetName.length > 100)) {
+    throw new Error('sheetName must be a non-empty Google Sheets sheet name of at most 100 characters')
+  }
+  await requireGoogleSheetsMainFrame(tabId)
+
+  if (action === 'status') {
+    const state = await inspectGoogleSheetsState(tabId)
+    const limits = await readGoogleSheetsSettings(chrome.storage)
+    return {
+      tabId,
+      frameId: 0,
+      ...state,
+      clipboardAccess: await clipboardAccessAllowed(),
+      limits: {
+        areaCellLimit: limits.areaCellLimit,
+        allowLargeReads: limits.allowLargeReads,
+        available: limits.available,
+      },
+      capabilities: {
+        status: true, navigate: true, edit: true, values: true, searchArea: true, probe: true, file: true,
+      },
+    }
+  }
+  if (action === 'probe') {
+    const payload = await runInFrame(tabId, 0, frameGoogleSheetsPayload, ['probe'], 'MAIN')
+    if (!isRecord(payload)) throw new Error('The Google Sheets frame returned no probe result')
+    const limits = await readGoogleSheetsSettings(chrome.storage)
+    return {
+      tabId,
+      frameId: 0,
+      clipboardAccess: await clipboardAccessAllowed(),
+      limits: { areaCellLimit: limits.areaCellLimit, allowLargeReads: limits.allowLargeReads, available: limits.available },
+      ...payload,
+    }
+  }
+  if (action === 'file') {
+    let state = await inspectGoogleSheetsState(tabId)
+    if (state.dialogVisible) throwGoogleSheetsDialog(state)
+    const activeSheet = requireGoogleSheetsSheet(state, params.sheetName)
+    const payload = await runInFrame(tabId, 0, frameGoogleSheetsPayload, ['fetch-csv'], 'MAIN')
+    if (!isRecord(payload)) throw new Error('The Google Sheets frame returned no CSV result')
+    if (typeof payload.error === 'string') throw new Error(payload.error)
+    const truncated = truncateGoogleSheetsFileText(payload.text)
+    const result = {
+      tabId,
+      frameId: 0,
+      provider: 'google-sheets',
+      sheetName: payload.sheetName ?? activeSheet,
+      kind: 'text',
+      format: 'csv',
+      text: truncated.text,
+      truncated: truncated.truncated,
+      source: 'gviz-csv',
+    }
+    if (truncated.truncated) result.originalChars = Array.from(String(payload.text ?? '')).length
+    return result
+  }
+
+  if (typeof params.address !== 'string' || params.address.trim() === '') {
+    throw new Error('address is required for the ' + action + ' action')
+  }
+  let state = await inspectGoogleSheetsState(tabId)
+  if (state.dialogVisible) throwGoogleSheetsDialog(state)
+  const expectedSheet = requireGoogleSheetsSheet(state, params.sheetName)
+  if (state.editing && action !== 'edit') throw googleSheetsEditingError()
+  if (action === 'navigate') {
+    const selected = await selectGoogleSheetsRange(tabId, params.address, expectedSheet, signal)
+    return {
+      tabId,
+      frameId: 0,
+      provider: 'google-sheets',
+      requested: { sheetName: expectedSheet, address: selected.requested.normalized },
+      confirmed: true,
+      selection: {
+        sheetName: selected.state.activeSheetName ?? expectedSheet,
+        address: selected.selection.normalized,
+        ...(selected.selection.isRange ? { range: selected.selection.normalized } : {}),
+      },
+      confirmationSignal: 'name-box-selected',
+    }
+  }
+  if (action === 'edit') return await dispatchGoogleSheetsEdit(tabId, params, expectedSheet, signal)
+  if (action === 'values' || action === 'search_area') {
+    return await dispatchGoogleSheetsRead(action, tabId, params, expectedSheet, signal)
+  }
+  throw new Error('Unsupported Google Sheets action')
 }
 
 async function resolveWorkbookFrame(tabId, requestedFrameId) {

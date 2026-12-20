@@ -23,7 +23,7 @@
           <button id="tab-clipboard" type="button" role="tab" aria-selected="false" aria-controls="clipboard" tabindex="-1">Clipboard</button>
           <button id="tab-downloads" type="button" role="tab" aria-selected="false" aria-controls="downloads" tabindex="-1">Downloads</button>
           <button id="tab-devtools" type="button" role="tab" aria-selected="false" aria-controls="devtools" tabindex="-1">Developer tools</button>
-          <button id="tab-workbooks" type="button" role="tab" aria-selected="false" aria-controls="workbooks" tabindex="-1">Excel Settings</button>
+          <button id="tab-workbooks" type="button" role="tab" aria-selected="false" aria-controls="workbooks" tabindex="-1">Spreadsheet Settings</button>
           <button id="tab-notes" type="button" role="tab" aria-selected="false" aria-controls="notes" tabindex="-1">Note Mode</button>
           <button id="tab-interaction" type="button" role="tab" aria-selected="false" aria-controls="interaction" tabindex="-1">Interaction timing</button>
         </div>
@@ -141,24 +141,50 @@
           </section>
 
           <section class="panel" id="workbooks" role="tabpanel" aria-labelledby="tab-workbooks" tabindex="0" hidden>
-            <h2>Excel Online area scans</h2>
-            <p class="panel-intro"><code>dsh_browser_workbook_search_area</code> reads one rectangle of the active Excel Online sheet by selecting it and stepping through the cells with Tab. The hard maximum grid is 1020 rows x 1020 columns (1,040,400 cells). Scans over 100 x 100 cells (10,000 cells) are disabled by default and require the large-scan opt-in below; while it is off, the cell limit can only go up to 10,000. Each cell needs a Name Box and formula-bar check, so large scans are slow: roughly 0.6 seconds per cell. The estimate below updates with the limit you enter; actual time varies with Excel and connection responsiveness.</p>
-            <form id="workbook-settings-form" novalidate>
-              <div class="settings-grid">
-                <div class="setting">
-                  <label for="workbook-area-cell-limit">Area scan cell limit</label>
-                  <input id="workbook-area-cell-limit" name="workbook-area-cell-limit" type="number" inputmode="numeric" min="1" max="1040400" step="1" value="100" aria-describedby="workbook-area-cell-limit-help">
-                  <p id="workbook-area-cell-limit-help">Maximum cells one <code>dsh_browser_workbook_search_area</code> call may scan. The default is 100. Up to 10,000 cells (100 x 100) is allowed without large scans; with large scans enabled the limit can go up to 1,040,400 cells (1020 x 1020). Requests above the saved limit, or above the current maximum, are rejected before scanning.</p>
+            <h2>Spreadsheet settings</h2>
+            <p class="panel-intro">Configure the Excel Online area scanner and Google Sheets range reads here. Each tool keeps its own cell limit and large-operation opt-in. Google Sheets range reads also need Clipboard access enabled in the Clipboard section.</p>
+
+            <section class="settings-subsection" id="excel-online-settings" aria-labelledby="excel-online-settings-heading">
+              <h3 id="excel-online-settings-heading">Excel Online area scans</h3>
+              <p class="panel-intro"><code>dsh_browser_workbook_search_area</code> reads one rectangle of the active Excel Online sheet by selecting it and stepping through the cells with Tab. The hard maximum grid is 1020 rows x 1020 columns (1,040,400 cells). Scans over 100 x 100 cells (10,000 cells) are disabled by default and require the large-scan opt-in below; while it is off, the cell limit can only go up to 10,000. Each cell needs a Name Box and formula-bar check, so large scans are slow: roughly 0.6 seconds per cell. The estimate below updates with the limit you enter; actual time varies with Excel and connection responsiveness.</p>
+              <form id="workbook-settings-form" novalidate>
+                <div class="settings-grid">
+                  <div class="setting">
+                    <label for="workbook-area-cell-limit">Area scan cell limit</label>
+                    <input id="workbook-area-cell-limit" name="workbook-area-cell-limit" type="number" inputmode="numeric" min="1" max="1040400" step="1" value="100" aria-describedby="workbook-area-cell-limit-help">
+                    <p id="workbook-area-cell-limit-help">Maximum cells one <code>dsh_browser_workbook_search_area</code> call may scan. The default is 100. Up to 10,000 cells (100 x 100) is allowed without large scans; with large scans enabled the limit can go up to 1,040,400 cells (1020 x 1020). Requests above the saved limit, or above the current maximum, are rejected before scanning.</p>
+                  </div>
                 </div>
-              </div>
-              <label class="check"><input id="workbook-allow-large-scans" type="checkbox" aria-describedby="workbook-allow-large-scans-help"> Allow large scans (over 100 x 100 cells, more than 10,000 cells)</label>
-              <p id="workbook-allow-large-scans-help" class="group-intro">Off by default. Enabling this allows a cell limit up to 1,040,400 cells (1020 x 1020) and lets area scans exceed 100 x 100 cells. Large scans can run for hours or days; keep the tab open and prevent the computer from sleeping.</p>
-              <p id="workbook-area-estimate" class="notice" role="status" aria-live="polite">Estimated scan time for 100 cells: about 1 minute. The 1020 x 1020 maximum (1,040,400 cells): about 7 days 5 hours.</p>
-              <div class="actions">
-                <button type="submit" class="primary">Save workbook settings</button>
-                <p id="workbook-settings-status" class="status" role="status" aria-live="polite"></p>
-              </div>
-            </form>
+                <label class="check"><input id="workbook-allow-large-scans" type="checkbox" aria-describedby="workbook-allow-large-scans-help"> Allow large scans (over 100 x 100 cells, more than 10,000 cells)</label>
+                <p id="workbook-allow-large-scans-help" class="group-intro">Off by default. Enabling this allows a cell limit up to 1,040,400 cells (1020 x 1020) and lets area scans exceed 100 x 100 cells. Large scans can run for hours or days; keep the tab open and prevent the computer from sleeping.</p>
+                <p id="workbook-area-estimate" class="notice" role="status" aria-live="polite">Estimated scan time for 100 cells: about 1 minute. The 1020 x 1020 maximum (1,040,400 cells): about 7 days 5 hours.</p>
+                <div class="actions">
+                  <button type="submit" class="primary">Save Excel settings</button>
+                  <p id="workbook-settings-status" class="status" role="status" aria-live="polite"></p>
+                </div>
+              </form>
+            </section>
+
+            <section class="settings-subsection" id="google-sheets-settings" aria-labelledby="google-sheets-settings-heading">
+              <h3 id="google-sheets-settings-heading">Google Sheets range reads</h3>
+              <p class="panel-intro"><code>dsh_browser_google_sheets</code> reads one rectangle of the active Google Sheets sheet by copying the selected range as TSV through the clipboard and restoring the previous clipboard text. The hard maximum grid is 1020 rows x 1020 columns (1,040,400 cells). Reads over 100 x 100 cells (10,000 cells) are disabled by default and require the large-read opt-in below; while it is off, the cell limit can only go up to 10,000. These reads are not per-cell scans: they copy the selected range in one operation, but very large ranges can be slower and produce very large results. Clipboard access must be enabled in the Clipboard section for range reads to work.</p>
+              <form id="google-sheets-settings-form" novalidate>
+                <div class="settings-grid">
+                  <div class="setting">
+                    <label for="google-sheets-area-cell-limit">Area read cell limit</label>
+                    <input id="google-sheets-area-cell-limit" name="google-sheets-area-cell-limit" type="number" inputmode="numeric" min="1" max="1040400" step="1" value="10000" aria-describedby="google-sheets-area-cell-limit-help">
+                    <p id="google-sheets-area-cell-limit-help">Maximum cells one <code>dsh_browser_google_sheets</code> values or search_area call may read. The default is 10,000. Up to 10,000 cells (100 x 100) is allowed without large reads; with large reads enabled the limit can go up to 1,040,400 cells (1020 x 1020). The 1020 rows x 1020 columns shape maximum always applies. Requests above the saved limit, or above the current maximum, are rejected before reading.</p>
+                  </div>
+                </div>
+                <label class="check"><input id="google-sheets-allow-large-reads" type="checkbox" aria-describedby="google-sheets-allow-large-reads-help"> Allow large reads (over 100 x 100 cells, more than 10,000 cells)</label>
+                <p id="google-sheets-allow-large-reads-help" class="group-intro">Off by default. Enabling this allows a read limit up to 1,040,400 cells (1020 x 1020) and lets range reads exceed 100 x 100 cells. Large reads copy the whole range through the clipboard and can produce very large results; keep the tab open and prevent the computer from sleeping. Clipboard access must be enabled in the Clipboard section.</p>
+                <p id="google-sheets-limit-note" class="notice" role="status" aria-live="polite">Default read limit: 10,000 cells (100 x 100). The 1020 x 1020 maximum (1,040,400 cells) requires "Allow large reads".</p>
+                <div class="actions">
+                  <button type="submit" class="primary">Save Google Sheets settings</button>
+                  <p id="google-sheets-settings-status" class="status" role="status" aria-live="polite"></p>
+                </div>
+              </form>
+            </section>
           </section>
 
           <section class="panel" id="notes" role="tabpanel" aria-labelledby="tab-notes" tabindex="0" hidden>

@@ -560,8 +560,8 @@ describe('workbook area constants and documentation', () => {
     const description = /description: '([^']*)'/u.exec(definition)
     assert.ok(description, 'search_area has a single-quoted description')
     assert.match(description[1], /maximum grid 1020 rows by 1020 columns \(1,040,400 cells\)/u)
-    assert.match(description[1], /configured in Chrome Controller settings \(Excel Settings tab; default 100 cells, maximum 1,040,400 cells\)/u)
-    assert.match(description[1], /Scans over 100 x 100 cells \(10,000 cells\) are disabled by default and must be enabled in Chrome Controller settings \(Excel Settings tab\)/u)
+    assert.match(description[1], /configured in Chrome Controller settings \(Spreadsheet Settings tab, Excel Online section; default 100 cells, maximum 1,040,400 cells\)/u)
+    assert.match(description[1], /Scans over 100 x 100 cells \(10,000 cells\) are disabled by default and must be enabled in Chrome Controller settings \(Spreadsheet Settings tab, Excel Online section\)/u)
     assert.match(description[1], /roughly 0\.6 seconds per cell/u)
     assert.match(description[1], /about 7 days 5 hours/u)
     assert.match(description[1], new RegExp(chars + ' characters per cell', 'u'))
@@ -572,8 +572,8 @@ describe('workbook area constants and documentation', () => {
     assert.match(description[1], /does not restore the original range selection/u)
     const row = skillAreaRow()
     assert.match(row, /Maximum grid 1020 rows x 1020 columns \(1,040,400 cells\)/u)
-    assert.match(row, /configurable in Chrome Controller settings \(Excel Settings tab; default 100 cells, maximum 1,040,400 cells\)/u)
-    assert.match(row, /Scans over 100 x 100 cells \(10,000 cells\) are disabled by default and must be enabled in Chrome Controller settings \(Excel Settings tab\)/u)
+    assert.match(row, /configurable in Chrome Controller settings \(Spreadsheet Settings tab, Excel Online section; default 100 cells, maximum 1,040,400 cells\)/u)
+    assert.match(row, /Scans over 100 x 100 cells \(10,000 cells\) are disabled by default and must be enabled in Chrome Controller settings \(Spreadsheet Settings tab, Excel Online section\)/u)
     assert.match(row, /roughly 0\.6 seconds/u)
     assert.match(row, /about 7 days 5 hours/u)
     assert.match(row, new RegExp(chars + ' characters per cell', 'u'))
@@ -584,7 +584,7 @@ describe('workbook area constants and documentation', () => {
     const bullet = skillSource.split(/\r?\n/u)
       .find(line => line.includes('dsh_browser_workbook_search_area') && line.includes('For a rectangle within the configured area limit'))
     assert.ok(bullet, 'the configured-area guidance is documented in SKILL.md')
-    assert.match(bullet, /default 100 cells; maximum 1020 rows x 1020 columns = 1,040,400 cells; scans over 100 x 100 cells are disabled by default and must be enabled in Chrome Controller settings \(Excel Settings tab\)\)/u)
+    assert.match(bullet, /default 100 cells; maximum 1020 rows x 1020 columns = 1,040,400 cells; scans over 100 x 100 cells are disabled by default and must be enabled in Chrome Controller settings \(Spreadsheet Settings tab, Excel Online section\)\)/u)
     assert.match(bullet, new RegExp('capped at ' + chars + ' characters', 'u'))
     assert.doesNotMatch(bullet, /exact `values`/u)
     assert.doesNotMatch(bullet, /leaves the range selected/u)
@@ -1300,7 +1300,7 @@ describe('page.workbookSearchArea dispatch safety', () => {
       dispatch('page.workbookSearchArea', { tabId: 7, address: 'A1:AA400' }, undefined, {}),
       error => {
         assert.match(error.message, /scans over 100 x 100 cells \(10,000 cells\) are disabled by default/u)
-        assert.match(error.message, /Chrome Controller settings \(Excel Settings tab\)/u)
+        assert.match(error.message, /Chrome Controller settings \(Spreadsheet Settings tab, Excel Online section\)/u)
         assert.match(error.message, /Estimated scan time: about 1 hour 48 minutes/u)
         return true
       },

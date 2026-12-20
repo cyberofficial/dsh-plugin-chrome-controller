@@ -5,6 +5,10 @@ import {
   LARGE_WORKBOOK_AREA_CELL_THRESHOLD, MAX_WORKBOOK_AREA_SETTING_CELLS, formatWorkbookAreaScanEstimate,
   loadWorkbookSettingsInto, saveWorkbookSettings,
 } from './workbook-settings.js'
+import {
+  LARGE_GOOGLE_SHEETS_AREA_CELL_THRESHOLD, MAX_GOOGLE_SHEETS_AREA_SETTING_CELLS,
+  loadGoogleSheetsSettingsInto, saveGoogleSheetsSettings,
+} from './google-sheets-settings.js'
 import { DEFAULT_DSH_ORIGIN, DOMAIN_FILTER_KEY, NOTE_CONTEXT_MATCHING_KEY, normalizeDshOrigin, parseDomainFilterEntries } from './origin.js'
 import './overlay.js'
 
@@ -206,6 +210,11 @@ const workbookAreaCellLimitInput = document.querySelector('#workbook-area-cell-l
 const workbookAllowLargeScansInput = document.querySelector('#workbook-allow-large-scans')
 const workbookAreaEstimateNode = document.querySelector('#workbook-area-estimate')
 const workbookSettingsStatusNode = document.querySelector('#workbook-settings-status')
+const googleSheetsSettingsForm = document.querySelector('#google-sheets-settings-form')
+const googleSheetsAreaCellLimitInput = document.querySelector('#google-sheets-area-cell-limit')
+const googleSheetsAllowLargeReadsInput = document.querySelector('#google-sheets-allow-large-reads')
+const googleSheetsLimitNote = document.querySelector('#google-sheets-limit-note')
+const googleSheetsSettingsStatusNode = document.querySelector('#google-sheets-settings-status')
 const groupsNode = document.querySelector('#settings-groups')
 const statusNode = document.querySelector('#status')
 const resetButton = document.querySelector('#reset')
@@ -224,6 +233,7 @@ let activeTypingPreview
 let typeFastSettingLoaded = false
 let devtoolsSettingsLoaded = false
 let workbookSettingsLoaded = false
+let googleSheetsSettingsLoaded = false
 
 const tabs = [...document.querySelectorAll('.settings-tabs [role="tab"]')]
 const panels = tabs.map(tab => document.getElementById(tab.getAttribute('aria-controls')))
@@ -804,7 +814,22 @@ async function initialize() {
     workbookSettingsStatusNode.textContent = 'Could not load the workbook area settings. Reload this page before changing them.'
     workbookSettingsStatusNode.dataset.error = 'true'
   }
+  try {
+    const setting = await loadGoogleSheetsSettingsInto(chrome.storage, googleSheetsAreaCellLimitInput, googleSheetsAllowLargeReadsInput)
+    googleSheetsSettingsLoaded = setting.available
+    if (!setting.available) {
+      googleSheetsSettingsStatusNode.textContent = 'Could not load the Google Sheets area settings. Reload this page before changing them.'
+      googleSheetsSettingsStatusNode.dataset.error = 'true'
+    }
+  } catch {
+    googleSheetsSettingsLoaded = false
+    if (googleSheetsAreaCellLimitInput !== null) googleSheetsAreaCellLimitInput.disabled = true
+    if (googleSheetsAllowLargeReadsInput !== null) googleSheetsAllowLargeReadsInput.disabled = true
+    googleSheetsSettingsStatusNode.textContent = 'Could not load the Google Sheets area settings. Reload this page before changing them.'
+    googleSheetsSettingsStatusNode.dataset.error = 'true'
+  }
   updateWorkbookEstimate()
+  updateGoogleSheetsLimitNote()
   const showInitializeError = message => {
     showStatus(fastTypingWarning === '' ? message : fastTypingWarning + ' ' + message, true)
   }
@@ -1050,6 +1075,65 @@ workbookSettingsForm.addEventListener('submit', async event => {
   } catch (error) {
     workbookSettingsStatusNode.textContent = error instanceof Error ? error.message : String(error)
     workbookSettingsStatusNode.dataset.error = 'true'
+  }
+})
+
+/** Refresh the input bounds and limit note for the Google Sheets form state. */
+function updateGoogleSheetsLimitNote() {
+  const raw = googleSheetsAreaCellLimitInput.value.trim()
+  const limit = Number(raw)
+  const allowLargeReads = googleSheetsAllowLargeReadsInput.checked
+  const maximum = allowLargeReads ? MAX_GOOGLE_SHEETS_AREA_SETTING_CELLS : LARGE_GOOGLE_SHEETS_AREA_CELL_THRESHOLD
+  googleSheetsAreaCellLimitInput.max = String(maximum)
+  if (raw === '' || !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_GOOGLE_SHEETS_AREA_SETTING_CELLS) {
+    googleSheetsLimitNote.textContent = 'Enter a whole number from 1 to ' + String(MAX_GOOGLE_SHEETS_AREA_SETTING_CELLS) + ' cells.'
+    googleSheetsLimitNote.dataset.error = 'true'
+    return false
+  }
+  if (!allowLargeReads && limit > LARGE_GOOGLE_SHEETS_AREA_CELL_THRESHOLD) {
+    googleSheetsLimitNote.textContent = 'Enable "Allow large reads" to use more than '
+      + String(LARGE_GOOGLE_SHEETS_AREA_CELL_THRESHOLD) + ' cells (100 x 100).'
+    googleSheetsLimitNote.dataset.error = 'true'
+    return false
+  }
+  googleSheetsLimitNote.textContent = 'Read limit: ' + String(limit) + ' cells. Large reads are '
+    + (allowLargeReads ? 'enabled' : 'disabled') + '; the 1020 x 1020 maximum is '
+    + String(MAX_GOOGLE_SHEETS_AREA_SETTING_CELLS) + ' cells. Range reads use the clipboard and take effect on the next read.'
+  googleSheetsLimitNote.dataset.error = 'false'
+  return true
+}
+
+googleSheetsAreaCellLimitInput.addEventListener('input', updateGoogleSheetsLimitNote)
+googleSheetsAllowLargeReadsInput.addEventListener('change', updateGoogleSheetsLimitNote)
+
+googleSheetsSettingsForm.addEventListener('submit', async event => {
+  event.preventDefault()
+  if (!googleSheetsSettingsLoaded) {
+    googleSheetsSettingsStatusNode.textContent = 'Could not load the Google Sheets area settings. Reload this page before changing them.'
+    googleSheetsSettingsStatusNode.dataset.error = 'true'
+    return
+  }
+  const allowLargeReads = googleSheetsAllowLargeReadsInput.checked
+  const raw = googleSheetsAreaCellLimitInput.value.trim()
+  const limit = Number(raw)
+  const maximum = allowLargeReads ? MAX_GOOGLE_SHEETS_AREA_SETTING_CELLS : LARGE_GOOGLE_SHEETS_AREA_CELL_THRESHOLD
+  if (raw === '' || !Number.isSafeInteger(limit) || limit < 1 || limit > maximum) {
+    googleSheetsSettingsStatusNode.textContent = allowLargeReads
+      ? 'Area read cell limit must be a whole number from 1 to ' + String(MAX_GOOGLE_SHEETS_AREA_SETTING_CELLS) + '.'
+      : 'Area read cell limit must be a whole number from 1 to ' + String(LARGE_GOOGLE_SHEETS_AREA_CELL_THRESHOLD) + ' unless large reads are enabled.'
+    googleSheetsSettingsStatusNode.dataset.error = 'true'
+    updateGoogleSheetsLimitNote()
+    return
+  }
+  try {
+    await saveGoogleSheetsSettings(chrome.storage, { areaCellLimit: limit, allowLargeReads })
+    updateGoogleSheetsLimitNote()
+    googleSheetsSettingsStatusNode.textContent = 'Google Sheets settings saved: cell limit ' + String(limit) + ' cells, large reads '
+      + (allowLargeReads ? 'enabled' : 'disabled') + '. Takes effect on the next range read.'
+    googleSheetsSettingsStatusNode.dataset.error = 'false'
+  } catch (error) {
+    googleSheetsSettingsStatusNode.textContent = error instanceof Error ? error.message : String(error)
+    googleSheetsSettingsStatusNode.dataset.error = 'true'
   }
 })
 
