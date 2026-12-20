@@ -161,6 +161,20 @@ const GOOGLE_SHEETS_COPY_TIMEOUT_MS = 2_500
 // Protected-range and similar prompts can render just after Tab commits or an
 // edit ends. Wait this long after editing stops so a delayed dialog is caught.
 const GOOGLE_SHEETS_EDIT_DIALOG_GRACE_MS = 400
+// Google Sheets clipboard commands. Trusted Ctrl+C/Ctrl+X/Ctrl+V reach the
+// docs-copy/docs-cut/docs-paste controller used by the grid context menu. A
+// page probe captures the native clipboard event's formats and text length
+// (never its text) for verification; paste rejects an event with no payload.
+const GOOGLE_SHEETS_CLIPBOARD_ACTIONS = ['copy', 'cut', 'paste', 'cancel']
+const GOOGLE_SHEETS_CLIPBOARD_SHORTCUTS = {
+  copy: { key: 'c', code: 'KeyC', virtualKey: 67, modifiers: 2 },
+  cut: { key: 'x', code: 'KeyX', virtualKey: 88, modifiers: 2 },
+  paste: { key: 'v', code: 'KeyV', virtualKey: 86, modifiers: 2 },
+}
+const GOOGLE_SHEETS_CLIPBOARD_EVENT_TIMEOUT_MS = 2_500
+const GOOGLE_SHEETS_CLIPBOARD_POLL_MS = 60
+const GOOGLE_SHEETS_CLIPBOARD_WRITE_SETTLE_MS = 300
+const GOOGLE_SHEETS_CLIPBOARD_PASTE_SETTLE_MS = 1_400
 // Idle keyboard sink inside the Excel Online grid; the area scan uses it to
 // confirm Tab keys land on the grid instead of a retained Name Box.
 const EXCEL_GRID_KEYBOARD_ID = 'gridKeyboardContentEditable_textElement'
@@ -5798,10 +5812,193 @@ async function dispatchGoogleSheetsRead(action, tabId, params, expectedSheetName
   }
 }
 
+async function armGoogleSheetsClipboardProbe(tabId) {
+  const armed = await runInFrame(tabId, 0, frameGoogleSheetsPayload, ['arm-clipboard'], 'MAIN')
+  if (!isRecord(armed) || armed.armed !== true) {
+    throw new Error('The Google Sheets clipboard event listener could not be armed')
+  }
+}
+
+async function clearGoogleSheetsClipboardProbe(tabId) {
+  try {
+    await runInFrame(tabId, 0, frameGoogleSheetsPayload, ['clear-clipboard-probe'], 'MAIN')
+  } catch {
+    // Best effort; the probe is inert once the action returns.
+  }
+}
+
+/**
+ * Wait for the native clipboard event produced by Ctrl+C/X/V and summarize its
+ * formats and text length without returning clipboard content.
+ */
+async function waitForGoogleSheetsClipboardEvent(tabId, expectedType, signal) {
+  const deadline = Date.now() + GOOGLE_SHEETS_CLIPBOARD_EVENT_TIMEOUT_MS
+  while (Date.now() < deadline) {
+    signal?.throwIfAborted()
+    let probe = null
+    try {
+      probe = await runInFrame(tabId, 0, frameGoogleSheetsPayload, ['read-clipboard-probe'], 'MAIN')
+    } catch {
+      probe = null
+    }
+    if (isRecord(probe) && Array.isArray(probe.events)) {
+      const event = probe.events.find(item => isRecord(item) && item.type === expectedType)
+      if (event !== undefined) {
+        const formats = Array.isArray(event.types)
+          ? event.types.filter(type => typeof type === 'string' && type !== '').slice(0, 40)
+          : []
+        const textLength = Number.isFinite(event.textLength) ? Math.max(0, Math.trunc(event.textLength)) : 0
+        return {
+          event: expectedType,
+          formats,
+          textLength,
+          hasText: formats.includes('text/plain') || textLength > 0,
+          hasInternalFormats: formats.some(type => type.startsWith('application/x-vnd.google')
+            || type.startsWith('web application/x-vnd.google')),
+        }
+      }
+    }
+    await delay(GOOGLE_SHEETS_CLIPBOARD_POLL_MS, signal ?? new AbortController().signal)
+  }
+  return null
+}
+
+function googleSheetsClipboardSelection(address, sheetName) {
+  return {
+    sheetName,
+    address: address.normalized,
+    ...(address.isRange ? { range: address.normalized } : {}),
+  }
+}
+
+/**
+ * Google Sheets clipboard tool. Copy/cut/paste are triggered by trusted
+ * Ctrl+C/Ctrl+X/Ctrl+V key events after selecting the target in the Name Box;
+ * these reach the same docs-copy/docs-cut/docs-paste controller as the grid
+ * context menu. Cut leaves the source in place until a paste resolves it.
+ */
+async function dispatchGoogleSheetsClipboard(tabId, action, params, expectedSheet, signal) {
+  let state = await inspectGoogleSheetsState(tabId)
+  if (state.dialogVisible) throwGoogleSheetsDialog(state)
+  if (!sameGoogleSheetsSheetName(state.activeSheetName, expectedSheet)) {
+    throw new Error('The active Google Sheets sheet changed before the clipboard command could start')
+  }
+  if (state.editing) throw googleSheetsEditingError()
+  if (action !== 'cancel' && !(await clipboardAccessAllowed())) {
+    throw new Error('Clipboard access is disabled. Enable Clipboard access in the extension Settings page to use Google Sheets clipboard commands.')
+  }
+
+  let targetAddress = null
+  if (action !== 'cancel' && typeof params.address === 'string' && params.address.trim() !== '') {
+    targetAddress = parseGoogleSheetsAddress(params.address).normalized
+  }
+  if (targetAddress === null) {
+    let current = null
+    if (typeof state.nameBox === 'string' && state.nameBox.trim() !== '') {
+      try { current = parseGoogleSheetsAddress(state.nameBox) } catch {}
+    }
+    if (current !== null) targetAddress = current.normalized
+    else if (action !== 'cancel') throw new Error('The current Google Sheets selection is unavailable in the name box')
+  }
+
+  let selected = null
+  if (targetAddress !== null) {
+    selected = await selectGoogleSheetsRange(tabId, targetAddress, expectedSheet, signal)
+    state = selected.state
+    if (state.dialogVisible) throwGoogleSheetsDialog(state)
+    if (state.editing) throw googleSheetsEditingError()
+  }
+
+  if (action === 'cancel') {
+    await withDebugger(tabId, async target => {
+      signal?.throwIfAborted()
+      await delay(60, signal ?? new AbortController().signal)
+      await pressKey(target, KEYS.Escape)
+    })
+    await delay(350, signal ?? new AbortController().signal)
+    let after = null
+    try { after = await inspectGoogleSheetsState(tabId) } catch { after = null }
+    if (!isRecord(after)) after = state
+    if (after.dialogVisible === true) throwGoogleSheetsDialog(after)
+    let afterParsed = null
+    try { afterParsed = typeof after.nameBox === 'string' ? parseGoogleSheetsAddress(after.nameBox) : null } catch {}
+    return {
+      tabId,
+      frameId: 0,
+      provider: 'google-sheets',
+      action: 'cancel',
+      sheetName: expectedSheet,
+      confirmed: true,
+      cancelled: true,
+      ...(targetAddress === null ? {} : { address: targetAddress }),
+      selection: afterParsed === null
+        ? { sheetName: after.activeSheetName ?? expectedSheet, address: after.nameBox ?? null }
+        : googleSheetsClipboardSelection(afterParsed, after.activeSheetName ?? expectedSheet),
+    }
+  }
+
+  const shortcut = GOOGLE_SHEETS_CLIPBOARD_SHORTCUTS[action]
+  if (shortcut === undefined) throw new Error('Unsupported Google Sheets clipboard action: ' + String(action))
+  let clipboardEvent = null
+  await armGoogleSheetsClipboardProbe(tabId)
+  try {
+    await withDebugger(tabId, async target => {
+      signal?.throwIfAborted()
+      await delay(80, signal ?? new AbortController().signal)
+      await pressKey(target, shortcut)
+    })
+    const expectedEvent = action === 'paste' ? 'paste' : action
+    clipboardEvent = await waitForGoogleSheetsClipboardEvent(tabId, expectedEvent, signal)
+    if (clipboardEvent === null) {
+      let current = null
+      try { current = await inspectGoogleSheetsState(tabId) } catch { current = null }
+      if (isRecord(current) && current.dialogVisible === true) throwGoogleSheetsDialog(current)
+      throw new Error('Google Sheets did not produce a clipboard ' + action + ' event; make sure the range is selected in the grid and retry')
+    }
+    if (action === 'paste' && clipboardEvent.formats.length === 0 && clipboardEvent.textLength === 0) {
+      throw new Error('The clipboard is empty. Copy a Google Sheets range or write text to the clipboard before pasting.')
+    }
+    if (action === 'copy' || action === 'cut') {
+      if (clipboardEvent.formats.length === 0 && clipboardEvent.textLength === 0) {
+        throw new Error('Google Sheets did not put the selection on the clipboard')
+      }
+      await delay(GOOGLE_SHEETS_CLIPBOARD_WRITE_SETTLE_MS, signal ?? new AbortController().signal)
+    } else {
+      await delay(GOOGLE_SHEETS_CLIPBOARD_PASTE_SETTLE_MS, signal ?? new AbortController().signal)
+    }
+  } finally {
+    await clearGoogleSheetsClipboardProbe(tabId)
+  }
+
+  let after = null
+  try { after = await inspectGoogleSheetsState(tabId) } catch { after = null }
+  if (isRecord(after) && after.dialogVisible === true) throwGoogleSheetsDialog(after)
+  let afterParsed = null
+  try { afterParsed = isRecord(after) && typeof after.nameBox === 'string' ? parseGoogleSheetsAddress(after.nameBox) : null } catch {}
+  const selectionSheet = (isRecord(after) ? after.activeSheetName : null) ?? expectedSheet
+  const parsedSelection = action === 'paste'
+    ? (afterParsed ?? selected.selection)
+    : selected.selection
+  const result = {
+    tabId,
+    frameId: 0,
+    provider: 'google-sheets',
+    action,
+    sheetName: expectedSheet,
+    address: targetAddress,
+    confirmed: true,
+    selection: googleSheetsClipboardSelection(parsedSelection, selectionSheet),
+    clipboard: clipboardEvent,
+    clipboardVerified: true,
+  }
+  if (action === 'cut') result.pending = true
+  return result
+}
+
 async function dispatchGoogleSheets(params, signal) {
   if (!isRecord(params)) throw new Error('Google Sheets parameters are required')
   const action = params.action
-  const actions = ['status', 'navigate', 'edit', 'values', 'search_area', 'probe', 'file']
+  const actions = ['status', 'navigate', 'edit', 'copy', 'cut', 'paste', 'cancel', 'values', 'search_area', 'probe', 'file']
   if (typeof action !== 'string' || !actions.includes(action)) {
     throw new Error('action must be one of ' + actions.join(', '))
   }
@@ -5826,7 +6023,8 @@ async function dispatchGoogleSheets(params, signal) {
         available: limits.available,
       },
       capabilities: {
-        status: true, navigate: true, edit: true, values: true, searchArea: true, probe: true, file: true,
+        status: true, navigate: true, edit: true, copy: true, cut: true, paste: true, cancel: true,
+        values: true, searchArea: true, probe: true, file: true,
       },
     }
   }
@@ -5865,13 +6063,17 @@ async function dispatchGoogleSheets(params, signal) {
     return result
   }
 
-  if (typeof params.address !== 'string' || params.address.trim() === '') {
+  if (['navigate', 'edit', 'values', 'search_area'].includes(action)
+    && (typeof params.address !== 'string' || params.address.trim() === '')) {
     throw new Error('address is required for the ' + action + ' action')
   }
   let state = await inspectGoogleSheetsState(tabId)
   if (state.dialogVisible) throwGoogleSheetsDialog(state)
   const expectedSheet = requireGoogleSheetsSheet(state, params.sheetName)
   if (state.editing && action !== 'edit') throw googleSheetsEditingError()
+  if (GOOGLE_SHEETS_CLIPBOARD_ACTIONS.includes(action)) {
+    return await dispatchGoogleSheetsClipboard(tabId, action, params, expectedSheet, signal)
+  }
   if (action === 'navigate') {
     const selected = await selectGoogleSheetsRange(tabId, params.address, expectedSheet, signal)
     return {

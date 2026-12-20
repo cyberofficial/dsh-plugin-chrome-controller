@@ -173,10 +173,14 @@ describe('dsh_browser_google_sheets plugin tool', () => {
     }
   })
 
-  it('forwards navigate, edit, values, search_area, probe, and file actions', async () => {
+  it('forwards navigate, edit, clipboard, values, search_area, probe, and file actions', async () => {
     const cases = [
       { args: { action: 'navigate', tabId: 7, address: 'A1:C3' } },
       { args: { action: 'edit', tabId: 7, address: 'B2', value: '=SUM(A1:A2)' } },
+      { args: { action: 'copy', tabId: 7, address: 'A1:C3' } },
+      { args: { action: 'cut', tabId: 7 } },
+      { args: { action: 'paste', tabId: 7, address: 'B2:F5', sheetName: 'Summary' } },
+      { args: { action: 'cancel', tabId: 7 } },
       { args: { action: 'values', tabId: 7, address: 'A1:C3', sheetName: 'Summary' } },
       { args: { action: 'search_area', tabId: 7, address: 'A1:C3' } },
       { args: { action: 'probe', tabId: 7 } },
@@ -215,6 +219,22 @@ describe('dsh_browser_google_sheets plugin tool', () => {
         tool.execute({ action: 'edit', tabId: 7, address: 'A1:B2', value: 'x' }, exec()),
         /address must be a single Google Sheets cell/u,
       )
+      for (const action of ['copy', 'cut', 'paste']) {
+        await assert.rejects(
+          tool.execute({ action, tabId: 7, address: 'AAAA1' }, exec()),
+          /address must be an A1 cell/u,
+          action + ' rejects an invalid address',
+        )
+        await assert.rejects(
+          tool.execute({ action, tabId: 7, address: '' }, exec()),
+          /address must be an A1 cell/u,
+          action + ' rejects an empty address',
+        )
+      }
+      await assert.rejects(
+        tool.execute({ action: 'cancel', tabId: 7, address: 'A1' }, exec()),
+        /address does not apply to the cancel action/u,
+      )
       await assert.rejects(
         tool.execute({ action: 'edit', tabId: 7, address: 'B2', value: 'a\tb' }, exec()),
         /single line|control characters/u,
@@ -241,6 +261,16 @@ describe('Google Sheets tool wiring and documentation', () => {
     assert.match(backgroundSource, /async function dispatchGoogleSheets\(/u)
     assert.match(backgroundSource, /frameGoogleSheetsPayload/u)
     assert.match(backgroundSource, /GOOGLE_SHEETS_EDIT_DIALOG_GRACE_MS = 400/u)
+    assert.match(backgroundSource, /const GOOGLE_SHEETS_CLIPBOARD_ACTIONS = \['copy', 'cut', 'paste', 'cancel'\]/u)
+    assert.match(backgroundSource, /const GOOGLE_SHEETS_CLIPBOARD_SHORTCUTS = \{/u)
+    assert.match(backgroundSource, /async function dispatchGoogleSheetsClipboard\(/u)
+    assert.match(backgroundSource, /\['arm-clipboard'\]/u)
+    assert.match(backgroundSource, /\['read-clipboard-probe'\]/u)
+    assert.match(backgroundSource, /\['clear-clipboard-probe'\]/u)
+    assert.match(backgroundSource, /copy: \{ key: 'c', code: 'KeyC', virtualKey: 67, modifiers: 2 \}/u)
+    assert.match(backgroundSource, /cut: \{ key: 'x', code: 'KeyX', virtualKey: 88, modifiers: 2 \}/u)
+    assert.match(backgroundSource, /paste: \{ key: 'v', code: 'KeyV', virtualKey: 86, modifiers: 2 \}/u)
+    assert.match(backgroundSource, /The clipboard is empty\. Copy a Google Sheets range or write text to the clipboard before pasting\./u)
   })
 
   it('documents the dedicated Sheets tool, clipboard dependency, and limits', () => {
@@ -255,12 +285,18 @@ describe('Google Sheets tool wiring and documentation', () => {
     assert.match(definition, /large reads/u)
     assert.match(definition, /protected-range confirmation/u)
     assert.match(definition, /bridgeTimeoutMs: 120_000/u)
+    assert.match(definition, /copy.*cut.*paste.*cancel/su)
+    assert.match(definition, /Google internal formats/u)
+    assert.match(definition, /hasInternalFormats|native clipboard event formats/u)
     const row = skillSource.split(/\r?\n/u).find(line => line.startsWith('| `dsh_browser_google_sheets` |'))
     assert.ok(row, 'dsh_browser_google_sheets is documented in SKILL.md')
     assert.match(row, /Clipboard access/u)
+    assert.match(row, /copy.*cut.*paste.*cancel/su)
+    assert.match(row, /hasInternalFormats/u)
     assert.match(row, /10,000 cells/u)
     assert.match(row, /Spreadsheet Settings tab, Google Sheets section/u)
     assert.match(row, /protected-range confirmation/u)
     assert.match(readmeSource, /dsh_browser_google_sheets/u)
+    assert.match(readmeSource, /copy\/cut\/paste\/cancel through Google Sheets/u)
   })
 })

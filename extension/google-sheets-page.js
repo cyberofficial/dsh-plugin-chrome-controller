@@ -69,7 +69,8 @@ export async function frameGoogleSheetsPayload(action, arg) {
   }
 
   let state = readState()
-  if (!['state', 'locate-name-box', 'blur', 'arm-copy', 'read-copy', 'clear-copy', 'fetch-csv', 'probe'].includes(action)) {
+  if (!['state', 'locate-name-box', 'blur', 'arm-copy', 'read-copy', 'clear-copy',
+    'arm-clipboard', 'read-clipboard-probe', 'clear-clipboard-probe', 'fetch-csv', 'probe'].includes(action)) {
     return state
   }
   if (action === 'blur') {
@@ -122,6 +123,63 @@ export async function frameGoogleSheetsPayload(action, arg) {
       window.__dshGoogleSheetsCopyHandler = null
     }
     window.__dshGoogleSheetsCopyProbe = null
+    return { cleared: true }
+  }
+  if (action === 'arm-clipboard') {
+    if (window.__dshGoogleSheetsClipboardHandler) {
+      for (const type of ['copy', 'cut', 'paste']) {
+        window.removeEventListener(type, window.__dshGoogleSheetsClipboardHandler, false)
+      }
+      window.__dshGoogleSheetsClipboardHandler = null
+    }
+    window.__dshGoogleSheetsClipboardProbe = { events: [] }
+    window.__dshGoogleSheetsClipboardHandler = event => {
+      const clipboardData = event.clipboardData
+      let text = ''
+      try { text = clipboardData ? clipboardData.getData('text/plain') : '' } catch {}
+      let types = []
+      try {
+        types = Array.from(new Set([
+          ...(clipboardData?.types ? Array.from(clipboardData.types) : []),
+          ...(clipboardData?.items ? Array.from(clipboardData.items).map(item => item.type) : []),
+        ])).filter(type => typeof type === 'string' && type !== '').slice(0, 40)
+      } catch {}
+      const events = window.__dshGoogleSheetsClipboardProbe.events
+      events.push({
+        type: String(event.type || ''),
+        types,
+        textLength: typeof text === 'string' ? text.length : 0,
+        defaultPrevented: event.defaultPrevented === true,
+      })
+      if (events.length > 12) events.shift()
+    }
+    for (const type of ['copy', 'cut', 'paste']) {
+      window.addEventListener(type, window.__dshGoogleSheetsClipboardHandler, false)
+    }
+    return { armed: true }
+  }
+  if (action === 'read-clipboard-probe') {
+    const probe = window.__dshGoogleSheetsClipboardProbe
+    return {
+      armed: typeof window.__dshGoogleSheetsClipboardHandler === 'function',
+      events: Array.isArray(probe?.events)
+        ? probe.events.map(event => ({
+          type: typeof event.type === 'string' ? event.type : '',
+          types: Array.isArray(event.types) ? event.types.filter(type => typeof type === 'string').slice(0, 40) : [],
+          textLength: Number.isFinite(event.textLength) ? Math.max(0, Math.trunc(event.textLength)) : 0,
+          defaultPrevented: event.defaultPrevented === true,
+        }))
+        : [],
+    }
+  }
+  if (action === 'clear-clipboard-probe') {
+    if (window.__dshGoogleSheetsClipboardHandler) {
+      for (const type of ['copy', 'cut', 'paste']) {
+        window.removeEventListener(type, window.__dshGoogleSheetsClipboardHandler, false)
+      }
+      window.__dshGoogleSheetsClipboardHandler = null
+    }
+    window.__dshGoogleSheetsClipboardProbe = null
     return { cleared: true }
   }
   if (action === 'fetch-csv') {
