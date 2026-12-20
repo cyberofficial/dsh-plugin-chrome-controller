@@ -100,7 +100,34 @@ describe('key chord case hint', () => {
 
     assert.match(skillSource, /To copy anything, write `Ctrl\+c` \(lowercase c\), never `Ctrl\+C`/u)
     assert.match(skillSource, /an uppercase letter adds Shift, so `Ctrl\+C` is sent as Ctrl\+Shift\+C and does not copy/u)
-    assert.match(skillSource, /Press `dsh_browser_keypress` with `Ctrl\+c` \(lowercase c; `Ctrl\+C` adds Shift and is not copy\)/u)
-    assert.match(skillSource, /Press `dsh_browser_keypress` with `Ctrl\+v` \(lowercase v\)/u)
+    assert.match(skillSource, /press `dsh_browser_keypress` with `Ctrl\+c` \(lowercase c; `Ctrl\+C` adds Shift and is not copy\)/u)
+    assert.match(skillSource, /press `dsh_browser_keypress` with `Ctrl\+v` \(lowercase v\)/u)
+  })
+
+  it('documents that spreadsheet grids may need a real click before copy and paste chords', () => {
+    const keypressTool = /name: 'dsh_browser_keypress'[\s\S]*?remote: \(\) => \(\{ method: 'page\.keypress' \}\)[\s\S]*?\n    \},/u.exec(libSource)?.[0] ?? ''
+    assert.match(keypressTool, /In Excel Online and Google Sheets, some browsers require an actual click inside the spreadsheet grid before Ctrl\+c and Ctrl\+v are delivered; click the target cell in the grid first\./u)
+
+    const clipboardStart = libSource.indexOf('const BROWSER_CLIPBOARD_GUIDANCE = ')
+    assert.ok(clipboardStart >= 0, 'BROWSER_CLIPBOARD_GUIDANCE exists')
+    const clipboardGuidance = libSource.slice(clipboardStart, libSource.indexOf('\n', clipboardStart))
+    assert.match(clipboardGuidance, /In Excel Online and Google Sheets, some browsers require an actual click inside the spreadsheet grid before Ctrl\+c and Ctrl\+v are delivered; workbook calls and clipboard reads can leave focus outside the grid, so click the target cell first and confirm the clipboard before pasting\./u)
+
+    const browserStart = libSource.indexOf('const BROWSER_GUIDANCE = ')
+    assert.ok(browserStart >= 0, 'BROWSER_GUIDANCE exists')
+    const browserGuidance = libSource.slice(browserStart, libSource.indexOf('\n', browserStart))
+    assert.match(browserGuidance, /In spreadsheet grids such as Excel Online and Google Sheets, some browsers require an actual click inside the sheet before Ctrl\+c and Ctrl\+v work; click the target cell in the grid first\./u)
+
+    const sheetsStart = libSource.indexOf("name: 'dsh_browser_google_sheets',")
+    assert.ok(sheetsStart >= 0, 'google sheets tool is defined')
+    const sheetsTool = libSource.slice(sheetsStart, libSource.indexOf("name: 'dsh_browser_navigate',", sheetsStart))
+    assert.match(sheetsTool, /click inside the Google Sheets grid first: some browsers require an actual click in the spreadsheet before clipboard shortcuts work\./u)
+
+    assert.match(skillSource, /For Excel Online and Google Sheets, click the target cell in the grid before sending copy or paste chords: some browsers require an actual click inside the spreadsheet itself before `Ctrl\+c` and `Ctrl\+v` reach the sheet\./u)
+    assert.match(skillSource, /\*\*Grid focus for keyboard copy and paste:\*\* Some browsers only deliver the copy and paste shortcuts to Excel Online or Google Sheets after an actual click inside the spreadsheet grid\./u)
+    assert.match(skillSource, /In Excel Online and Google Sheets, some browsers require an actual click inside the spreadsheet grid before `Ctrl\+c` and `Ctrl\+v` are delivered\./u)
+    assert.match(skillSource, /Click the target cell in the grid to give the sheet keyboard focus \(some browsers require an actual click inside the spreadsheet for clipboard shortcuts\), then press `dsh_browser_keypress` with `Ctrl\+c`/u)
+    assert.match(skillSource, /Click the destination cell in the grid to ensure the sheet has keyboard focus, then press `dsh_browser_keypress` with `Ctrl\+v`/u)
+    assert.match(skillSource, /When sending sheet copy or paste chords with `dsh_browser_keypress` instead of the dedicated range reads, click inside the Google Sheets grid first: some browsers require an actual click in the spreadsheet before `Ctrl\+c` and `Ctrl\+v` work\./u)
   })
 })
