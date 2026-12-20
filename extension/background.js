@@ -130,6 +130,29 @@ const EXCEL_BLUR_RECOVERY_DELAY_MS = 150
 // Settle pause after bringing a background workbook tab and its window forward;
 // Excel can drop early input while the newly active tab is becoming visible.
 const WORKBOOK_TAB_ACTIVATION_SETTLE_MS = 1_500
+// Excel Online clipboard commands. Trusted Ctrl+C/Ctrl+X/Ctrl+V keyboard events
+// run the same CopyPasteCommandHandler commands as the grid context menu.
+// Copy/cut write TSV, HTML, and Excel's custom clipboard formats; paste applies
+// whatever is on the clipboard. Cancellation presses Escape.
+const WORKBOOK_CLIPBOARD_ACTIONS = ['copy', 'cut', 'paste', 'cancel']
+const WORKBOOK_CLIPBOARD_SHORTCUTS = {
+  copy: { key: 'c', code: 'KeyC', virtualKey: 67, modifiers: 2 },
+  cut: { key: 'x', code: 'KeyX', virtualKey: 88, modifiers: 2 },
+  paste: { key: 'v', code: 'KeyV', virtualKey: 86, modifiers: 2 },
+}
+// Copy/cut can write synchronously and then replace the clipboard with the rich
+// Excel formats when the server copy finishes. Poll for a clipboard item, then
+// allow a short grace period for the async write. Paste waits for the server
+// apply and checks again for error dialogs before returning.
+const WORKBOOK_CLIPBOARD_COPY_CONFIRM_TIMEOUT_MS = 2_500
+const WORKBOOK_CLIPBOARD_COPY_FALLBACK_WAIT_MS = 800
+const WORKBOOK_CLIPBOARD_COPY_ASYNC_GRACE_MS = 250
+const WORKBOOK_CLIPBOARD_PASTE_SETTLE_MS = 1_800
+const WORKBOOK_CLIPBOARD_PASTE_EXTRA_WAIT_MS = 3_000
+const WORKBOOK_CLIPBOARD_POLL_MS = 120
+// A previous operation can briefly leave Excel's edit controls active; wait
+// this long for the transient guard to clear before failing the command.
+const WORKBOOK_CLIPBOARD_EDIT_GRACE_MS = 1_200
 // Google Sheets tool timing. Its UI is slower than the native Excel frame for
 // some transitions, and range reads wait for the copy event and clipboard store.
 const GOOGLE_SHEETS_SELECT_POLL_MS = 80
@@ -3211,6 +3234,9 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
         return settleWorkbookNavigation(tabId, frameId, expectedSheetName, parsedAddress, signal)
       })
     }
+    case 'page.workbookClipboard': {
+      return await dispatchWorkbookClipboard(params, signal, policy)
+    }
     case 'page.workbookEdit': {
       const tabId = requireTabId(params.tabId)
       const requestedFrameId = params.frameId === undefined ? undefined : requireFrameId(params.frameId)
@@ -5130,6 +5156,323 @@ function sameExcelSheetName(left, right) {
     && left.toLowerCase() === right.toLowerCase()
 }
 
+
+/**
+ * Wait for a transient Excel edit guard to clear, then require a clean
+ * non-editing state. Persisted edit controls mean the user is mid-edit.
+ */
+async function waitForWorkbookClipboardReady(tabId, frameId, expectedSheetName, signal) {
+  let state = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['inspect'], 'MAIN')
+  if (!isRecord(state) || state.recognized !== true) throw new Error('The Excel workbook frame is unavailable')
+  if (!sameExcelSheetName(state.activeSheetName, expectedSheetName)) {
+    throw new Error('The active sheet changed before the clipboard command could start')
+  }
+  const deadline = Date.now() + WORKBOOK_CLIPBOARD_EDIT_GRACE_MS
+  while (state.editing === true && Date.now() < deadline) {
+    signal?.throwIfAborted()
+    await delay(EXCEL_NAVIGATION_POLL_MS, signal ?? new AbortController().signal)
+    state = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['inspect'], 'MAIN')
+    if (!isRecord(state) || state.recognized !== true) throw new Error('The Excel workbook frame is unavailable')
+    if (!sameExcelSheetName(state.activeSheetName, expectedSheetName)) {
+      throw new Error('The active sheet changed before the clipboard command could start')
+    }
+  }
+  if (state.editing === true) throw workbookNavigationEditError(state)
+  return state
+}
+
+/**
+ * Move keyboard focus to Excel's idle grid sink without changing the selected
+ * range. Clipboard shortcuts only reach the grid's command handler when the
+ * grid has focus; a retained Name Box would swallow them.
+ */
+async function focusWorkbookClipboardGrid(tabId, frameId, expectedSheetName) {
+  const focused = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['focus-grid'], 'MAIN')
+  if (!isRecord(focused) || typeof focused.error === 'string') {
+    throw new Error(PAGE_ERROR_PREFIX + String(focused?.error ?? 'The Excel grid keyboard focus could not be restored'))
+  }
+  if (!sameExcelSheetName(focused.activeSheetName, expectedSheetName)) {
+    throw new Error('The active sheet changed before the clipboard command could run')
+  }
+  if (focused.editing === true) throw workbookNavigationEditError(focused)
+  if (focused.activeElementId !== EXCEL_GRID_KEYBOARD_ID) {
+    throw new Error('The Excel grid did not take keyboard focus')
+  }
+  return focused
+}
+
+/** Send one trusted Excel clipboard shortcut through CDP. */
+async function sendWorkbookClipboardShortcut(tabId, action, signal) {
+  const key = WORKBOOK_CLIPBOARD_SHORTCUTS[action]
+  if (key === undefined) throw new Error('Unsupported workbook clipboard action: ' + String(action))
+  await withDebugger(tabId, async target => {
+    signal?.throwIfAborted()
+    await delay(60, signal ?? new AbortController().signal)
+    await pressKey(target, key)
+  })
+}
+
+/**
+ * Read only clipboard format names, text length, and Excel-format presence from
+ * the page. Content stays in the page; page-level clipboard failures become an
+ * unavailable summary instead of leaking a page error string.
+ */
+async function inspectWorkbookClipboardSummary(tabId, frameId) {
+  const unavailable = { available: false, formats: [], textLength: 0, hasText: false, hasExcelFormats: false }
+  try {
+    const payload = await runInFrame(tabId, frameId, frameWorkbookClipboardPayload, ['clipboard-summary'], 'MAIN')
+    if (!isRecord(payload) || payload.available !== true || !Array.isArray(payload.formats)) return unavailable
+    return {
+      available: true,
+      formats: payload.formats.filter(type => typeof type === 'string').slice(0, 32).map(type => type.slice(0, 80)),
+      textLength: Number.isFinite(payload.textLength) ? Math.max(0, Math.trunc(payload.textLength)) : 0,
+      hasText: payload.hasText === true,
+      hasExcelFormats: payload.hasExcelFormats === true,
+    }
+  } catch {
+    return unavailable
+  }
+}
+
+/** Return page-authored dialog text, capped; callers must fence it in errors. */
+async function inspectWorkbookClipboardDialogs(tabId, frameId) {
+  try {
+    const payload = await runInFrame(tabId, frameId, frameWorkbookClipboardPayload, ['dialogs'], 'MAIN')
+    if (!isRecord(payload) || !Array.isArray(payload.dialogs)) return []
+    return payload.dialogs.filter(text => typeof text === 'string' && text.trim() !== '').slice(0, 4)
+  } catch {
+    return []
+  }
+}
+
+function workbookClipboardDialogError(dialogs) {
+  return new Error(PAGE_ERROR_PREFIX + 'Excel is showing a dialog: ' + dialogs.join(' | ').slice(0, 400))
+}
+
+function workbookClipboardSummaryResult(summary) {
+  return {
+    formats: summary.formats,
+    textLength: summary.textLength,
+    hasText: summary.hasText,
+    hasExcelFormats: summary.hasExcelFormats,
+  }
+}
+
+/**
+ * After Ctrl+C/Ctrl+X, poll until the clipboard contains something (Excel
+ * formats on the normal async path, or text on a fallback path). When the
+ * clipboard cannot be inspected, wait a shorter fixed period and report
+ * verification as unavailable rather than failing a dispatched command.
+ */
+async function confirmWorkbookClipboardWrite(tabId, frameId, signal) {
+  const deadline = Date.now() + WORKBOOK_CLIPBOARD_COPY_CONFIRM_TIMEOUT_MS
+  let lastSummary = { available: false, formats: [], textLength: 0, hasText: false, hasExcelFormats: false }
+  while (Date.now() < deadline) {
+    signal?.throwIfAborted()
+    const dialogs = await inspectWorkbookClipboardDialogs(tabId, frameId)
+    if (dialogs.length > 0) throw workbookClipboardDialogError(dialogs)
+    const summary = await inspectWorkbookClipboardSummary(tabId, frameId)
+    lastSummary = summary
+    if (summary.available === true) {
+      if (summary.formats.length > 0 || summary.textLength > 0) {
+        // The sync phase is on the clipboard; give the async rich-content write
+        // a brief grace period before returning to the caller.
+        await delay(WORKBOOK_CLIPBOARD_COPY_ASYNC_GRACE_MS, signal ?? new AbortController().signal)
+        return { summary, verified: true }
+      }
+    } else {
+      await delay(WORKBOOK_CLIPBOARD_COPY_FALLBACK_WAIT_MS, signal ?? new AbortController().signal)
+      return { summary, verified: null }
+    }
+    await delay(WORKBOOK_CLIPBOARD_POLL_MS, signal ?? new AbortController().signal)
+  }
+  const lateDialogs = await inspectWorkbookClipboardDialogs(tabId, frameId)
+  if (lateDialogs.length > 0) throw workbookClipboardDialogError(lateDialogs)
+  return { summary: lastSummary, verified: lastSummary.available === true ? false : null }
+}
+
+/**
+ * Wait for a paste to apply and settle. Returns the observed post-paste state.
+ * Error dialogs abort immediately; an edit guard that persists past the extra
+ * wait is reported rather than claiming a clean paste.
+ */
+async function waitForWorkbookClipboardPaste(tabId, frameId, expectedSheetName, signal) {
+  const minimumDeadline = Date.now() + WORKBOOK_CLIPBOARD_PASTE_SETTLE_MS
+  const finalDeadline = minimumDeadline + WORKBOOK_CLIPBOARD_PASTE_EXTRA_WAIT_MS
+  let lastState = null
+  while (Date.now() <= finalDeadline) {
+    signal?.throwIfAborted()
+    const dialogs = await inspectWorkbookClipboardDialogs(tabId, frameId)
+    if (dialogs.length > 0) throw workbookClipboardDialogError(dialogs)
+    let state = null
+    try {
+      state = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['inspect'], 'MAIN')
+    } catch {
+      state = null
+    }
+    if (isRecord(state) && state.recognized === true) {
+      if (!sameExcelSheetName(state.activeSheetName, expectedSheetName)) {
+        throw new Error('The active sheet changed during paste')
+      }
+      lastState = state
+      if (Date.now() >= minimumDeadline && state.editing !== true) {
+        await delay(160, signal ?? new AbortController().signal)
+        const lateDialogs = await inspectWorkbookClipboardDialogs(tabId, frameId)
+        if (lateDialogs.length > 0) throw workbookClipboardDialogError(lateDialogs)
+        return state
+      }
+    }
+    await delay(WORKBOOK_CLIPBOARD_POLL_MS, signal ?? new AbortController().signal)
+  }
+  if (lastState?.editing === true) throw workbookNavigationEditError(lastState)
+  if (lastState === null) throw new Error('The workbook state could not be read after pasting')
+  return lastState
+}
+
+/**
+ * Excel Online clipboard tool. Copy/cut/paste are triggered through trusted
+ * Ctrl+C/Ctrl+X/Ctrl+V key events after selecting the target through the name
+ * box and focusing Excel's grid keyboard sink. The commands are the same
+ * CopyPasteCommandHandler commands used by the grid context menu.
+ */
+async function dispatchWorkbookClipboard(params, signal, policy) {
+  const tabId = requireTabId(params.tabId)
+  const requestedFrameId = params.frameId === undefined ? undefined : requireFrameId(params.frameId)
+  const action = params.action
+  if (typeof action !== 'string' || !WORKBOOK_CLIPBOARD_ACTIONS.includes(action)) {
+    throw new Error('action must be one of ' + WORKBOOK_CLIPBOARD_ACTIONS.join(', '))
+  }
+  const requestedAddress = params.address === undefined ? null : requireExcelA1Address(params.address)
+  if (params.sheetName !== undefined
+    && (typeof params.sheetName !== 'string' || params.sheetName.length < 1 || params.sheetName.length > 31)) {
+    throw new Error('sheetName must be a non-empty Excel sheet name of at most 31 characters')
+  }
+  if (action !== 'cancel' && !(await clipboardAccessAllowed())) {
+    throw new Error('Clipboard access is disabled. Enable Clipboard access in the extension Settings page to use Excel workbook clipboard commands.')
+  }
+  signal?.throwIfAborted()
+  const workbook = await resolveWorkbookFrame(tabId, requestedFrameId)
+  if (workbook.state.provider !== 'excel-online') {
+    throw new Error('Workbook clipboard commands are currently available only for Excel Online')
+  }
+  const frameId = workbook.frameId
+  let expectedSheetName = workbook.state.activeSheetName
+  if (typeof expectedSheetName !== 'string' || expectedSheetName === '') {
+    throw new Error('The active Excel sheet name is unavailable')
+  }
+  if (params.sheetName !== undefined) {
+    if (!sameExcelSheetName(params.sheetName, expectedSheetName)) {
+      throw new Error('The requested sheet does not match the active Excel sheet; sheet switching is not supported')
+    }
+    expectedSheetName = params.sheetName
+  }
+  let state = await waitForWorkbookClipboardReady(tabId, frameId, expectedSheetName, signal)
+
+  if (action === 'cancel') {
+    await focusWorkbookClipboardGrid(tabId, frameId, expectedSheetName)
+    const dialogs = await inspectWorkbookClipboardDialogs(tabId, frameId)
+    if (dialogs.length > 0) throw workbookClipboardDialogError(dialogs)
+    await withDebugger(tabId, async target => {
+      signal?.throwIfAborted()
+      await pressKey(target, KEYS.Escape)
+    })
+    await delay(350, signal ?? new AbortController().signal)
+    let after = null
+    try {
+      after = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['inspect'], 'MAIN')
+    } catch {
+      after = null
+    }
+    if (!isRecord(after) || after.recognized !== true) after = state
+    return {
+      tabId,
+      frameId,
+      provider: 'excel-online',
+      action: 'cancel',
+      sheetName: expectedSheetName,
+      confirmed: true,
+      cancelled: true,
+      address: normalizeExcelAddress(after.address) || null,
+      selection: {
+        sheetName: after.activeSheetName ?? expectedSheetName,
+        address: after.address ?? null,
+      },
+    }
+  }
+
+  let clipboardSummary = null
+  if (action === 'paste') {
+    clipboardSummary = await inspectWorkbookClipboardSummary(tabId, frameId)
+    if (clipboardSummary.available === true && clipboardSummary.formats.length === 0 && clipboardSummary.textLength === 0) {
+      throw new Error('The clipboard is empty. Copy an Excel range or write text to the clipboard before pasting.')
+    }
+  }
+
+  let selection
+  let targetAddress
+  if (requestedAddress !== null) {
+    const navigation = await selectWorkbookCellWithRetry(
+      tabId, frameId, requestedAddress.normalized, expectedSheetName, signal, policy)
+    if (!isRecord(navigation) || navigation.confirmed !== true) {
+      throw new Error(PAGE_ERROR_PREFIX + 'Workbook clipboard could not select ' + requestedAddress.normalized + ': '
+        + String(navigation?.reason ?? 'the selection was not confirmed'))
+    }
+    selection = navigation.selection
+    targetAddress = requestedAddress.normalized
+  } else {
+    if (typeof state.address !== 'string' || state.address === '') {
+      throw new Error('The current workbook selection is unavailable in the name box')
+    }
+    selection = { sheetName: expectedSheetName, address: state.address }
+    targetAddress = normalizeExcelAddress(state.address) || state.address
+  }
+
+  await focusWorkbookClipboardGrid(tabId, frameId, expectedSheetName)
+  const preDialogs = await inspectWorkbookClipboardDialogs(tabId, frameId)
+  if (preDialogs.length > 0) throw workbookClipboardDialogError(preDialogs)
+
+  if (action === 'paste') {
+    await sendWorkbookClipboardShortcut(tabId, 'paste', signal)
+    const after = await waitForWorkbookClipboardPaste(tabId, frameId, expectedSheetName, signal)
+    const result = {
+      tabId,
+      frameId,
+      provider: 'excel-online',
+      action,
+      sheetName: expectedSheetName,
+      address: targetAddress,
+      confirmed: true,
+      selection: {
+        sheetName: after.activeSheetName ?? expectedSheetName,
+        address: after.address ?? null,
+      },
+    }
+    if (clipboardSummary?.available === true) result.clipboard = workbookClipboardSummaryResult(clipboardSummary)
+    else result.clipboardVerification = 'unavailable'
+    return result
+  }
+
+  await sendWorkbookClipboardShortcut(tabId, action, signal)
+  const confirmation = await confirmWorkbookClipboardWrite(tabId, frameId, signal)
+  if (confirmation.verified === false) {
+    throw new Error('Excel did not write the selection to the clipboard. Check the selection and grid focus, then retry.')
+  }
+  const result = {
+    tabId,
+    frameId,
+    provider: 'excel-online',
+    action,
+    sheetName: expectedSheetName,
+    address: targetAddress,
+    confirmed: true,
+    selection,
+    clipboardVerified: confirmation.verified,
+  }
+  if (confirmation.summary.available === true) result.clipboard = workbookClipboardSummaryResult(confirmation.summary)
+  else result.clipboardVerification = 'unavailable'
+  if (action === 'cut') result.pending = true
+  return result
+}
 
 // ---------------------------------------------------------------------------
 // Experimental Google Sheets tool (page.googleSheets). Kept separate from the
@@ -9796,6 +10139,72 @@ const ELEMENT_WATCH_MAX_VALUE_CHARS = 500
 // the 5000/500 limits as literals because module constants are not serialized into the frame.
 
 /** Read workbook identity and the name-box state, or focus that box after preflight. */
+/**
+ * Inspect the Excel clipboard and dialog state from the editor frame. Only
+ * format names and text lengths leave the page; clipboard content is never
+ * returned by this payload.
+ */
+async function frameWorkbookClipboardPayload(action) {
+  const isVisible = element => {
+    if (element === null || element === undefined || element.isConnected === false || element.getClientRects().length === 0) return false
+    const style = getComputedStyle(element)
+    return style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) !== 0
+  }
+  if (action === 'clipboard-summary') {
+    if (typeof navigator === 'undefined' || navigator.clipboard === undefined || typeof navigator.clipboard.read !== 'function') {
+      return { available: false, error: 'the Async Clipboard API is unavailable in this frame' }
+    }
+    try {
+      const items = await navigator.clipboard.read({ unsanitized: ['text/html'] })
+      const formats = new Set()
+      let textLength = 0
+      let hasText = false
+      for (const item of items) {
+        let types = []
+        try { types = Array.from(item.types ?? []) } catch {}
+        for (const type of types) {
+          if (typeof type !== 'string' || type === '') continue
+          formats.add(type)
+          if (type === 'text/plain') {
+            try {
+              const blob = await item.getType(type)
+              const text = await blob.text()
+              hasText = true
+              textLength += text.length
+            } catch {}
+          }
+        }
+      }
+      const formatList = [...formats].sort()
+      return {
+        available: true,
+        formats: formatList,
+        textLength,
+        hasText,
+        hasExcelFormats: formatList.some(type => type.includes('shadow-workbook') || type.includes('copy-context')
+          || type === 'copyId' || type.startsWith('metadata/')),
+      }
+    } catch (error) {
+      return { available: false, error: String(error?.name || 'clipboard-read-failed') }
+    }
+  }
+  if (action === 'dialogs') {
+    const selectors = ['[role="alertdialog"]', '.modal-dialog', '.ewa-dialog', '.ms-Dialog', '.fui-DialogSurface']
+    const seen = new Set()
+    const dialogs = []
+    for (const selector of selectors) {
+      for (const element of document.querySelectorAll(selector)) {
+        if (seen.has(element) || !isVisible(element)) continue
+        seen.add(element)
+        const text = String(element.textContent ?? '').trim().replace(/\s+/gu, ' ').slice(0, 300)
+        if (text !== '') dialogs.push(text)
+      }
+    }
+    return { dialogs: dialogs.slice(0, 4) }
+  }
+  return { error: 'Unknown workbook clipboard inspection action' }
+}
+
 function frameWorkbookNavigationPayload(action, expectedSheetName, expectedAddress) {
   const googleSheets = window === window.top && location.origin === 'https://docs.google.com'
     && /^\/spreadsheets\/(?:u\/\d+\/)?d\/[A-Za-z0-9_-]+\/edit\/?$/u.test(location.pathname)
