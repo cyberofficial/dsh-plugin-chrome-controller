@@ -20,6 +20,19 @@ import {
 } from './evaluation-sanitize.js'
 import { PAGE_ERROR_PREFIX } from './page-content.js'
 import { frameGoogleSheetsPayload } from './google-sheets-page.js'
+import { frameGoogleSheetsResizePayload, frameWorkbookResizePayload } from './workbook-resize-page.js'
+import {
+  excelResizeCursorName,
+  googleResizeOverlayMatch,
+  resizeSelectionIssue,
+  verifyResizeBoundary,
+  workbookResizeDragSteps,
+  workbookResizeEndPoint,
+  workbookResizeParamProblem,
+  workbookResizePointInViewport,
+  workbookResizeScanPlan,
+  workbookResizeScanPoint,
+} from './workbook-resize.js'
 import {
   GOOGLE_SHEETS_MAX_EDIT_VALUE_CHARS,
   extractAreaCellsFromTsv,
@@ -175,6 +188,16 @@ const GOOGLE_SHEETS_CLIPBOARD_EVENT_TIMEOUT_MS = 2_500
 const GOOGLE_SHEETS_CLIPBOARD_POLL_MS = 60
 const GOOGLE_SHEETS_CLIPBOARD_WRITE_SETTLE_MS = 300
 const GOOGLE_SHEETS_CLIPBOARD_PASTE_SETTLE_MS = 1_400
+// Spreadsheet boundary resizing. Hover/cursor discovery uses trusted CDP mouse
+// moves and reads the page after each move; the drag always releases the button
+// in a finally block so a failed verification never leaves a drag active.
+const WORKBOOK_RESIZE_HOVER_DELAY_MS = 25
+const WORKBOOK_RESIZE_PRESS_DELAY_MS = 30
+const WORKBOOK_RESIZE_STEP_DELAY_MS = 22
+const WORKBOOK_RESIZE_RELEASE_SETTLE_MS = 180
+const WORKBOOK_RESIZE_ACTIVITY_TIMEOUT_MS = 2_000
+const WORKBOOK_RESIZE_ACTIVITY_POLL_MS = 60
+const WORKBOOK_RESIZE_VERIFY_RETRY_DELAY_MS = 400
 // Idle keyboard sink inside the Excel Online grid; the area scan uses it to
 // confirm Tab keys land on the grid instead of a retained Name Box.
 const EXCEL_GRID_KEYBOARD_ID = 'gridKeyboardContentEditable_textElement'
@@ -3533,6 +3556,9 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
       if (typeof payload.error === 'string') throw new Error(PAGE_ERROR_PREFIX + payload.error)
       return { tabId, frameId, action, ...(watchId === undefined ? {} : { watchId }), ...payload }
     }
+    case 'page.workbookResize': {
+      return await dispatchWorkbookResize(params, signal)
+    }
     case 'page.workbookProbe': {
       const tabId = requireTabId(params.tabId)
       const frameId = requireFrameId(params.frameId)
@@ -6099,6 +6125,432 @@ async function dispatchGoogleSheets(params, signal) {
     return await dispatchGoogleSheetsRead(action, tabId, params, expectedSheet, signal)
   }
   throw new Error('Unsupported Google Sheets action')
+}
+
+function workbookResizeProviderLabel(provider) {
+  return provider === 'google-sheets' ? 'Google Sheets' : 'Excel Online'
+}
+
+function workbookResizeMissingBoundaryError(provider, axis, index) {
+  return new Error('Could not find the ' + axis + ' ' + String(index) + ' boundary in the visible '
+    + workbookResizeProviderLabel(provider) + ' header area. Only boundaries visible from the top-left with no scroll, frozen panes, hidden headers, or right-to-left layout are supported.')
+}
+
+async function sendWorkbookResizeMouseMove(target, point, pressed) {
+  await debuggerCommand(target, 'Input.dispatchMouseEvent', {
+    type: 'mouseMoved', x: point.x, y: point.y,
+    button: pressed === true ? 'left' : 'none', buttons: pressed === true ? 1 : 0, modifiers: 0,
+  })
+}
+
+async function sendWorkbookResizeMousePress(target, point, clickCount) {
+  await debuggerCommand(target, 'Input.dispatchMouseEvent', {
+    type: 'mousePressed', x: point.x, y: point.y, button: 'left', buttons: 1,
+    clickCount: clickCount ?? 1, modifiers: 0,
+  })
+}
+
+async function sendWorkbookResizeMouseRelease(target, point, clickCount) {
+  await debuggerCommand(target, 'Input.dispatchMouseEvent', {
+    type: 'mouseReleased', x: point.x, y: point.y, button: 'left', buttons: 0,
+    clickCount: clickCount ?? 1, modifiers: 0,
+  })
+}
+
+async function dragWorkbookResizeBoundary(target, start, end, deltaPx, signal) {
+  const steps = workbookResizeDragSteps(deltaPx)
+  const wait = ms => delay(ms, signal ?? new AbortController().signal)
+  let pressed = false
+  let current = start
+  try {
+    await sendWorkbookResizeMouseMove(target, start, false)
+    await wait(WORKBOOK_RESIZE_PRESS_DELAY_MS)
+    await sendWorkbookResizeMousePress(target, start, 1)
+    pressed = true
+    await wait(WORKBOOK_RESIZE_PRESS_DELAY_MS)
+    for (let step = 1; step <= steps; step++) {
+      signal?.throwIfAborted()
+      const progress = step / steps
+      current = {
+        x: start.x + (end.x - start.x) * progress,
+        y: start.y + (end.y - start.y) * progress,
+      }
+      await sendWorkbookResizeMouseMove(target, current, true)
+      await wait(WORKBOOK_RESIZE_STEP_DELAY_MS)
+    }
+    await sendWorkbookResizeMouseRelease(target, end, 1)
+    pressed = false
+  } finally {
+    if (pressed) await sendWorkbookResizeMouseRelease(target, current, 1).catch(() => {})
+  }
+}
+
+async function doubleClickWorkbookResizeBoundary(target, point, signal) {
+  const wait = ms => delay(ms, signal ?? new AbortController().signal)
+  let pressed = false
+  try {
+    await sendWorkbookResizeMouseMove(target, point, false)
+    await wait(WORKBOOK_RESIZE_PRESS_DELAY_MS)
+    await sendWorkbookResizeMousePress(target, point, 1)
+    pressed = true
+    await wait(24)
+    await sendWorkbookResizeMouseRelease(target, point, 1)
+    pressed = false
+    await wait(80)
+    await sendWorkbookResizeMousePress(target, point, 2)
+    pressed = true
+    await wait(24)
+    await sendWorkbookResizeMouseRelease(target, point, 2)
+    pressed = false
+  } finally {
+    if (pressed) await sendWorkbookResizeMouseRelease(target, point, 1).catch(() => {})
+  }
+}
+
+async function readWorkbookResizeActivity(tabId, frameId, provider) {
+  const payload = provider === 'google-sheets'
+    ? await runInFrame(tabId, 0, frameGoogleSheetsResizePayload, ['activity'], 'MAIN')
+    : await runInFrame(tabId, frameId, frameWorkbookResizePayload, ['activity'], 'MAIN')
+  return isRecord(payload) && payload.active === true
+}
+
+async function waitForWorkbookResizeIdle(tabId, frameId, provider, signal) {
+  const deadline = Date.now() + WORKBOOK_RESIZE_ACTIVITY_TIMEOUT_MS
+  while (Date.now() < deadline) {
+    signal?.throwIfAborted()
+    if (!(await readWorkbookResizeActivity(tabId, frameId, provider))) return true
+    await delay(WORKBOOK_RESIZE_ACTIVITY_POLL_MS, signal ?? new AbortController().signal)
+  }
+  return false
+}
+
+async function readGoogleSheetsResizeLayout(tabId) {
+  const layout = await runInFrame(tabId, 0, frameGoogleSheetsResizePayload, ['context'], 'MAIN')
+  if (!isRecord(layout) || layout.recognized !== true) {
+    throw new Error('The Google Sheets header area is unavailable for resizing')
+  }
+  if (layout.direction === 'rtl') {
+    throw new Error('Google Sheets column and row resizing is not supported in right-to-left layouts')
+  }
+  return layout
+}
+
+async function readExcelResizeLayout(tabId, frameId) {
+  const layout = await runInFrame(tabId, frameId, frameWorkbookResizePayload, ['context'], 'MAIN')
+  if (!isRecord(layout) || layout.recognized !== true) {
+    throw new Error('The Excel Online header area is unavailable for resizing')
+  }
+  if (layout.direction === 'rtl') {
+    throw new Error('Excel Online column and row resizing is not supported in right-to-left layouts')
+  }
+  return layout
+}
+
+async function findGoogleSheetsResizeBoundary(tabId, target, axis, index, signal) {
+  const layout = await readGoogleSheetsResizeLayout(tabId)
+  const plan = workbookResizeScanPlan('google-sheets', axis, layout)
+  if (plan === null) throw new Error('Could not locate the Google Sheets column and row header bands')
+  const orientation = axis === 'column' ? 'vertical' : 'horizontal'
+  let groupCount = 0
+  let inGroup = false
+  for (let position = plan.from; position <= plan.to; position += plan.step) {
+    signal?.throwIfAborted()
+    const point = workbookResizeScanPoint(plan, position)
+    await sendWorkbookResizeMouseMove(target, point, false)
+    await delay(WORKBOOK_RESIZE_HOVER_DELAY_MS, signal ?? new AbortController().signal)
+    const overlay = await runInFrame(tabId, 0, frameGoogleSheetsResizePayload, ['overlay', orientation], 'MAIN')
+    const match = googleResizeOverlayMatch(overlay, axis, point)
+    if (match !== null) {
+      if (!inGroup) {
+        groupCount += 1
+        inGroup = true
+        if (groupCount === index) return { positionPx: match.positionPx, startPoint: match.startPoint, layout }
+      }
+    } else {
+      inGroup = false
+    }
+  }
+  return null
+}
+
+async function findWorkbookResizeFrameOffset(tabId, frameId) {
+  if (frameId === 0) return { x: 0, y: 0 }
+  let offset = { x: 0, y: 0 }
+  try {
+    const frames = await chrome.webNavigation.getAllFrames({ tabId })
+    if (!Array.isArray(frames)) return offset
+    const byId = new Map(frames.map(frame => [frame.frameId, frame]))
+    const visited = new Set()
+    let current = byId.get(frameId)
+    while (current !== undefined && current.frameId !== 0 && !visited.has(current.frameId)) {
+      visited.add(current.frameId)
+      const parentId = current.parentFrameId
+      if (!Number.isSafeInteger(parentId)) break
+      const iframeRect = await runInFrame(tabId, parentId, function () {
+        const visible = Array.from(document.querySelectorAll('iframe')).map(element => {
+          const bounds = element.getBoundingClientRect()
+          const style = getComputedStyle(element)
+          return {
+            x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height,
+            visible: bounds.width > 100 && bounds.height > 100
+              && style.display !== 'none' && style.visibility !== 'hidden',
+          }
+        }).filter(item => item.visible)
+        visible.sort((left, right) => (right.width * right.height) - (left.width * left.height))
+        return visible[0] ?? null
+      }, [], 'ISOLATED')
+      if (!isRecord(iframeRect) || !Number.isFinite(iframeRect.x) || !Number.isFinite(iframeRect.y)) break
+      offset = { x: offset.x + iframeRect.x, y: offset.y + iframeRect.y }
+      current = byId.get(parentId)
+    }
+  } catch {
+    return offset
+  }
+  return offset
+}
+
+async function probeExcelResizeCursor(tabId, frameId, target, offset, localPoint, signal) {
+  await sendWorkbookResizeMouseMove(target, { x: localPoint.x + offset.x, y: localPoint.y + offset.y }, false)
+  await delay(WORKBOOK_RESIZE_HOVER_DELAY_MS, signal ?? new AbortController().signal)
+  const probe = await runInFrame(tabId, frameId, frameWorkbookResizePayload,
+    ['cursor', { x: localPoint.x, y: localPoint.y }], 'MAIN')
+  if (!isRecord(probe) || probe.recognized !== true) return null
+  return typeof probe.cursor === 'string' ? probe.cursor : null
+}
+
+async function refineExcelResizeCursorZone(tabId, frameId, target, offset, plan, hitPoint, expectedCursor, signal) {
+  const hitPosition = plan.stepAxis === 'x' ? hitPoint.x : hitPoint.y
+  let minimum = hitPosition
+  let maximum = hitPosition
+  for (let delta = 1; delta <= 16; delta++) {
+    const position = hitPosition - delta
+    if (position < 0) break
+    const point = workbookResizeScanPoint(plan, position)
+    const cursor = await probeExcelResizeCursor(tabId, frameId, target, offset, point, signal)
+    if (cursor !== expectedCursor) break
+    minimum = position
+  }
+  for (let delta = 1; delta <= 16; delta++) {
+    const point = workbookResizeScanPoint(plan, hitPosition + delta)
+    const cursor = await probeExcelResizeCursor(tabId, frameId, target, offset, point, signal)
+    if (cursor !== expectedCursor) break
+    maximum = hitPosition + delta
+  }
+  const center = (minimum + maximum) / 2
+  return { positionPx: center, startPoint: workbookResizeScanPoint(plan, center) }
+}
+
+async function findExcelResizeBoundary(tabId, frameId, target, axis, index, offset, signal) {
+  const layout = await readExcelResizeLayout(tabId, frameId)
+  const plan = workbookResizeScanPlan('excel-online', axis, layout)
+  if (plan === null) throw new Error('Could not locate the Excel Online column and row header bands')
+  const expectedCursor = excelResizeCursorName(axis)
+  let groupCount = 0
+  let inGroup = false
+  for (let position = plan.from; position <= plan.to; position += plan.step) {
+    signal?.throwIfAborted()
+    const point = workbookResizeScanPoint(plan, position)
+    const cursor = await probeExcelResizeCursor(tabId, frameId, target, offset, point, signal)
+    if (cursor === expectedCursor) {
+      if (!inGroup) {
+        groupCount += 1
+        inGroup = true
+        if (groupCount === index) {
+          const zone = await refineExcelResizeCursorZone(tabId, frameId, target, offset, plan, point, expectedCursor, signal)
+          return { positionPx: zone.positionPx, startPoint: zone.startPoint, layout }
+        }
+      }
+    } else {
+      inGroup = false
+    }
+  }
+  return null
+}
+
+async function settleAndVerifyWorkbookResize(options) {
+  const {
+    tabId, frameId, provider, action, axis, index, deltaPx, expectedSheetName, selectionAddress,
+    before, readAfter, validateAfter, signal,
+  } = options
+  const idle = await waitForWorkbookResizeIdle(tabId, frameId, provider, signal)
+  if (!idle) {
+    throw new Error('The spreadsheet did not finish the resize gesture; the resize overlay is still active. Check the sheet before retrying.')
+  }
+  await delay(WORKBOOK_RESIZE_RELEASE_SETTLE_MS, signal ?? new AbortController().signal)
+  await validateAfter()
+  let after = await readAfter()
+  let verification = verifyResizeBoundary({
+    action, beforePx: before.positionPx, afterPx: after?.positionPx ?? null, deltaPx,
+  })
+  if (after === null || verification.verified !== true) {
+    await delay(WORKBOOK_RESIZE_VERIFY_RETRY_DELAY_MS, signal ?? new AbortController().signal)
+    await validateAfter()
+    after = await readAfter()
+    verification = verifyResizeBoundary({
+      action, beforePx: before.positionPx, afterPx: after?.positionPx ?? null, deltaPx,
+    })
+  }
+  return {
+    tabId, frameId, provider, sheetName: expectedSheetName, action, axis, index,
+    ...(action === 'resize' ? { deltaPx } : {}),
+    selection: selectionAddress,
+    beforePx: verification.beforePx,
+    afterPx: verification.afterPx,
+    movedPx: verification.movedPx,
+    ...(action === 'resize'
+      ? { expectedAfterPx: verification.expectedAfterPx ?? null, deltaMatched: verification.deltaMatched === true }
+      : {}),
+    verified: verification.verified,
+    verification: verification.verification,
+  }
+}
+
+async function performGoogleSheetsResize(options) {
+  const { tabId, target, action, params, expectedSheetName, selectionAddress, signal } = options
+  const before = await findGoogleSheetsResizeBoundary(tabId, target, params.axis, params.index, signal)
+  if (before === null) throw workbookResizeMissingBoundaryError('google-sheets', params.axis, params.index)
+  const startPoint = before.startPoint
+  if (!workbookResizePointInViewport(startPoint, before.layout.viewport)) {
+    throw new Error('The Google Sheets resize boundary is outside the visible viewport')
+  }
+  await sendWorkbookResizeMouseMove(target, startPoint, false)
+  await delay(WORKBOOK_RESIZE_HOVER_DELAY_MS, signal ?? new AbortController().signal)
+  const orientation = params.axis === 'column' ? 'vertical' : 'horizontal'
+  const overlay = await runInFrame(tabId, 0, frameGoogleSheetsResizePayload, ['overlay', orientation], 'MAIN')
+  if (googleResizeOverlayMatch(overlay, params.axis, startPoint) === null) {
+    throw new Error('The Google Sheets resize handle disappeared before the gesture started; retry the resize')
+  }
+  if (action === 'resize') {
+    const endPoint = workbookResizeEndPoint(startPoint, params.axis, params.deltaPx)
+    if (!workbookResizePointInViewport(endPoint, before.layout.viewport)) {
+      throw new Error('The requested deltaPx would move past the visible spreadsheet viewport; use a smaller delta or scroll the target into view')
+    }
+    await dragWorkbookResizeBoundary(target, startPoint, endPoint, params.deltaPx, signal)
+  } else {
+    await doubleClickWorkbookResizeBoundary(target, startPoint, signal)
+  }
+  return await settleAndVerifyWorkbookResize({
+    tabId, frameId: 0, provider: 'google-sheets', action, axis: params.axis, index: params.index,
+    deltaPx: params.deltaPx, expectedSheetName, selectionAddress, before,
+    readAfter: async () => {
+      try {
+        return await findGoogleSheetsResizeBoundary(tabId, target, params.axis, params.index, signal)
+      } catch {
+        return null
+      }
+    },
+    validateAfter: async () => {
+      const state = await inspectGoogleSheetsState(tabId)
+      if (state.dialogVisible === true) throwGoogleSheetsDialog(state)
+      if (typeof state.activeSheetName === 'string'
+        && !sameGoogleSheetsSheetName(state.activeSheetName, expectedSheetName)) {
+        throw new Error('The active Google Sheets sheet changed during the resize')
+      }
+    },
+    signal,
+  })
+}
+
+async function performExcelWorkbookResize(options) {
+  const { tabId, frameId, target, action, params, expectedSheetName, selectionAddress, signal } = options
+  const offset = await findWorkbookResizeFrameOffset(tabId, frameId)
+  const topViewport = await viewportSize(target)
+  const before = await findExcelResizeBoundary(tabId, frameId, target, params.axis, params.index, offset, signal)
+  if (before === null) throw workbookResizeMissingBoundaryError('excel-online', params.axis, params.index)
+  const localStart = before.startPoint
+  const topStart = { x: localStart.x + offset.x, y: localStart.y + offset.y }
+  if (!workbookResizePointInViewport(localStart, before.layout.viewport)
+    || !workbookResizePointInViewport(topStart, topViewport)) {
+    throw new Error('The Excel Online resize boundary is outside the visible viewport')
+  }
+  const expectedCursor = excelResizeCursorName(params.axis)
+  const cursor = await probeExcelResizeCursor(tabId, frameId, target, offset, localStart, signal)
+  if (cursor !== expectedCursor) {
+    throw new Error('The Excel Online resize boundary no longer shows a resize cursor before the gesture; retry the resize')
+  }
+  if (action === 'resize') {
+    const localEnd = workbookResizeEndPoint(localStart, params.axis, params.deltaPx)
+    const topEnd = { x: localEnd.x + offset.x, y: localEnd.y + offset.y }
+    if (!workbookResizePointInViewport(localEnd, before.layout.viewport)
+      || !workbookResizePointInViewport(topEnd, topViewport)) {
+      throw new Error('The requested deltaPx would move past the visible spreadsheet viewport; use a smaller delta or scroll the target into view')
+    }
+    await dragWorkbookResizeBoundary(target, topStart, topEnd, params.deltaPx, signal)
+  } else {
+    await doubleClickWorkbookResizeBoundary(target, topStart, signal)
+  }
+  return await settleAndVerifyWorkbookResize({
+    tabId, frameId, provider: 'excel-online', action, axis: params.axis, index: params.index,
+    deltaPx: params.deltaPx, expectedSheetName, selectionAddress, before,
+    readAfter: async () => {
+      try {
+        return await findExcelResizeBoundary(tabId, frameId, target, params.axis, params.index, offset, signal)
+      } catch {
+        return null
+      }
+    },
+    validateAfter: async () => {
+      const dialogs = await inspectWorkbookClipboardDialogs(tabId, frameId)
+      if (dialogs.length > 0) throw workbookClipboardDialogError(dialogs)
+    },
+    signal,
+  })
+}
+
+async function dispatchWorkbookResize(params, signal) {
+  const problem = workbookResizeParamProblem(params)
+  if (problem !== null) throw new Error(problem)
+  const tabId = requireTabId(params.tabId)
+  const provider = params.provider
+  const action = params.action === undefined ? 'resize' : params.action
+  const requestedFrameId = params.frameId === undefined ? undefined : requireFrameId(params.frameId)
+  const workbook = await resolveWorkbookFrame(tabId, requestedFrameId)
+  if (workbook.state.provider !== provider) {
+    throw new Error('provider "' + provider + '" does not match the active workbook provider ("'
+      + String(workbook.state.provider) + '")')
+  }
+  const frameId = workbook.frameId
+  let expectedSheetName
+  let selectionAddress = null
+  if (provider === 'google-sheets') {
+    const state = await inspectGoogleSheetsState(tabId)
+    if (state.dialogVisible === true) throwGoogleSheetsDialog(state)
+    if (state.editing === true) {
+      throw new Error('Google Sheets is currently editing a cell. Commit or cancel the edit before resizing.')
+    }
+    expectedSheetName = requireGoogleSheetsSheet(state, params.sheetName)
+    selectionAddress = typeof state.nameBox === 'string' ? state.nameBox : null
+  } else {
+    const state = workbook.state
+    if (!isRecord(state) || state.recognized !== true) throw new Error('The Excel workbook frame is unavailable')
+    if (state.editing === true) throw workbookNavigationEditError(state)
+    expectedSheetName = state.activeSheetName
+    if (typeof expectedSheetName !== 'string' || expectedSheetName === '') {
+      throw new Error('The active Excel sheet name is unavailable')
+    }
+    if (params.sheetName !== undefined) {
+      if (!sameExcelSheetName(params.sheetName, expectedSheetName)) {
+        throw new Error('The requested sheet does not match the active Excel sheet; sheet switching is not supported')
+      }
+      expectedSheetName = params.sheetName
+    }
+    selectionAddress = typeof state.address === 'string' ? state.address : null
+  }
+  const selectionIssue = resizeSelectionIssue(selectionAddress)
+  if (selectionIssue !== null) throw new Error(selectionIssue + ' Select a single cell before resizing.')
+  if (provider === 'excel-online') {
+    const dialogs = await inspectWorkbookClipboardDialogs(tabId, frameId)
+    if (dialogs.length > 0) throw workbookClipboardDialogError(dialogs)
+  }
+  signal?.throwIfAborted()
+  if (provider === 'google-sheets') {
+    return await withDebugger(tabId, async target => await performGoogleSheetsResize({
+      tabId, target, action, params, expectedSheetName, selectionAddress, signal,
+    }))
+  }
+  return await withDebugger(tabId, async target => await performExcelWorkbookResize({
+    tabId, frameId, target, action, params, expectedSheetName, selectionAddress, signal,
+  }))
 }
 
 async function resolveWorkbookFrame(tabId, requestedFrameId) {

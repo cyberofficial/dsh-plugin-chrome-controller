@@ -15,6 +15,7 @@ const WORKBOOK_METHODS = [
   'page.workbookNavigate',
   'page.workbookEdit',
   'page.workbookClipboard',
+  'page.workbookResize',
   'page.workbookSearchArea',
   'page.workbookValues',
   'page.workbookProbe',
@@ -230,8 +231,8 @@ describe('workbook auto-activation documentation and old guard removal', () => {
     assert.match(backgroundSource, /await delay\(WORKBOOK_TAB_ACTIVATION_SETTLE_MS/u)
   })
 
-  it('advertises automatic activation on all eight workbook tools', () => {
-    for (const tool of ['status', 'navigate', 'edit', 'clipboard', 'values', 'search_area', 'probe', 'file']) {
+  it('advertises automatic activation on all nine workbook tools', () => {
+    for (const tool of ['status', 'navigate', 'edit', 'clipboard', 'resize', 'values', 'search_area', 'probe', 'file']) {
       const marker = "name: 'dsh_browser_workbook_" + tool + "'"
       const start = libSource.indexOf(marker)
       assert.ok(start >= 0, marker + ' exists')
