@@ -30,6 +30,7 @@ import {
   extractFillMatrix,
   fillAddressForRect,
   fillMatricesEqual,
+  fillColumnName,
   fillMatrixHasData,
   fillRangeForChanges,
   normalizeFillMatrix,
@@ -40,7 +41,7 @@ import {
 import {
   excelResizeCursorName,
   googleResizeOverlayMatch,
-  resizeSelectionIssue,
+  resizeSelectionInfo,
   verifyResizeBoundary,
   workbookResizeDragSteps,
   workbookResizeEndPoint,
@@ -6416,7 +6417,7 @@ async function findExcelResizeBoundary(tabId, frameId, target, axis, index, offs
 async function settleAndVerifyWorkbookResize(options) {
   const {
     tabId, frameId, provider, action, axis, index, deltaPx, expectedSheetName, selectionAddress,
-    before, readAfter, validateAfter, signal,
+    selectionCount = 1, selectedRange = null, before, readAfter, validateAfter, signal,
   } = options
   const idle = await waitForWorkbookResizeIdle(tabId, frameId, provider, signal)
   if (!idle) {
@@ -6426,20 +6427,21 @@ async function settleAndVerifyWorkbookResize(options) {
   await validateAfter()
   let after = await readAfter()
   let verification = verifyResizeBoundary({
-    action, beforePx: before.positionPx, afterPx: after?.positionPx ?? null, deltaPx,
+    action, beforePx: before.positionPx, afterPx: after?.positionPx ?? null, deltaPx, selectionCount,
   })
   if (after === null || verification.verified !== true) {
     await delay(WORKBOOK_RESIZE_VERIFY_RETRY_DELAY_MS, signal ?? new AbortController().signal)
     await validateAfter()
     after = await readAfter()
     verification = verifyResizeBoundary({
-      action, beforePx: before.positionPx, afterPx: after?.positionPx ?? null, deltaPx,
+      action, beforePx: before.positionPx, afterPx: after?.positionPx ?? null, deltaPx, selectionCount,
     })
   }
   return {
     tabId, frameId, provider, sheetName: expectedSheetName, action, axis, index,
     ...(action === 'resize' ? { deltaPx } : {}),
     selection: selectionAddress,
+    ...(selectionCount > 1 ? { selectionCount, selectedRange } : {}),
     beforePx: verification.beforePx,
     afterPx: verification.afterPx,
     movedPx: verification.movedPx,
@@ -6452,7 +6454,7 @@ async function settleAndVerifyWorkbookResize(options) {
 }
 
 async function performGoogleSheetsResize(options) {
-  const { tabId, target, action, params, expectedSheetName, selectionAddress, signal } = options
+  const { tabId, target, action, params, expectedSheetName, selectionAddress, selectionCount, selectedRange, signal } = options
   const before = await findGoogleSheetsResizeBoundary(tabId, target, params.axis, params.index, signal)
   if (before === null) throw workbookResizeMissingBoundaryError('google-sheets', params.axis, params.index)
   const startPoint = before.startPoint
@@ -6477,7 +6479,7 @@ async function performGoogleSheetsResize(options) {
   }
   return await settleAndVerifyWorkbookResize({
     tabId, frameId: 0, provider: 'google-sheets', action, axis: params.axis, index: params.index,
-    deltaPx: params.deltaPx, expectedSheetName, selectionAddress, before,
+    deltaPx: params.deltaPx, expectedSheetName, selectionAddress, selectionCount, selectedRange, before,
     readAfter: async () => {
       try {
         return await findGoogleSheetsResizeBoundary(tabId, target, params.axis, params.index, signal)
@@ -6498,7 +6500,7 @@ async function performGoogleSheetsResize(options) {
 }
 
 async function performExcelWorkbookResize(options) {
-  const { tabId, frameId, target, action, params, expectedSheetName, selectionAddress, signal } = options
+  const { tabId, frameId, target, action, params, expectedSheetName, selectionAddress, selectionCount, selectedRange, signal } = options
   const offset = await findWorkbookFrameOffset(tabId, frameId)
   const topViewport = await viewportSize(target)
   const before = await findExcelResizeBoundary(tabId, frameId, target, params.axis, params.index, offset, signal)
@@ -6527,7 +6529,7 @@ async function performExcelWorkbookResize(options) {
   }
   return await settleAndVerifyWorkbookResize({
     tabId, frameId, provider: 'excel-online', action, axis: params.axis, index: params.index,
-    deltaPx: params.deltaPx, expectedSheetName, selectionAddress, before,
+    deltaPx: params.deltaPx, expectedSheetName, selectionAddress, selectionCount, selectedRange, before,
     readAfter: async () => {
       try {
         return await findExcelResizeBoundary(tabId, frameId, target, params.axis, params.index, offset, signal)
@@ -6559,43 +6561,56 @@ async function dispatchWorkbookResize(params, signal) {
   let expectedSheetName
   let selectionAddress = null
   if (provider === 'google-sheets') {
-    const state = await inspectGoogleSheetsState(tabId)
-    if (state.dialogVisible === true) throwGoogleSheetsDialog(state)
-    if (state.editing === true) {
-      throw new Error('Google Sheets is currently editing a cell. Commit or cancel the edit before resizing.')
-    }
-    expectedSheetName = requireGoogleSheetsSheet(state, params.sheetName)
+    const ensured = await ensureWorkbookFillSheet(
+      tabId, 0, provider, { x: 0, y: 0 }, params.sheetName, signal, 'resizing')
+    const state = ensured.state
+    expectedSheetName = ensured.sheetName
     selectionAddress = typeof state.nameBox === 'string' ? state.nameBox : null
   } else {
-    const state = workbook.state
-    if (!isRecord(state) || state.recognized !== true) throw new Error('The Excel workbook frame is unavailable')
-    if (state.editing === true) throw workbookNavigationEditError(state)
-    expectedSheetName = state.activeSheetName
-    if (typeof expectedSheetName !== 'string' || expectedSheetName === '') {
-      throw new Error('The active Excel sheet name is unavailable')
-    }
-    if (params.sheetName !== undefined) {
-      if (!sameExcelSheetName(params.sheetName, expectedSheetName)) {
-        throw new Error('The requested sheet does not match the active Excel sheet; sheet switching is not supported')
-      }
-      expectedSheetName = params.sheetName
-    }
+    const offset = await findWorkbookFrameOffset(tabId, frameId)
+    const ensured = await ensureWorkbookFillSheet(
+      tabId, frameId, provider, offset, params.sheetName, signal, 'resizing')
+    const state = ensured.state
+    expectedSheetName = ensured.sheetName
     selectionAddress = typeof state.address === 'string' ? state.address : null
   }
-  const selectionIssue = resizeSelectionIssue(selectionAddress)
-  if (selectionIssue !== null) throw new Error(selectionIssue + ' Select a single cell before resizing.')
-  if (provider === 'excel-online') {
-    const dialogs = await inspectWorkbookClipboardDialogs(tabId, frameId)
-    if (dialogs.length > 0) throw workbookClipboardDialogError(dialogs)
+  const selectionInfo = resizeSelectionInfo(selectionAddress)
+  if (selectionInfo.issue !== null) throw new Error(selectionInfo.issue + ' Select a single cell before resizing.')
+  let selectionCount = 1
+  let selectedRange = null
+  if (selectionInfo.type === 'columns' || selectionInfo.type === 'rows') {
+    const selectedAxis = selectionInfo.type === 'columns' ? 'column' : 'row'
+    if (params.axis !== selectedAxis) {
+      throw new Error('Whole ' + selectionInfo.type + ' are highlighted; set axis to "' + selectedAxis
+        + '" or select single cells instead.')
+    }
+    if (selectionInfo.startIndex !== null && params.index !== selectionInfo.endIndex) {
+      throw new Error('Whole ' + selectionInfo.type + ' are highlighted; set index to '
+        + String(selectionInfo.endIndex) + ' (the last highlighted ' + selectedAxis
+        + ') so the trailing boundary resizes them together.')
+    }
+    if (selectionInfo.startIndex === null && params.index < selectionInfo.count) {
+      throw new Error('The highlighted ' + selectionInfo.type + ' group is too wide for index '
+        + String(params.index) + '; set index to the last highlighted ' + selectedAxis
+        + ' so the trailing boundary resizes them together.')
+    }
+    const startIndex = selectionInfo.startIndex !== null
+      ? selectionInfo.startIndex
+      : params.index - selectionInfo.count + 1
+    const endIndex = selectionInfo.startIndex !== null ? selectionInfo.endIndex : params.index
+    selectionCount = selectionInfo.count
+    selectedRange = selectionInfo.type === 'columns'
+      ? fillColumnName(startIndex) + ':' + fillColumnName(endIndex)
+      : String(startIndex) + ':' + String(endIndex)
   }
   signal?.throwIfAborted()
   if (provider === 'google-sheets') {
     return await withDebugger(tabId, async target => await performGoogleSheetsResize({
-      tabId, target, action, params, expectedSheetName, selectionAddress, signal,
+      tabId, target, action, params, expectedSheetName, selectionAddress, selectionCount, selectedRange, signal,
     }))
   }
   return await withDebugger(tabId, async target => await performExcelWorkbookResize({
-    tabId, frameId, target, action, params, expectedSheetName, selectionAddress, signal,
+    tabId, frameId, target, action, params, expectedSheetName, selectionAddress, selectionCount, selectedRange, signal,
   }))
 }
 
@@ -6659,7 +6674,7 @@ async function activateGoogleFillSheet(tabId, sheetName, signal) {
   if (!isRecord(payload) || payload.recognized !== true) throw new Error('The Google Sheets sheet tabs are unavailable')
   const match = payload.match
   if (!isRecord(match)) {
-    throw new Error('The requested Google Sheets sheet tab is not visible; only visible tabs can be activated for fill')
+    throw new Error('The requested Google Sheets sheet tab is not visible; only visible tabs can be activated')
   }
   if (match.active === true) return
   if (match.hit !== true || !isRecord(match.center)) {
@@ -6685,7 +6700,7 @@ async function activateExcelFillSheet(tabId, frameId, sheetName, offset, signal)
   if (!isRecord(payload) || payload.recognized !== true) throw new Error('The Excel worksheet tabs are unavailable')
   const match = payload.match
   if (!isRecord(match)) {
-    throw new Error('The requested Excel worksheet tab is not visible; only visible tabs can be activated for fill')
+    throw new Error('The requested Excel worksheet tab is not visible; only visible tabs can be activated')
   }
   if (match.active === true) return
   if (match.hit !== true || !isRecord(match.center)) {
@@ -6712,11 +6727,11 @@ async function activateExcelFillSheet(tabId, frameId, sheetName, offset, signal)
   throw new Error('Excel did not activate worksheet "' + sheetName + '"; the sheet tab may be out of view or still loading')
 }
 
-async function readWorkbookFillState(tabId, frameId, provider) {
+async function readWorkbookFillState(tabId, frameId, provider, operation = 'filling') {
   if (provider === 'google-sheets') {
     const state = await inspectGoogleSheetsState(tabId)
     if (state.dialogVisible === true) throwGoogleSheetsDialog(state)
-    if (state.editing === true) throw new Error('Google Sheets is currently editing a cell. Commit or cancel the edit before filling.')
+    if (state.editing === true) throw new Error('Google Sheets is currently editing a cell. Commit or cancel the edit before ' + operation + '.')
     if (typeof state.activeSheetName !== 'string' || state.activeSheetName === '') {
       throw new Error('The active Google Sheets sheet name is unavailable')
     }
@@ -6733,15 +6748,17 @@ async function readWorkbookFillState(tabId, frameId, provider) {
   return state
 }
 
-async function ensureWorkbookFillSheet(tabId, frameId, provider, offset, requestedSheetName, signal) {
+// Shared by fill and resize: read the active workbook state, optionally activate
+// a visible sheet tab, then confirm the requested sheet is active.
+async function ensureWorkbookFillSheet(tabId, frameId, provider, offset, requestedSheetName, signal, operation = 'filling') {
   const sameSheet = provider === 'google-sheets' ? sameGoogleSheetsSheetName : sameExcelSheetName
-  let state = await readWorkbookFillState(tabId, frameId, provider)
+  let state = await readWorkbookFillState(tabId, frameId, provider, operation)
   if (requestedSheetName !== undefined && !sameSheet(state.activeSheetName, requestedSheetName)) {
     if (provider === 'google-sheets') await activateGoogleFillSheet(tabId, requestedSheetName, signal)
     else await activateExcelFillSheet(tabId, frameId, requestedSheetName, offset, signal)
-    state = await readWorkbookFillState(tabId, frameId, provider)
+    state = await readWorkbookFillState(tabId, frameId, provider, operation)
     if (!sameSheet(state.activeSheetName, requestedSheetName)) {
-      throw new Error('The active sheet changed before the fill could start')
+      throw new Error('The active sheet changed before the operation could start')
     }
   }
   return { state, sheetName: state.activeSheetName }

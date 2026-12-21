@@ -170,8 +170,11 @@ export function googleResizeOverlayMatch(overlay, axis, point) {
  * (multi-selections and size limits can change more or less than requested).
  * Auto-fit has no target delta, so it verifies only an observed boundary change.
  */
-export function verifyResizeBoundary({ action, beforePx, afterPx, deltaPx, tolerance = WORKBOOK_RESIZE_VERIFY_TOLERANCE_PX } = {}) {
+export function verifyResizeBoundary({
+  action, beforePx, afterPx, deltaPx, selectionCount = 1, tolerance = WORKBOOK_RESIZE_VERIFY_TOLERANCE_PX,
+} = {}) {
   if (action !== 'resize' && action !== 'autofit') throw new Error('action must be resize or autofit')
+  const count = Number.isSafeInteger(selectionCount) && selectionCount > 0 ? selectionCount : 1
   const before = isFiniteNumber(beforePx) ? beforePx : null
   const after = isFiniteNumber(afterPx) ? afterPx : null
   const result = {
@@ -181,7 +184,7 @@ export function verifyResizeBoundary({ action, beforePx, afterPx, deltaPx, toler
     verified: false,
     verification: 'boundary-not-found-after-drag',
   }
-  if (action === 'resize') result.expectedAfterPx = before !== null && isFiniteNumber(deltaPx) ? before + deltaPx : null
+  if (action === 'resize') result.expectedAfterPx = before !== null && isFiniteNumber(deltaPx) ? before + deltaPx * count : null
   if (before === null || after === null) return result
   const movedPx = after - before
   result.movedPx = movedPx
@@ -192,7 +195,10 @@ export function verifyResizeBoundary({ action, beforePx, afterPx, deltaPx, toler
     return result
   }
   if (!isFiniteNumber(deltaPx) || deltaPx === 0) throw new Error('deltaPx must be a non-zero finite number for action resize')
-  const deltaMatched = Math.abs(movedPx - deltaPx) <= tolerance
+  // With whole columns/rows highlighted, every selected column/row receives
+  // the requested delta, so the trailing boundary moves count * deltaPx.
+  const expectedDeltaPx = deltaPx * count
+  const deltaMatched = Math.abs(movedPx - expectedDeltaPx) <= tolerance
   const directionOk = deltaPx > 0
     ? movedPx > WORKBOOK_RESIZE_MIN_CHANGE_PX
     : movedPx < -WORKBOOK_RESIZE_MIN_CHANGE_PX
@@ -205,32 +211,83 @@ export function verifyResizeBoundary({ action, beforePx, afterPx, deltaPx, toler
   } else if (deltaMatched) {
     result.verification = 'matched-requested-delta'
   } else {
-    result.verification = Math.abs(movedPx) < Math.abs(deltaPx)
+    result.verification = Math.abs(movedPx) < Math.abs(expectedDeltaPx)
       ? 'moved-less-than-requested'
       : 'moved-more-than-requested'
   }
   return result
 }
 
+function resizeColumnIndex(letters) {
+  let index = 0
+  for (const letter of letters) index = index * 26 + (letter.charCodeAt(0) - 64)
+  return index
+}
+
 /**
- * Both spreadsheets resize every selected whole column/row of the matching
- * orientation when the dragged boundary lies inside that selection. Such a
- * selection would change more than the requested boundary, so reject selections
- * whose Name Box representation clearly shows whole columns/rows or multiple
- * ranges. Ordinary cell/range selections remain allowed.
+ * Classify the current Name Box selection. Google Sheets shows whole columns as
+ * A:C and whole rows as 1:3. Excel Online shows whole columns as
+ * "1048576R x 3C" and whole rows as "3R x 16384C", so for Excel the count is
+ * known but the start index is supplied by the caller's trailing index.
  */
+export function resizeSelectionInfo(address) {
+  const none = { type: 'none', startIndex: null, endIndex: null, count: 0, issue: null }
+  if (typeof address !== 'string') return none
+  const raw = address.trim()
+  if (raw === '') return none
+  if (raw.includes(',')) {
+    return {
+      type: 'invalid', startIndex: null, endIndex: null, count: 0,
+      issue: 'Multiple ranges are selected, which can resize several columns or rows at once.',
+    }
+  }
+  const value = raw.replace(/\$/gu, '').toUpperCase()
+  const columnsMatch = /^([A-Z]{1,3}):([A-Z]{1,3})$/u.exec(value)
+  if (columnsMatch !== null) {
+    const startIndex = resizeColumnIndex(columnsMatch[1])
+    const endIndex = resizeColumnIndex(columnsMatch[2])
+    if (startIndex < 1 || endIndex > WORKBOOK_RESIZE_MAX_COLUMN_INDEX || startIndex > endIndex) {
+      return { type: 'invalid', startIndex: null, endIndex: null, count: 0, issue: 'The highlighted whole-column range is invalid.' }
+    }
+    return { type: 'columns', startIndex, endIndex, count: endIndex - startIndex + 1, issue: null }
+  }
+  const rowsMatch = /^([1-9]\d*):([1-9]\d*)$/u.exec(value)
+  if (rowsMatch !== null) {
+    const startIndex = Number(rowsMatch[1])
+    const endIndex = Number(rowsMatch[2])
+    if (startIndex < 1 || endIndex > WORKBOOK_RESIZE_MAX_ROW_INDEX || startIndex > endIndex) {
+      return { type: 'invalid', startIndex: null, endIndex: null, count: 0, issue: 'The highlighted whole-row range is invalid.' }
+    }
+    return { type: 'rows', startIndex, endIndex, count: endIndex - startIndex + 1, issue: null }
+  }
+  const dimensionsMatch = /^(\d+)R\s*X\s*(\d+)C$/u.exec(value)
+  if (dimensionsMatch !== null) {
+    const rows = Number(dimensionsMatch[1])
+    const columns = Number(dimensionsMatch[2])
+    if (rows === WORKBOOK_RESIZE_MAX_ROW_INDEX && columns === WORKBOOK_RESIZE_MAX_COLUMN_INDEX) {
+      return {
+        type: 'invalid', startIndex: null, endIndex: null, count: 0,
+        issue: 'The whole sheet is selected, so resizing would affect every column and row at once.',
+      }
+    }
+    if (rows === WORKBOOK_RESIZE_MAX_ROW_INDEX && columns >= 1 && columns <= WORKBOOK_RESIZE_MAX_COLUMN_INDEX) {
+      return { type: 'columns', startIndex: null, endIndex: null, count: columns, issue: null }
+    }
+    if (columns === WORKBOOK_RESIZE_MAX_COLUMN_INDEX && rows >= 1 && rows <= WORKBOOK_RESIZE_MAX_ROW_INDEX) {
+      return { type: 'rows', startIndex: null, endIndex: null, count: rows, issue: null }
+    }
+    return { type: 'cells', startIndex: null, endIndex: null, count: 1, issue: null }
+  }
+  if (/^[A-Z]{1,3}1:[A-Z]{1,3}1048576$/u.test(value)
+    || /^A[1-9]\d*:XFD[1-9]\d*$/u.test(value)) {
+    return {
+      type: 'invalid', startIndex: null, endIndex: null, count: 0,
+      issue: 'Whole columns or rows are selected, so the resize could change more than one column or row.',
+    }
+  }
+  return { type: 'cells', startIndex: null, endIndex: null, count: 1, issue: null }
+}
+
 export function resizeSelectionIssue(address) {
-  if (typeof address !== 'string') return null
-  const value = address.trim()
-  if (value === '') return null
-  if (value.includes(',')) return 'Multiple ranges are selected, which can resize several columns or rows at once.'
-  if (/^\$?[A-Za-z]{1,3}:\$?[A-Za-z]{1,3}$/u.test(value)
-    || /^\$?[1-9]\d*:\$?[1-9]\d*$/u.test(value)) {
-    return 'Whole columns or rows are selected, so the resize could change more than one column or row.'
-  }
-  if (/^\$?[A-Za-z]{1,3}\$?1:\$?[A-Za-z]{1,3}\$?1048576$/u.test(value)
-    || /^\$?A\$?[1-9]\d*:\$?XFD\$?[1-9]\d*$/u.test(value)) {
-    return 'Whole columns or rows are selected, so the resize could change more than one column or row.'
-  }
-  return null
+  return resizeSelectionInfo(address).issue
 }

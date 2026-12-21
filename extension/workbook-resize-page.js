@@ -46,13 +46,32 @@ export function frameGoogleSheetsResizePayload(action, arg) {
     return 'ltr'
   }
   const anyActive = () => Array.from(document.querySelectorAll('.resizer.resizer-active')).some(elementVisible)
+  // Google Sheets prefixes header backgrounds with the active sheet's numeric
+  // ID (Sheet1 is 0-; other sheets use IDs such as 398155162-). Find the
+  // visible active-sheet bands by suffix instead of assuming the first sheet.
+  const findHeaderBand = suffix => {
+    let candidates = []
+    try {
+      candidates = Array.from(document.querySelectorAll('[id$="' + suffix + '"]'))
+    } catch {
+      candidates = []
+    }
+    for (const element of candidates) {
+      try {
+        if (typeof element?.id === 'string' && element.id.includes('-selected-')) continue
+      } catch {}
+      const rect = readRect(element)
+      if (rect !== null) return rect
+    }
+    return null
+  }
 
   if (action === 'context') {
     return {
       recognized: true,
       provider: 'google-sheets',
-      columnHeader: readRect(document.getElementById('0-column-headers-background')),
-      rowHeader: readRect(document.getElementById('0-row-headers-background')),
+      columnHeader: findHeaderBand('-column-headers-background'),
+      rowHeader: findHeaderBand('-row-headers-background'),
       viewport: { width: Number(window.innerWidth), height: Number(window.innerHeight) },
       direction: readDirection(),
     }

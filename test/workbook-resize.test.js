@@ -9,6 +9,7 @@ import {
   WORKBOOK_RESIZE_MAX_ABS_DELTA_PX,
   excelResizeCursorName,
   googleResizeOverlayMatch,
+  resizeSelectionInfo,
   resizeSelectionIssue,
   verifyResizeBoundary,
   workbookResizeDragSteps,
@@ -140,6 +141,20 @@ describe('spreadsheet resize validation and geometry helpers', () => {
     assert.equal(missing.verification, 'boundary-not-found-after-drag')
     assert.equal(missing.expectedAfterPx, 186.5)
     assert.equal(missing.deltaMatched, undefined)
+    const multi = verifyResizeBoundary({
+      action: 'resize', beforePx: 348.5, afterPx: 408.5, deltaPx: 20, selectionCount: 3,
+    })
+    assert.equal(multi.movedPx, 60)
+    assert.equal(multi.expectedAfterPx, 408.5)
+    assert.equal(multi.deltaMatched, true)
+    assert.equal(multi.verified, true)
+    assert.equal(multi.verification, 'matched-requested-delta')
+    const multiShort = verifyResizeBoundary({
+      action: 'resize', beforePx: 348.5, afterPx: 368.5, deltaPx: 20, selectionCount: 3,
+    })
+    assert.equal(multiShort.deltaMatched, false)
+    assert.equal(multiShort.verified, true)
+    assert.equal(multiShort.verification, 'moved-less-than-requested')
   })
 
   it('verifies auto-fit by observed movement only', () => {
@@ -156,12 +171,29 @@ describe('spreadsheet resize validation and geometry helpers', () => {
     assert.equal(missing.verification, 'boundary-not-found-after-drag')
   })
 
-  it('rejects whole-column, whole-row, and multi-range Name Box selections', () => {
-    for (const address of ['A:A', 'A:C', '1:1', '1:3', 'A1,C3', 'A1:A1048576', 'A1:XFD1']) {
-      assert.ok(resizeSelectionIssue(address), address + ' is rejected')
-    }
+  it('classifies highlighted whole columns and rows for group resizing', () => {
+    assert.deepEqual(resizeSelectionInfo('A:A'), { type: 'columns', startIndex: 1, endIndex: 1, count: 1, issue: null })
+    assert.deepEqual(resizeSelectionInfo('A:C'), { type: 'columns', startIndex: 1, endIndex: 3, count: 3, issue: null })
+    assert.deepEqual(resizeSelectionInfo('$B:$D'), { type: 'columns', startIndex: 2, endIndex: 4, count: 3, issue: null })
+    assert.deepEqual(resizeSelectionInfo('1:3'), { type: 'rows', startIndex: 1, endIndex: 3, count: 3, issue: null })
+    assert.deepEqual(resizeSelectionInfo('1048576R x 3C'), {
+      type: 'columns', startIndex: null, endIndex: null, count: 3, issue: null,
+    })
+    assert.deepEqual(resizeSelectionInfo('3R x 16384C'), {
+      type: 'rows', startIndex: null, endIndex: null, count: 3, issue: null,
+    })
+    assert.deepEqual(resizeSelectionInfo('5R x 3C'), {
+      type: 'cells', startIndex: null, endIndex: null, count: 1, issue: null,
+    })
+    assert.deepEqual(resizeSelectionInfo(''), { type: 'none', startIndex: null, endIndex: null, count: 0, issue: null })
     for (const address of ['A1', 'A1:C3', '', null]) {
       assert.equal(resizeSelectionIssue(address), null, String(address) + ' is allowed')
+    }
+  })
+
+  it('rejects disjoint, whole-sheet, and full-height/full-width cell ranges', () => {
+    for (const address of ['A1,C3', 'A1:A1048576', 'A1:XFD1', 'C:A', '3:1', '1048576R x 16384C']) {
+      assert.ok(resizeSelectionIssue(address), address + ' is rejected')
     }
   })
 
@@ -213,9 +245,18 @@ function withGlobals(overrides, run) {
 function makeGoogleEnv(options = {}) {
   const wrappers = options.wrappers ?? []
   const activeWrappers = options.activeWrappers ?? []
+  const headerPrefix = options.headerPrefix ?? '0'
+  const columnHeader = { ...fakeRectElement(googleLayout.columnHeader), id: headerPrefix + '-column-headers-background' }
+  const rowHeader = { ...fakeRectElement(googleLayout.rowHeader), id: headerPrefix + '-row-headers-background' }
+  const selectedColumn = options.selectedFirst
+    ? { ...fakeRectElement({ x: 1, y: 1, width: 2, height: 2 }), id: headerPrefix + '-selected-column-headers-background' }
+    : null
+  const selectedRow = options.selectedFirst
+    ? { ...fakeRectElement({ x: 1, y: 1, width: 2, height: 2 }), id: headerPrefix + '-selected-row-headers-background' }
+    : null
   const headers = {
-    '0-column-headers-background': fakeRectElement(googleLayout.columnHeader),
-    '0-row-headers-background': fakeRectElement(googleLayout.rowHeader),
+    [columnHeader.id]: columnHeader,
+    [rowHeader.id]: rowHeader,
   }
   const document = {
     documentElement: { dir: options.dir ?? '' },
@@ -224,6 +265,12 @@ function makeGoogleEnv(options = {}) {
     querySelectorAll(selector) {
       if (selector === '.resizer.resizer-hover') return wrappers
       if (selector === '.resizer.resizer-active') return activeWrappers
+      if (selector === '[id$="-column-headers-background"]') {
+        return options.selectedFirst ? [selectedColumn, columnHeader] : [columnHeader]
+      }
+      if (selector === '[id$="-row-headers-background"]') {
+        return options.selectedFirst ? [selectedRow, rowHeader] : [rowHeader]
+      }
       return []
     },
     querySelector() { return null },
@@ -273,6 +320,13 @@ describe('Google Sheets resize page payload', () => {
     assert.equal(wrong.rect, null)
     assert.equal(wrong.active, true)
     assert.deepEqual(withGlobals(env, () => frameGoogleSheetsResizePayload('activity')), { recognized: true, active: true })
+  })
+
+  it('finds dynamic header bands on non-first sheets and skips selected overlays', () => {
+    const env = makeGoogleEnv({ headerPrefix: '398155162', selectedFirst: true })
+    const context = withGlobals(env, () => frameGoogleSheetsResizePayload('context'))
+    assert.deepEqual(context.columnHeader, googleLayout.columnHeader)
+    assert.deepEqual(context.rowHeader, googleLayout.rowHeader)
   })
 
   it('returns no overlay when hidden and reports RTL and non-Sheets pages', () => {
@@ -441,7 +495,7 @@ describe('spreadsheet resize wiring and documentation', () => {
     assert.match(backgroundSource, /frameWorkbookResizePayload/u)
     assert.match(backgroundSource, /workbookResizeScanPlan/u)
     assert.match(backgroundSource, /workbookResizeParamProblem\(params\)/u)
-    assert.match(backgroundSource, /resizeSelectionIssue\(selectionAddress\)/u)
+    assert.match(backgroundSource, /resizeSelectionInfo\(selectionAddress\)/u)
     assert.match(backgroundSource, /waitForWorkbookResizeIdle/u)
     assert.match(backgroundSource, /verifyResizeBoundary/u)
     assert.match(backgroundSource, /Select a single cell before resizing/u)
@@ -460,6 +514,9 @@ describe('spreadsheet resize wiring and documentation', () => {
     assert.match(definition, /Activates the target tab automatically/u)
     assert.match(definition, /visible top-left/u)
     assert.match(definition, /beforePx, afterPx, movedPx, expectedAfterPx, deltaMatched, verified, and verification/u)
+    assert.match(definition, /sheetName optionally targets a visible sheet tab/u)
+    assert.match(definition, /highlight whole columns/u)
+    assert.match(definition, /selectionCount and selectedRange/u)
     assert.match(definition, /bridgeTimeoutMs: 120_000/u)
 
     const skillRow = skillSource.split(/\r?\n/u).find(line => line.startsWith('| `dsh_browser_workbook_resize` |'))
@@ -469,6 +526,8 @@ describe('spreadsheet resize wiring and documentation', () => {
     assert.match(skillRow, /deltaPx/u)
     assert.match(skillRow, /autofit/u)
     assert.match(skillRow, /verified/u)
+    assert.match(skillRow, /visible `sheetName` target/u)
+    assert.match(skillRow, /selectionCount/u)
     assert.match(skillSource, /dsh_browser_workbook_resize/u)
     assert.match(readmeSource, /dsh_browser_workbook_resize/u)
   })
