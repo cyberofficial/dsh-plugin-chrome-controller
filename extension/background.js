@@ -100,6 +100,12 @@ import {
   frameUnstampPayload,
 } from './frame-context.js'
 import { NAVIGATION_TIMEOUT_MS, TABS_OPEN_TIMEOUT_MS, isCommittedPage, isFailedPage, replyReportsFailedLoad } from './tab-load.js'
+import {
+  createIndexedDbLedgerStorage,
+  createMemoryLedgerStorage,
+  openOperationLedger,
+} from './operation-ledger.js'
+import { connectExtensionSocket } from './extension-socket-client.js'
 
 const AUTHORIZE_PATH = '/dsh-browser-extension/authorize'
 const CONNECT_PATH = '/dsh-browser-extension/connect'
@@ -126,7 +132,7 @@ const POLL_TIMEOUT_MS = 20_000
 // Long-poll workers. Chrome allows only ~6 concurrent connections per host
 // (HTTP/1.1), so keep the hanging-poll count well under that; each poll is
 // answered by the host with a batch of queued commands.
-const MAX_POLL_WORKERS = 4
+const MAX_POLL_WORKERS = 2
 // Cap on concurrently executing commands: workers receive batches, and this
 // semaphore bounds execution at workers * batch. Commands for the same tab are
 // serialized host-side, so useful parallelism is bounded by the number of
@@ -425,6 +431,218 @@ const FRAME_COMMAND_TIMEOUT_MS = 10_000
 const FRAME_OBJECT_GROUP = 'dsh-frame'
 // Bound one resolution's work when a page creates a large number of frames.
 const MAX_FRAME_PROBE_CONTEXTS = 500
+
+// ---------------------------------------------------------------------------
+// Reliability: durable operation ledger, result outbox, command WebSocket
+// transport, execution watchdog, tab recovery, and diagnostics.
+// ---------------------------------------------------------------------------
+const OUTBOX_ALARM = 'dsh-browser-outbox'
+const OUTBOX_ALARM_PERIOD_MINUTES = 0.5
+const DELIVERY_TIMEOUT_MS = 15_000
+const DELIVERY_MAX_TIMEOUT_MS = 25_000
+const DELIVERY_LARGE_PAYLOAD_CHARS = 1_000_000
+const WS_RESULT_ACK_TIMEOUT_MS = 10_000
+const WS_RECONNECT_BACKOFF_MS = [2_000, 5_000, 15_000, 30_000]
+const OUTBOX_RETRY_BACKOFF_MS = [500, 2_000, 5_000, 15_000, 30_000, 30_000]
+const DEBUGGER_ATTACH_TIMEOUT_MS = 15_000
+const DEBUGGER_COMMAND_TIMEOUT_MS = 45_000
+const TAB_RESET_DETACH_TIMEOUT_MS = 5_000
+const WATCHDOG_MIN_MS = 5_000
+const WATCHDOG_MAX_MS = 300_000
+const WATCHDOG_MARGIN_MS = 10_000
+const WATCHDOG_FALLBACK_MS = 60_000
+const WATCHDOG_WORKBOOK_MS = 300_000
+const WATCHDOG_WORKBOOK_METHOD_PREFIXES = [
+  'page.workbookSearchArea',
+  'page.workbookFill',
+  'page.workbookClipboard',
+  'page.workbookResize',
+]
+const MAX_PENDING_ACKS = 512
+const EXTENSION_TRACE_LIMIT = 300
+const RECOVERY_COMMAND_METHODS = new Set([
+  'browser.operationStatus',
+  'browser.operationList',
+  'browser.operationDiagnostics',
+  'browser.resetTab',
+])
+const STARTUP_INTERRUPTED_MESSAGE = 'The Chrome extension service worker restarted before this operation finished; the action may still have completed. Call dsh_browser_operation with action "status" and this operationId before retrying.'
+const RESET_INTERRUPTED_MESSAGE = 'The Chrome browser operation was interrupted because the tab was reset; the action may still have completed. Call dsh_browser_operation with action "status" before retrying.'
+const TAB_CLOSED_INTERRUPTED_MESSAGE = 'The Chrome browser operation was interrupted because the tab was closed.'
+const DEBUGGER_DETACHED_INTERRUPTED_MESSAGE = 'The Chrome browser operation was interrupted because the debugger detached.'
+const SESSION_ENDED_INTERRUPTED_MESSAGE = 'The Chrome browser operation was interrupted because the browser session ended; the action may still have completed.'
+const CANCELLED_BY_DSH_MESSAGE = 'Browser operation was cancelled by DSH'
+
+let operationLedger
+let ledgerInitTask
+let startupRecoveryTask
+let reliabilityInitTask
+let activeSessionAbortController
+let activeSessionAbortToken
+let transportMode = 'none'
+let wsPeer
+let wsReady = false
+let wsConnecting = false
+let wsReconnectTimer
+let wsReconnectAttempt = 0
+let wsGeneration = 0
+let wsClosedGeneration = 0
+let wsSessionToken
+let tabOperationEntrySeq = 0
+const pendingAcks = new Set()
+const commandRegistry = new Map()
+const outboxInFlight = new Map()
+const outboxRetryTimers = new Map()
+const wsResultWaiters = new Map()
+const extensionTrace = []
+const tabOperationStates = new Map()
+const tablessOperationEntries = new Set()
+
+function isReliabilityTimerAvailable() {
+  return typeof setTimeout === 'function' && typeof clearTimeout === 'function'
+}
+
+function startReliabilityTimer(callback, ms) {
+  if (!isReliabilityTimerAvailable()) return undefined
+  const timer = setTimeout(callback, Math.max(0, ms))
+  // Node test harnesses supply real timers; unref them so a pending long
+  // watchdog or retry timer never keeps a finished test process alive.
+  if (timer !== null && typeof timer === 'object' && typeof timer.unref === 'function') timer.unref()
+  return timer
+}
+
+function stopReliabilityTimer(timer) {
+  if (timer === undefined || typeof clearTimeout !== 'function') return
+  clearTimeout(timer)
+}
+
+function safeErrorText(error, maxChars = 300) {
+  let text = error instanceof Error ? error.message : typeof error === 'string' ? error : String(error)
+  if (typeof text !== 'string') text = 'Unknown error'
+  text = text.replace(/[\r\n\t]+/gu, ' ').trim()
+  return text.length > maxChars ? text.slice(0, maxChars) : text
+}
+
+function isRecordLike(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function recordDiagnostic(event, fields = {}) {
+  const entry = { event, at: Date.now() }
+  if (typeof fields.operationId === 'string' && fields.operationId !== '') entry.operationId = fields.operationId
+  if (typeof fields.method === 'string' && fields.method !== '') entry.method = fields.method
+  if (fields.detail !== undefined) entry.detail = safeErrorText(fields.detail, 400)
+  extensionTrace.push(entry)
+  if (extensionTrace.length > EXTENSION_TRACE_LIMIT) extensionTrace.splice(0, extensionTrace.length - EXTENSION_TRACE_LIMIT)
+}
+
+function operationErrorWithCode(message, code) {
+  const error = new Error(message)
+  error.code = code
+  return error
+}
+
+function operationTimeoutError(operationId, timeoutMs) {
+  const idPart = typeof operationId === 'string' && operationId !== '' ? operationId : 'unknown'
+  const error = operationErrorWithCode(
+    'Chrome browser operation timed out after ' + String(timeoutMs) + ' ms; the action may still complete. Operation id: '
+      + idPart + '. Call dsh_browser_operation with action "status" and this operationId before retrying.',
+    'operation-timeout',
+  )
+  error.operationId = idPart
+  return error
+}
+
+function debuggerCommandTimeoutError(method, timeoutMs) {
+  return operationErrorWithCode(
+    'Chrome debugger command timed out after ' + String(timeoutMs) + ' ms: ' + String(method) + '. The operation may still complete.',
+    'debugger-command-timeout',
+  )
+}
+
+function operationInterruptedError(message = SESSION_ENDED_INTERRUPTED_MESSAGE) {
+  return operationErrorWithCode(message, 'operation-interrupted')
+}
+
+function operationCancelledError() {
+  return operationErrorWithCode(CANCELLED_BY_DSH_MESSAGE, 'operation-cancelled')
+}
+
+function isRecoveryCommand(method) {
+  return typeof method === 'string' && RECOVERY_COMMAND_METHODS.has(method)
+}
+
+function isQueueBypassCommand(method) {
+  return isBrowserDialogCommand(method) || isRecoveryCommand(method)
+}
+
+function commandWatchdogMs(method, timeoutMs) {
+  if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    return Math.min(WATCHDOG_MAX_MS, Math.max(WATCHDOG_MIN_MS, Math.round(timeoutMs) + WATCHDOG_MARGIN_MS))
+  }
+  if (typeof method === 'string' && WATCHDOG_WORKBOOK_METHOD_PREFIXES.some(prefix => method.startsWith(prefix))) {
+    return WATCHDOG_WORKBOOK_MS
+  }
+  return WATCHDOG_FALLBACK_MS
+}
+
+function outboxRetryDelayMs(previousAttempts) {
+  const index = Number.isFinite(previousAttempts) && previousAttempts > 0 ? Math.floor(previousAttempts) : 0
+  return OUTBOX_RETRY_BACKOFF_MS[Math.min(index, OUTBOX_RETRY_BACKOFF_MS.length - 1)]
+}
+
+function deliveryTimeoutMs(record) {
+  let payloadChars = Number.isFinite(record?.resultChars) ? record.resultChars : 0
+  if (payloadChars === 0 && record?.result !== undefined) {
+    try { payloadChars = JSON.stringify(record.result)?.length ?? 0 } catch { payloadChars = 0 }
+  }
+  if (payloadChars > DELIVERY_LARGE_PAYLOAD_CHARS) {
+    const extra = Math.ceil((payloadChars - DELIVERY_LARGE_PAYLOAD_CHARS) / (1024 * 1024)) * 5_000
+    return Math.min(DELIVERY_MAX_TIMEOUT_MS, DELIVERY_TIMEOUT_MS + extra)
+  }
+  return DELIVERY_TIMEOUT_MS
+}
+
+function transportName() {
+  return transportMode
+}
+
+function setTransportMode(nextMode) {
+  if (transportMode === nextMode) return
+  const previous = transportMode
+  transportMode = nextMode
+  recordDiagnostic('transport-switch', { detail: previous + ' -> ' + nextMode })
+}
+
+function sessionSignalFor(session) {
+  const token = session?.sessionToken
+  if (activeSession !== undefined && activeSession.sessionToken === token) {
+    if (activeSessionAbortController === undefined || activeSessionAbortToken !== token) {
+      activeSessionAbortController = new AbortController()
+      activeSessionAbortToken = token
+    }
+    return activeSessionAbortController.signal
+  }
+  // The session already ended: hand back an aborted signal so queued work
+  // cannot execute against a dead pairing.
+  const controller = new AbortController()
+  controller.abort(operationInterruptedError(SESSION_ENDED_INTERRUPTED_MESSAGE))
+  return controller.signal
+}
+
+function abortSessionOperations(reason) {
+  const controller = activeSessionAbortController
+  activeSessionAbortController = undefined
+  activeSessionAbortToken = undefined
+  controller?.abort(reason)
+}
+
+function clearInMemoryCommandState() {
+  commandRegistry.clear()
+  completedCommandIds.clear()
+  cancelledCommandIds.clear()
+  pendingAcks.clear()
+}
 
 function normalizeBehaviorSettings(value) {
   const settings = { ...DEFAULT_BEHAVIOR_SETTINGS }
@@ -1922,6 +2140,856 @@ function responseTimeoutMs(method, result) {
   return 10_000 + Math.ceil(result.base64.length / (1024 * 1024)) * 10_000
 }
 
+
+const OPERATION_LIST_QUERY_LIMIT = 200
+
+async function ensureLedger() {
+  if (operationLedger !== undefined) return operationLedger
+  if (ledgerInitTask !== undefined) return ledgerInitTask
+  ledgerInitTask = (async () => {
+    let instance
+    if (typeof indexedDB !== 'undefined') {
+      try {
+        instance = await openOperationLedger({ storage: createIndexedDbLedgerStorage() })
+      } catch (error) {
+        recordDiagnostic('ledger-fallback', { detail: 'IndexedDB unavailable: ' + safeErrorText(error) })
+        instance = undefined
+      }
+    }
+    if (instance === undefined) {
+      instance = await openOperationLedger({ storage: createMemoryLedgerStorage() })
+    }
+    operationLedger = instance
+    return instance
+  })().catch(error => {
+    recordDiagnostic('ledger-error', { detail: 'Could not open operation ledger: ' + safeErrorText(error) })
+    throw error
+  }).finally(() => {
+    ledgerInitTask = undefined
+  })
+  return ledgerInitTask
+}
+
+async function ensureStartupRecovery() {
+  if (startupRecoveryTask !== undefined) return startupRecoveryTask
+  startupRecoveryTask = (async () => {
+    let ledger
+    try {
+      ledger = await ensureLedger()
+    } catch {
+      return undefined
+    }
+    const now = Date.now()
+    try {
+      const interrupted = await ledger.markStaleInterrupted({ now, reason: STARTUP_INTERRUPTED_MESSAGE })
+      for (const record of Array.isArray(interrupted) ? interrupted : []) {
+        recordDiagnostic('startup-interrupted', {
+          operationId: record?.id,
+          method: record?.method,
+          detail: 'queued/running marked interrupted after restart',
+        })
+      }
+    } catch (error) {
+      recordDiagnostic('startup-recovery-error', { detail: 'markStaleInterrupted: ' + safeErrorText(error) })
+    }
+    try {
+      await ledger.cleanup({ now })
+    } catch (error) {
+      recordDiagnostic('startup-recovery-error', { detail: 'cleanup: ' + safeErrorText(error) })
+    }
+    return ledger
+  })().catch(error => {
+    startupRecoveryTask = undefined
+    recordDiagnostic('startup-recovery-error', { detail: 'startup recovery failed: ' + safeErrorText(error) })
+    return undefined
+  })
+  return startupRecoveryTask
+}
+
+function operationStageRecord(record, name, changes = {}, at = Date.now()) {
+  const stages = Array.isArray(record?.stages) ? record.stages.slice() : []
+  const stage = { name, at }
+  if (Number.isFinite(record?.startedAt)) stage.elapsedMs = Math.max(0, at - record.startedAt)
+  stages.push(stage)
+  return { ...record, ...changes, stages: stages.slice(-40) }
+}
+
+async function updateOperationRecord(ledger, id, updater) {
+  try {
+    return await ledger.update(id, updater)
+  } catch (error) {
+    recordDiagnostic('ledger-error', { operationId: id, detail: 'update: ' + safeErrorText(error) })
+    return undefined
+  }
+}
+
+function operationStatusShape(record) {
+  const timestamps = {
+    createdAt: record.createdAt,
+    startedAt: record.startedAt,
+    completedAt: record.completedAt,
+    updatedAt: record.updatedAt,
+  }
+  const shape = {
+    found: true,
+    operationId: record.id,
+    method: record.method ?? null,
+    tabId: Number.isInteger(record.tabId) ? record.tabId : null,
+    state: record.state,
+    ...timestamps,
+    timestamps,
+    delivery: record.delivery ?? { state: 'pending', attempts: 0 },
+    stages: Array.isArray(record.stages) ? record.stages : [],
+    resultDropped: record.resultDropped === true,
+  }
+  if (record.error !== undefined) {
+    shape.error = { message: record.error?.message ?? String(record.error) }
+  }
+  if (record.result !== undefined) shape.result = record.result
+  if (record.resultChars !== undefined) shape.resultChars = record.resultChars
+  return shape
+}
+
+function operationSummaryShape(record) {
+  const timestamps = {
+    createdAt: record.createdAt,
+    startedAt: record.startedAt,
+    completedAt: record.completedAt,
+    updatedAt: record.updatedAt,
+  }
+  const summary = {
+    operationId: record.id,
+    method: record.method ?? null,
+    tabId: Number.isInteger(record.tabId) ? record.tabId : null,
+    state: record.state,
+    ...timestamps,
+    timestamps,
+    delivery: record.delivery ?? { state: 'pending', attempts: 0 },
+    hasResult: record.result !== undefined && record.resultDropped !== true,
+    resultDropped: record.resultDropped === true,
+  }
+  if (record.error !== undefined) summary.error = record.error?.message ?? String(record.error)
+  return summary
+}
+
+function isTrackedOperationRecord(record) {
+  return isRecord(record) && typeof record.id === 'string' && !isRecoveryCommand(record.method)
+}
+
+async function runRecoveryCommand(method, params, signal) {
+  signal?.throwIfAborted?.()
+  if (method === 'browser.operationDiagnostics') {
+    let limit = 100
+    if (params?.limit !== undefined) {
+      if (!Number.isSafeInteger(params.limit) || params.limit < 1 || params.limit > 200) {
+        throw new Error('limit must be an integer between 1 and 200')
+      }
+      limit = params.limit
+    }
+    return { events: extensionTrace.slice(-limit).map(entry => ({ ...entry })) }
+  }
+  if (method === 'browser.resetTab') {
+    return resetTab(params?.tabId)
+  }
+  const ledger = await ensureStartupRecovery()
+  if (ledger === undefined) throw new Error('The Chrome browser operation ledger is unavailable')
+  if (method === 'browser.operationStatus') {
+    if (typeof params?.operationId !== 'string' || params.operationId.length < 1 || params.operationId.length > 128) {
+      throw new Error('A valid operationId is required')
+    }
+    const record = await ledger.get(params.operationId)
+    if (record === undefined) return { found: false, operationId: params.operationId }
+    return operationStatusShape(record)
+  }
+  if (method === 'browser.operationList') {
+    let limit = 20
+    if (params?.limit !== undefined) {
+      if (!Number.isSafeInteger(params.limit) || params.limit < 1 || params.limit > 50) {
+        throw new Error('limit must be an integer between 1 and 50')
+      }
+      limit = params.limit
+    }
+    const records = await ledger.list({ limit: OPERATION_LIST_QUERY_LIMIT })
+    const visible = (Array.isArray(records) ? records : []).filter(isTrackedOperationRecord)
+    return { operations: visible.slice(0, limit).map(operationSummaryShape) }
+  }
+  throw new Error('Unsupported Chrome browser operation: ' + String(method))
+}
+
+async function readOperationSnapshot() {
+  const ledger = await ensureStartupRecovery().catch(() => undefined)
+  if (ledger === undefined) {
+    return { ledger: undefined, records: [], pending: [] }
+  }
+  let records = []
+  let pending = []
+  try {
+    const listed = await ledger.list({ limit: OPERATION_LIST_QUERY_LIMIT })
+    records = (Array.isArray(listed) ? listed : []).filter(isTrackedOperationRecord)
+  } catch (error) {
+    recordDiagnostic('ledger-error', { detail: 'list: ' + safeErrorText(error) })
+  }
+  try {
+    const waiting = await ledger.pendingDeliveries()
+    pending = (Array.isArray(waiting) ? waiting : []).filter(isTrackedOperationRecord)
+  } catch (error) {
+    recordDiagnostic('ledger-error', { detail: 'pendingDeliveries: ' + safeErrorText(error) })
+  }
+  return { ledger, records, pending }
+}
+
+async function operationStatusSummary() {
+  const { records, pending } = await readOperationSnapshot()
+  const active = records.filter(record => record.state === 'queued' || record.state === 'running')
+  return {
+    transport: transportName(),
+    operations: {
+      active: active.length,
+      pendingDelivery: pending.length,
+      total: records.length,
+    },
+  }
+}
+
+async function recoveryStateSnapshot() {
+  const connected = activeSession !== undefined
+  const { records, pending } = await readOperationSnapshot()
+  const active = records
+    .filter(record => record.state === 'queued' || record.state === 'running')
+    .map(record => ({
+      operationId: record.id,
+      method: record.method ?? null,
+      tabId: Number.isInteger(record.tabId) ? record.tabId : null,
+      state: record.state,
+      startedAt: record.startedAt,
+    }))
+  const pendingDelivery = pending.map(record => ({
+    operationId: record.id,
+    method: record.method ?? null,
+    state: record.state,
+    attempts: Number.isFinite(record.delivery?.attempts) ? record.delivery.attempts : 0,
+    lastError: record.delivery?.lastError,
+  }))
+  return {
+    ok: true,
+    connected,
+    transport: transportName(),
+    active,
+    pendingDelivery,
+    totalStored: records.length,
+  }
+}
+
+// --- Tab operation release and reset ---------------------------------------
+
+function releaseTabOperationEntry(entry, error) {
+  clearEntryTimer(entry)
+  detachEntryExternalSignal(entry)
+  entry.released = true
+  if (entry.state !== 'done') {
+    try { entry.controller.abort(error) } catch {}
+  }
+  entry.state = 'done'
+  return finishEntryCaller(entry, undefined, error)
+}
+
+function releaseTabOperationEntries(tabId, reason, options = {}) {
+  const state = tabOperationStates.get(tabId)
+  let released = 0
+  let aborted = 0
+  const releaseErrorFor = entry => {
+    if (typeof reason === 'function') {
+      const produced = reason(entry)
+      if (produced instanceof Error) return produced
+    }
+    if (reason instanceof Error) return reason
+    return operationInterruptedError(String(reason ?? SESSION_ENDED_INTERRUPTED_MESSAGE))
+  }
+  if (state !== undefined) {
+    const preserveActive = state.active !== null
+      && typeof options.preserveActiveMethod === 'string'
+      && state.active.method === options.preserveActiveMethod
+    const entries = []
+    if (state.active !== null && !preserveActive) entries.push(state.active)
+    for (const entry of state.queue) entries.push(entry)
+    state.queue.length = 0
+    for (const entry of entries) {
+      released += 1
+      if (releaseTabOperationEntry(entry, releaseErrorFor(entry))) aborted += 1
+    }
+    if (!preserveActive) {
+      state.released = true
+      state.active = null
+      if (tabOperationStates.get(tabId) === state) tabOperationStates.delete(tabId)
+      activeTabOperations.delete(tabId)
+      tabOperationTails.delete(tabId)
+      dragTraceByTab.delete(tabId)
+    }
+  } else {
+    activeTabOperations.delete(tabId)
+    tabOperationTails.delete(tabId)
+    dragTraceByTab.delete(tabId)
+  }
+  return { released, aborted }
+}
+
+function releaseAllTabOperations(reason, options = {}) {
+  let released = 0
+  let aborted = 0
+  for (const tabId of [...tabOperationStates.keys()]) {
+    const counts = releaseTabOperationEntries(tabId, reason, options)
+    released += counts.released
+    aborted += counts.aborted
+  }
+  return { released, aborted }
+}
+
+function releaseTablessOperations(reason) {
+  let released = 0
+  let aborted = 0
+  for (const entry of [...tablessOperationEntries]) {
+    tablessOperationEntries.delete(entry)
+    released += 1
+    const error = reason instanceof Error
+      ? reason
+      : typeof reason === 'function'
+        ? reason(entry)
+        : operationInterruptedError(String(reason ?? SESSION_ENDED_INTERRUPTED_MESSAGE))
+    if (releaseTabOperationEntry(entry, error instanceof Error ? error : operationInterruptedError())) aborted += 1
+  }
+  return { released, aborted }
+}
+
+function runBoundedPromise(promise, ms, label) {
+  if (!isReliabilityTimerAvailable()) return Promise.resolve(promise)
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      reject(new Error(String(label) + ' timed out after ' + String(ms) + ' ms'))
+    }, Math.max(1, ms))
+    Promise.resolve(promise).then(
+      value => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve(value)
+      },
+      error => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        reject(error)
+      },
+    )
+  })
+}
+
+async function detachDebuggerTargetForTab(tabId, options = {}) {
+  const target = activeDebuggerTargets.get(tabId)
+  if (target === undefined) return { debuggerDetached: false, warnings: [] }
+  activeDebuggerTargets.delete(tabId)
+  browserDialogs.delete(tabId)
+  const warnings = []
+  try {
+    if (typeof chrome === 'undefined' || chrome?.debugger?.detach === undefined) {
+      return { debuggerDetached: false, warnings }
+    }
+    await runBoundedPromise(chrome.debugger.detach(target), TAB_RESET_DETACH_TIMEOUT_MS, 'Chrome debugger detach')
+    return { debuggerDetached: true, warnings }
+  } catch (error) {
+    warnings.push('Could not detach debugger for tab ' + String(tabId) + ': ' + safeErrorText(error))
+    return { debuggerDetached: false, warnings }
+  }
+}
+
+async function resetTab(tabIdValue) {
+  const tabId = requireTabId(tabIdValue)
+  const { released, aborted } = releaseTabOperationEntries(
+    tabId,
+    operationInterruptedError(RESET_INTERRUPTED_MESSAGE),
+    { event: 'tab-reset', detail: 'tab ' + tabId },
+  )
+  const { debuggerDetached, warnings } = await detachDebuggerTargetForTab(tabId)
+  browserDialogs.delete(tabId)
+  captureSessions.delete(tabId)
+  clearTabFrameState(tabId)
+  dragTraceByTab.delete(tabId)
+  activeTabOperations.delete(tabId)
+  tabOperationTails.delete(tabId)
+  recordDiagnostic('tab-reset', {
+    detail: 'tab ' + tabId + ': released ' + released + ', aborted ' + aborted + ', detached ' + String(debuggerDetached),
+  })
+  return { tabId, released, aborted, debuggerDetached, warnings }
+}
+
+// --- Result delivery outbox ------------------------------------------------
+
+function cancelOutboxRetryTimer(id) {
+  const timer = outboxRetryTimers.get(id)
+  if (timer !== undefined) {
+    stopReliabilityTimer(timer)
+    outboxRetryTimers.delete(id)
+  }
+}
+
+function scheduleOutboxRetryTimer(id, delayMs) {
+  cancelOutboxRetryTimer(id)
+  const timer = startReliabilityTimer(() => {
+    outboxRetryTimers.delete(id)
+    requestOutboxDelivery(id)
+  }, delayMs)
+  if (timer !== undefined) outboxRetryTimers.set(id, timer)
+}
+
+function pauseOutboxForSession() {
+  for (const timer of outboxRetryTimers.values()) stopReliabilityTimer(timer)
+  outboxRetryTimers.clear()
+  rejectAllWebSocketResultWaiters(new Error('Chrome browser session ended'))
+}
+
+async function clearOutboxAndLedger() {
+  for (const timer of outboxRetryTimers.values()) stopReliabilityTimer(timer)
+  outboxRetryTimers.clear()
+  rejectAllWebSocketResultWaiters(new Error('Chrome browser session ended'))
+  const ledger = operationLedger ?? await ensureLedger().catch(() => undefined)
+  if (ledger !== undefined) {
+    try {
+      await ledger.clear()
+    } catch (error) {
+      recordDiagnostic('ledger-error', { detail: 'clear: ' + safeErrorText(error) })
+    }
+  }
+  await clearOutboxAlarm()
+  startupRecoveryTask = undefined
+  recordDiagnostic('ledger-cleared', { detail: 'explicit disconnect' })
+}
+
+async function ensureOutboxAlarm() {
+  try {
+    if (typeof chrome === 'undefined' || chrome?.alarms?.get === undefined || chrome?.alarms?.create === undefined) return
+    if (await chrome.alarms.get(OUTBOX_ALARM) === undefined) {
+      await chrome.alarms.create(OUTBOX_ALARM, { periodInMinutes: OUTBOX_ALARM_PERIOD_MINUTES })
+    }
+  } catch {
+    // Outbox retry timers still work while the worker stays alive.
+  }
+}
+
+async function clearOutboxAlarm() {
+  try {
+    if (typeof chrome === 'undefined' || chrome?.alarms?.clear === undefined) return
+    await chrome.alarms.clear(OUTBOX_ALARM)
+  } catch {
+    // best effort
+  }
+}
+
+function registerWebSocketResultWaiter(id, timeoutMs) {
+  let waiter
+  let timer
+  const cleanup = () => {
+    stopReliabilityTimer(timer)
+    const waiters = wsResultWaiters.get(id)
+    if (waiters !== undefined) {
+      waiters.delete(waiter)
+      if (waiters.size === 0 && wsResultWaiters.get(id) === waiters) wsResultWaiters.delete(id)
+    }
+  }
+  const promise = new Promise((resolve, reject) => {
+    waiter = {
+      resolve(value) { cleanup(); resolve(value) },
+      reject(error) { cleanup(); reject(error) },
+    }
+    const waiters = wsResultWaiters.get(id) ?? new Set()
+    waiters.add(waiter)
+    wsResultWaiters.set(id, waiters)
+    timer = startReliabilityTimer(() => {
+      waiter.reject(new Error('WebSocket result acknowledgement timed out after ' + String(timeoutMs) + ' ms'))
+    }, timeoutMs)
+  })
+  promise.catch(() => {})
+  return {
+    promise,
+    cancel() { waiter.reject(new Error('WebSocket result wait cancelled')) },
+  }
+}
+
+function resolveWebSocketResultAccepted(id) {
+  const waiters = wsResultWaiters.get(id)
+  if (waiters === undefined) return
+  for (const waiter of [...waiters]) waiter.resolve({ accepted: true })
+}
+
+function rejectAllWebSocketResultWaiters(error) {
+  for (const waiters of [...wsResultWaiters.values()]) {
+    for (const waiter of [...waiters]) waiter.reject(error)
+  }
+  wsResultWaiters.clear()
+}
+
+async function deliverResultOverWebSocket(session, id, payload) {
+  if (!wsReady || wsPeer === undefined || activeSession?.sessionToken !== session.sessionToken) {
+    throw new Error('WebSocket transport is not ready')
+  }
+  const waiter = registerWebSocketResultWaiter(id, WS_RESULT_ACK_TIMEOUT_MS)
+  const frame = payload.ok
+    ? { type: 'result', id, ok: true, result: payload.result }
+    : { type: 'result', id, ok: false, error: payload.error }
+  const sent = wsPeer.sendJson(frame)
+  if (!sent) {
+    waiter.cancel()
+    throw new Error('WebSocket result send failed')
+  }
+  await waiter.promise
+}
+
+async function deliverOperationResult(id) {
+  const session = activeSession
+  if (session === undefined) return
+  const ledger = await ensureStartupRecovery().catch(() => undefined)
+  if (ledger === undefined) return
+  const record = await ledger.get(id).catch(error => {
+    recordDiagnostic('ledger-error', { operationId: id, detail: 'get: ' + safeErrorText(error) })
+    return undefined
+  })
+  if (record === undefined) return
+  const delivery = isRecord(record.delivery) ? record.delivery : { state: 'pending', attempts: 0 }
+  if (delivery.state === 'delivered' || record.resultDropped === true) return
+  if (!['completed', 'failed', 'interrupted', 'cancelled'].includes(record.state)) return
+  const payload = { sessionToken: session.sessionToken, id, ok: record.state === 'completed' }
+  if (payload.ok) payload.result = record.result
+  else payload.error = { message: record.error?.message ?? 'Chrome browser operation did not complete' }
+  const timeoutMs = deliveryTimeoutMs(record)
+  let lastError
+  let deliveredVia
+  if (wsReady && wsPeer !== undefined && activeSession?.sessionToken === session.sessionToken) {
+    recordDiagnostic('delivery-attempt', { operationId: id, method: record.method, detail: 'websocket' })
+    try {
+      await deliverResultOverWebSocket(session, id, payload)
+      deliveredVia = 'websocket'
+    } catch (error) {
+      lastError = error
+      recordDiagnostic('delivery-failure', { operationId: id, method: record.method, detail: 'websocket: ' + safeErrorText(error) })
+    }
+  }
+  if (deliveredVia === undefined && activeSession?.sessionToken === session.sessionToken) {
+    recordDiagnostic('delivery-attempt', { operationId: id, method: record.method, detail: 'http' })
+    try {
+      await postJson(session.origin, RESPONSE_PATH, payload, sessionSignalFor(session), timeoutMs)
+      deliveredVia = 'http'
+    } catch (error) {
+      if (activeSession?.sessionToken !== session.sessionToken) {
+        recordDiagnostic('delivery-interrupted', { operationId: id, method: record.method, detail: safeErrorText(error) })
+        return
+      }
+      lastError = error
+      recordDiagnostic('delivery-failure', { operationId: id, method: record.method, detail: 'http: ' + safeErrorText(error) })
+    }
+  }
+  if (deliveredVia !== undefined) {
+    const deliveredAt = Date.now()
+    await updateOperationRecord(ledger, id, current => {
+      const previous = isRecord(current.delivery) ? current.delivery : { attempts: 0 }
+      return {
+        ...current,
+        delivery: {
+          ...previous,
+          state: 'delivered',
+          attempts: (Number.isFinite(previous.attempts) ? previous.attempts : 0) + 1,
+          lastAttemptAt: deliveredAt,
+          deliveredAt,
+          via: deliveredVia,
+          nextAttemptAt: undefined,
+          lastError: undefined,
+        },
+      }
+    })
+    recordDiagnostic('delivery-success', { operationId: id, method: record.method, detail: deliveredVia })
+    return
+  }
+  if (activeSession?.sessionToken !== session.sessionToken) return
+  if (lastError === undefined) lastError = new Error('Result delivery failed')
+  const failedAt = Date.now()
+  let scheduled
+  await updateOperationRecord(ledger, id, current => {
+    const previous = isRecord(current.delivery) ? current.delivery : { attempts: 0 }
+    const attemptsBefore = Number.isFinite(previous.attempts) ? previous.attempts : 0
+    const attempts = attemptsBefore + 1
+    const delay = outboxRetryDelayMs(attemptsBefore)
+    scheduled = { attempts, delay, nextAttemptAt: failedAt + delay }
+    return {
+      ...current,
+      delivery: {
+        ...previous,
+        state: 'pending',
+        attempts,
+        lastAttemptAt: failedAt,
+        nextAttemptAt: failedAt + delay,
+        lastError: safeErrorText(lastError, 500),
+      },
+    }
+  })
+  if (scheduled === undefined) {
+    const delay = outboxRetryDelayMs(0)
+    scheduled = { attempts: 1, delay, nextAttemptAt: failedAt + delay }
+  }
+  scheduleOutboxRetryTimer(id, scheduled.delay)
+  void ensureOutboxAlarm()
+  recordDiagnostic('outbox-retry', {
+    operationId: id,
+    method: record.method,
+    detail: 'attempt ' + String(scheduled.attempts) + ' failed; retry in ' + String(scheduled.delay) + ' ms',
+  })
+}
+
+function runOutboxFor(id) {
+  const existing = outboxInFlight.get(id)
+  if (existing !== undefined) return existing
+  const task = deliverOperationResult(id).catch(error => {
+    recordDiagnostic('delivery-error', { operationId: id, detail: safeErrorText(error) })
+  }).finally(() => {
+    if (outboxInFlight.get(id) === task) outboxInFlight.delete(id)
+  })
+  outboxInFlight.set(id, task)
+  return task
+}
+
+function requestOutboxDelivery(id) {
+  cancelOutboxRetryTimer(id)
+  void runOutboxFor(id)
+}
+
+async function kickOutbox({ reason = 'manual', immediate = false, onlyDue = false } = {}) {
+  const ledger = await ensureStartupRecovery().catch(() => undefined)
+  if (ledger === undefined) return 0
+  let pending
+  try {
+    pending = await ledger.pendingDeliveries()
+  } catch (error) {
+    recordDiagnostic('outbox-error', { detail: 'pendingDeliveries: ' + safeErrorText(error) })
+    return 0
+  }
+  const list = (Array.isArray(pending) ? pending : []).filter(record => record && typeof record.id === 'string')
+  const now = Date.now()
+  for (const record of list) {
+    if (immediate) {
+      cancelOutboxRetryTimer(record.id)
+      if (!outboxInFlight.has(record.id)) requestOutboxDelivery(record.id)
+    } else if (onlyDue) {
+      const nextAttemptAt = record.delivery?.nextAttemptAt
+      if (Number.isFinite(nextAttemptAt) && nextAttemptAt > now) {
+        scheduleOutboxRetryTimer(record.id, nextAttemptAt - now)
+      } else if (!outboxInFlight.has(record.id)) {
+        requestOutboxDelivery(record.id)
+      }
+    } else {
+      cancelOutboxRetryTimer(record.id)
+      if (!outboxInFlight.has(record.id)) requestOutboxDelivery(record.id)
+    }
+  }
+  if (list.length > 0 && activeSession !== undefined) void ensureOutboxAlarm()
+  recordDiagnostic('outbox-kick', { detail: reason + ': ' + String(list.length) + ' pending' })
+  return list.length
+}
+
+async function ensureDuplicateDelivery(id) {
+  const ledger = await ensureStartupRecovery().catch(() => undefined)
+  if (ledger === undefined) return
+  const record = await ledger.get(id).catch(() => undefined)
+  if (record === undefined) return
+  if (record.state === 'completed' || record.state === 'failed' || record.state === 'interrupted') {
+    const delivery = isRecord(record.delivery) ? record.delivery : {}
+    if (delivery.state !== 'delivered' && record.resultDropped !== true) requestOutboxDelivery(id)
+  }
+}
+
+// --- Command acknowledgement and WebSocket transport ------------------------
+
+function acknowledgeIncomingCommand(id, transport) {
+  if (typeof id !== 'string' || id === '') return
+  if (transport === 'websocket' && wsReady && wsPeer !== undefined) {
+    let sent = false
+    try { sent = wsPeer.sendJson({ type: 'ack', ids: [id] }) } catch { sent = false }
+    if (sent) {
+      pendingAcks.delete(id)
+      recordDiagnostic('ack', { operationId: id, detail: 'websocket' })
+      return
+    }
+  }
+  pendingAcks.add(id)
+  if (pendingAcks.size > MAX_PENDING_ACKS * 2) {
+    pendingAcks.delete(pendingAcks.values().next().value)
+  }
+  recordDiagnostic('ack', { operationId: id, detail: transport === 'websocket' ? 'websocket-pending' : 'poll' })
+}
+
+function takePendingAcks() {
+  if (pendingAcks.size === 0) return []
+  return [...pendingAcks].slice(0, MAX_PENDING_ACKS)
+}
+
+function confirmPendingAcks(ids) {
+  for (const id of ids) pendingAcks.delete(id)
+}
+
+function flushPendingAcks() {
+  if (!wsReady || wsPeer === undefined || pendingAcks.size === 0) return
+  while (pendingAcks.size > 0) {
+    const batch = takePendingAcks()
+    if (batch.length === 0) break
+    let sent = false
+    try { sent = wsPeer.sendJson({ type: 'ack', ids: batch }) } catch { sent = false }
+    if (!sent) break
+    confirmPendingAcks(batch)
+    for (const id of batch) recordDiagnostic('ack', { operationId: id, detail: 'websocket' })
+  }
+}
+
+function webSocketFeatureAvailable(session) {
+  return session !== undefined
+    && Array.isArray(session.features)
+    && session.features.includes('websocket')
+    && typeof globalThis.WebSocket === 'function'
+}
+
+function clearWsReconnectTimer() {
+  if (wsReconnectTimer !== undefined) {
+    stopReliabilityTimer(wsReconnectTimer)
+    wsReconnectTimer = undefined
+  }
+}
+
+function handleWebSocketClosed(generation, session, token, info = {}) {
+  if (generation !== wsGeneration) return
+  if (wsClosedGeneration === generation) return
+  wsClosedGeneration = generation
+  const wasReady = wsReady === true || info.wasReady === true
+  wsConnecting = false
+  wsReady = false
+  wsPeer = undefined
+  wsSessionToken = undefined
+  rejectAllWebSocketResultWaiters(new Error('WebSocket connection closed'))
+  recordDiagnostic('ws-close', {
+    detail: (info.reason ? safeErrorText(info.reason) : 'closed') + (wasReady ? ' (authenticated)' : ' (before ready)'),
+  })
+  if (wasReady) recordDiagnostic('ws-disconnect', { detail: 'falling back to polling' })
+  if (activeSession === undefined || activeSession.sessionToken !== token) {
+    setTransportMode('none')
+    return
+  }
+  setTransportMode('poll')
+  startPollLoop(activeSession)
+  if (webSocketFeatureAvailable(activeSession) && activeSession.sessionToken === token) {
+    const delayMs = WS_RECONNECT_BACKOFF_MS[Math.min(wsReconnectAttempt, WS_RECONNECT_BACKOFF_MS.length - 1)]
+    wsReconnectAttempt += 1
+    clearWsReconnectTimer()
+    wsReconnectTimer = startReliabilityTimer(() => {
+      wsReconnectTimer = undefined
+      if (activeSession !== undefined && activeSession.sessionToken === token) {
+        maybeStartWebSocket(activeSession, { immediate: true })
+      }
+    }, delayMs)
+  }
+}
+
+function handleWebSocketFrame(frame, session) {
+  if (!isRecord(frame) || typeof frame.type !== 'string') return
+  if (frame.type === 'command') {
+    const command = frame.command
+    void receiveBrowserCommand(session, command, { transport: 'websocket' }).catch(error => {
+      recordDiagnostic('command-error', {
+        operationId: isRecord(command) && typeof command.id === 'string' ? command.id : undefined,
+        method: isRecord(command) && typeof command.method === 'string' ? command.method : undefined,
+        detail: safeErrorText(error),
+      })
+    })
+    return
+  }
+  if (frame.type === 'cancel') {
+    handleCancelledCommandIds(Array.isArray(frame.ids) ? frame.ids : [], 'websocket')
+    return
+  }
+  if (frame.type === 'result-accepted') {
+    if (typeof frame.id === 'string') resolveWebSocketResultAccepted(frame.id)
+    return
+  }
+  if (frame.type === 'error') {
+    recordDiagnostic('ws-error', { detail: typeof frame.error === 'string' ? frame.error : 'WebSocket error frame' })
+  }
+}
+
+function maybeStartWebSocket(session, options = {}) {
+  if (session === undefined || activeSession === undefined || activeSession.sessionToken !== session.sessionToken) return
+  if (!webSocketFeatureAvailable(session)) return
+  if (wsReady || wsConnecting) return
+  if (wsReconnectTimer !== undefined && options.immediate !== true) return
+  clearWsReconnectTimer()
+  if (typeof connectExtensionSocket !== 'function') return
+  const generation = ++wsGeneration
+  const token = session.sessionToken
+  wsSessionToken = token
+  wsConnecting = true
+  let task
+  try {
+    task = connectExtensionSocket({
+      origin: session.origin,
+      sessionToken: token,
+      WebSocketImpl: globalThis.WebSocket,
+      timeoutMs: 15_000,
+      heartbeatMs: 20_000,
+      onMessage: frame => {
+        if (generation !== wsGeneration || activeSession?.sessionToken !== token) return
+        handleWebSocketFrame(frame, session)
+      },
+      onClose: info => {
+        handleWebSocketClosed(generation, session, token, info)
+      },
+    })
+  } catch (error) {
+    wsConnecting = false
+    handleWebSocketClosed(generation, session, token, { code: 0, reason: safeErrorText(error), wasReady: false })
+    return
+  }
+  Promise.resolve(task).then(peer => {
+    if (generation !== wsGeneration || activeSession?.sessionToken !== token) {
+      try { peer?.close?.(1000, 'stale') } catch {}
+      return
+    }
+    wsConnecting = false
+    wsPeer = peer
+    wsReady = true
+    wsReconnectAttempt = 0
+    recordDiagnostic('ws-connect', { detail: 'authenticated' })
+    stopPollLoop('WebSocket transport active')
+    setTransportMode('websocket')
+    flushPendingAcks()
+    void kickOutbox({ reason: 'websocket-ready' })
+  }, error => {
+    wsConnecting = false
+    handleWebSocketClosed(generation, session, token, { code: 0, reason: safeErrorText(error), wasReady: false })
+  })
+}
+
+function stopWebSocketTransport(reason = 'session-ended') {
+  const hadActivity = wsPeer !== undefined || wsReady || wsConnecting || wsReconnectTimer !== undefined
+  wsGeneration += 1
+  wsReconnectAttempt = 0
+  clearWsReconnectTimer()
+  const peer = wsPeer
+  wsPeer = undefined
+  wsReady = false
+  wsConnecting = false
+  wsSessionToken = undefined
+  rejectAllWebSocketResultWaiters(new Error('WebSocket transport stopped'))
+  if (peer !== undefined) {
+    try { peer.close?.(1000, 'transport stopped') } catch {}
+  }
+  setTransportMode('none')
+  if (hadActivity) recordDiagnostic('ws-close', { detail: 'stopped: ' + reason })
+}
+
 async function postJson(origin, path, payload, sessionSignal, timeoutMs = 10_000) {
   const controller = new AbortController()
   const abortFromSession = () => controller.abort(sessionSignal.reason)
@@ -1960,17 +3028,23 @@ async function requestPairTokenFromWorker(origin, pairingCode) {
 }
 
 async function pairWithDsh(origin, pairingCode) {
-  await disconnect()
+  // Reconnecting after an unexpected session loss must keep the operation
+  // ledger and its pending result deliveries; an explicit disconnect clears it.
+  await disconnect({ preserveLedger: activeSession === undefined })
   const pairToken = await requestPairTokenFromWorker(origin, pairingCode)
   const result = await postJson(origin, CONNECT_PATH, { pairToken })
   if (!isRecord(result) || result.protocol !== 1 || typeof result.sessionToken !== 'string') {
     throw new Error('DSH Web returned an invalid browser session')
   }
-  activeSession = { origin, sessionToken: result.sessionToken }
+  const features = Array.isArray(result.features) ? result.features.filter(feature => typeof feature === 'string') : []
+  activeSession = { origin, sessionToken: result.sessionToken, features }
   await chrome.storage.session.set({ [SESSION_KEY]: activeSession })
   stopReconnect()
   startKeepalive()
   startPollLoop(activeSession)
+  setTransportMode('poll')
+  maybeStartWebSocket(activeSession)
+  void kickOutbox({ reason: 'paired' })
 }
 
 /** Create the heartbeat alarm once; alarms persist and wake a suspended service worker. */
@@ -2016,6 +3090,13 @@ function startPollLoop(session) {
   pollTask = task
 }
 
+function stopPollLoop(reason = 'Polling stopped') {
+  const controller = pollController
+  pollController = undefined
+  pollTask = undefined
+  if (controller !== undefined) controller.abort(new Error(reason))
+}
+
 let inFlightCommands = 0
 const commandSlotWaiters = []
 
@@ -2049,53 +3130,35 @@ async function pollLoop(session, signal) {
 async function pollWorker(session, signal) {
   let failures = 0
   while (!signal.aborted && activeSession?.sessionToken === session.sessionToken) {
+    const acknowledgementIds = takePendingAcks()
     try {
       const value = await postJson(
         session.origin,
         POLL_PATH,
-        { sessionToken: session.sessionToken },
+        {
+          sessionToken: session.sessionToken,
+          protocol: 2,
+          ...(acknowledgementIds.length > 0 ? { acknowledged: acknowledgementIds } : {}),
+        },
         signal,
         POLL_TIMEOUT_MS,
       )
       failures = 0
-      for (const id of Array.isArray(value?.cancelled) ? value.cancelled : []) {
-        if (typeof id !== 'string') continue
-        if (completedCommandIds.has(id)) continue
-        const controller = commandControllers.get(id)
-        if (controller !== undefined) controller.abort(new Error('Browser operation was cancelled by DSH'))
-        else cancelledCommandIds.add(id)
-      }
+      if (acknowledgementIds.length > 0) confirmPendingAcks(acknowledgementIds)
+      handleCancelledCommandIds(Array.isArray(value?.cancelled) ? value.cancelled : [], 'poll')
       const commands = Array.isArray(value?.commands)
         ? value.commands
         : value?.command == null ? [] : [value.command]
       for (const command of commands) {
-        // Dispatch without blocking this worker: take an execution slot, run the
-        // command, then release the slot. The worker polls again immediately.
-        void (async () => {
-          // Dialog control must reach Chrome even when every normal slot is occupied.
-          const usesSlot = !isBrowserDialogCommand(command?.method)
-          if (usesSlot) await acquireCommandSlot()
-          if (cancelledCommandIds.delete(command.id) || signal.aborted) {
-            if (usesSlot) releaseCommandSlot()
-            return
-          }
-          const commandController = new AbortController()
-          const abortCommand = () => commandController.abort(signal.reason ?? new Error('Browser session ended'))
-          signal.addEventListener('abort', abortCommand, { once: true })
-          commandControllers.set(command.id, commandController)
-          try {
-            await handleBrowserRequest(session, command, signal, commandController.signal)
-          } catch {
-            // handleBrowserRequest already reports failures to the host.
-          } finally {
-            signal.removeEventListener('abort', abortCommand)
-            commandControllers.delete(command.id)
-            cancelledCommandIds.delete(command.id)
-            completedCommandIds.add(command.id)
-            if (completedCommandIds.size > 512) completedCommandIds.delete(completedCommandIds.values().next().value)
-            if (usesSlot) releaseCommandSlot()
-          }
-        })()
+        // Dispatch without blocking this worker. receiveBrowserCommand acks,
+        // dedupes, takes a slot when needed, executes, and schedules delivery.
+        void receiveBrowserCommand(session, command, { transport: 'poll' }).catch(error => {
+          recordDiagnostic('command-error', {
+            operationId: isRecord(command) && typeof command.id === 'string' ? command.id : undefined,
+            method: isRecord(command) && typeof command.method === 'string' ? command.method : undefined,
+            detail: safeErrorText(error),
+          })
+        })
       }
     } catch (error) {
       if (signal.aborted || activeSession?.sessionToken !== session.sessionToken) break
@@ -2117,47 +3180,341 @@ async function pollWorker(session, signal) {
   }
 }
 
-async function handleBrowserRequest(session, command, signal, commandSignal) {
-  if (!isRecord(command) || typeof command.id !== 'string' || typeof command.method !== 'string'
-    || !isRecord(command.params ?? {})) {
+function completeIncomingCommand(id, method) {
+  commandRegistry.set(id, { state: 'done', method, at: Date.now() })
+  completedCommandIds.add(id)
+  if (completedCommandIds.size > 512) completedCommandIds.delete(completedCommandIds.values().next().value)
+  cancelledCommandIds.delete(id)
+  if (commandRegistry.size > 1024) {
+    for (const [key, value] of commandRegistry) {
+      if (value.state === 'done') { commandRegistry.delete(key); break }
+    }
+  }
+}
+
+function handleCancelledCommandIds(ids, source = 'poll') {
+  for (const id of Array.isArray(ids) ? ids : []) {
+    if (typeof id !== 'string' || id === '') continue
+    if (completedCommandIds.has(id)) continue
+    const controller = commandControllers.get(id)
+    if (controller !== undefined) {
+      try { controller.abort(operationCancelledError()) } catch {}
+    } else {
+      cancelledCommandIds.add(id)
+      if (cancelledCommandIds.size > 512) cancelledCommandIds.delete(cancelledCommandIds.values().next().value)
+    }
+    recordDiagnostic('cancel-received', { operationId: id, detail: source })
+  }
+}
+
+async function reportInvalidBrowserCommand(session, command, transport) {
+  const id = isRecord(command) && typeof command.id === 'string' ? command.id : 'invalid'
+  const error = { message: 'DSH sent an invalid browser command' }
+  if (transport === 'websocket' && wsReady && wsPeer !== undefined) {
+    try {
+      if (wsPeer.sendJson({ type: 'result', id, ok: false, error })) return
+    } catch {}
+  }
+  try {
     await postJson(session.origin, RESPONSE_PATH, {
       sessionToken: session.sessionToken,
-      id: typeof command?.id === 'string' ? command.id : 'invalid',
+      id,
       ok: false,
-      error: { message: 'DSH sent an invalid browser command' },
-    }, signal).catch(() => {})
+      error,
+    }, sessionSignalFor(session), DELIVERY_TIMEOUT_MS)
+  } catch {
+    // Best effort: an invalid command cannot be stored in the ledger.
+  }
+}
+
+function classifyBrowserOperationFailure(error, commandSignal) {
+  const code = error?.code ?? commandSignal?.reason?.code
+  if (code === 'operation-cancelled') return 'cancelled'
+  if (code === 'operation-timeout' || code === 'debugger-command-timeout' || code === 'operation-interrupted') {
+    return 'interrupted'
+  }
+  if (commandSignal?.aborted) {
+    const reasonCode = commandSignal.reason?.code
+    if (reasonCode === 'operation-cancelled') return 'cancelled'
+    if (reasonCode === 'operation-interrupted') return 'interrupted'
+  }
+  return 'failed'
+}
+
+async function markBrowserOperationCancelled(ledger, id, method) {
+  if (ledger === undefined) return
+  const at = Date.now()
+  await updateOperationRecord(ledger, id, record => operationStageRecord(record, 'cancelled', {
+    state: 'cancelled',
+    error: { message: CANCELLED_BY_DSH_MESSAGE },
+    completedAt: at,
+    resultDropped: true,
+    delivery: {
+      ...(isRecord(record.delivery) ? record.delivery : { attempts: 0 }),
+      state: 'unavailable',
+      nextAttemptAt: undefined,
+    },
+  }, at))
+  recordDiagnostic('execute-error', {
+    operationId: id,
+    method,
+    detail: 'cancelled before execution',
+  })
+}
+
+async function markBrowserOperationInterrupted(ledger, id, method, error) {
+  if (ledger === undefined) return
+  const at = Date.now()
+  const message = error instanceof Error ? error.message : String(error)
+  await updateOperationRecord(ledger, id, record => operationStageRecord(record, 'interrupted', {
+    state: 'interrupted',
+    error: { message },
+    completedAt: at,
+    delivery: {
+      ...(isRecord(record.delivery) ? record.delivery : { attempts: 0 }),
+      state: 'pending',
+      nextAttemptAt: undefined,
+    },
+  }, at))
+  recordDiagnostic('execute-error', { operationId: id, method, detail: 'interrupted before execution: ' + safeErrorText(error) })
+  requestOutboxDelivery(id)
+}
+
+async function receiveBrowserCommand(session, command, options = {}) {
+  const transport = options.transport === 'websocket' ? 'websocket' : 'poll'
+  // Ack on receipt: over WS immediately, or in the next poll body.
+  if (isRecord(command) && typeof command.id === 'string') acknowledgeIncomingCommand(command.id, transport)
+  if (!isRecord(command) || typeof command.id !== 'string' || typeof command.method !== 'string'
+    || !isRecord(command.params ?? {})) {
+    await reportInvalidBrowserCommand(session, command, transport)
     return
   }
-  const dragTabId = command.method === 'page.drag' && Number.isSafeInteger(command.params?.tabId)
+  const id = command.id
+  const method = command.method
+  // Dedupe duplicates already seen in this worker (and terminal ids from the
+  // previous worker before the ledger record is read).
+  if (commandRegistry.has(id) || completedCommandIds.has(id)) {
+    recordDiagnostic('duplicate-skipped', { operationId: id, method, detail: transport })
+    await ensureDuplicateDelivery(id)
+    return
+  }
+  commandRegistry.set(id, { state: 'received', method, at: Date.now() })
+  try {
+    let ledger = await ensureStartupRecovery().catch(() => undefined)
+    if (ledger === undefined) ledger = await ensureLedger().catch(() => undefined)
+    if (ledger !== undefined) {
+      const existing = await ledger.get(id).catch(error => {
+        recordDiagnostic('ledger-error', { operationId: id, detail: 'get: ' + safeErrorText(error) })
+        return undefined
+      })
+      if (existing !== undefined) {
+        completeIncomingCommand(id, method)
+        recordDiagnostic('duplicate-skipped', { operationId: id, method, detail: 'ledger-' + transport })
+        await ensureDuplicateDelivery(id)
+        return
+      }
+      const tabId = Number.isSafeInteger(command.params?.tabId) ? command.params.tabId : undefined
+      const timeoutMs = Number.isFinite(command.timeoutMs) && command.timeoutMs > 0 ? command.timeoutMs : undefined
+      await ledger.create({ id, method, tabId, timeoutMs }).catch(error => {
+        recordDiagnostic('ledger-error', { operationId: id, detail: 'create: ' + safeErrorText(error) })
+      })
+    }
+    recordDiagnostic('command-received', { operationId: id, method, detail: transport + (ledger === undefined ? ' (memory only)' : '') })
+
+    if (cancelledCommandIds.delete(id)) {
+      await markBrowserOperationCancelled(ledger, id, method)
+      completeIncomingCommand(id, method)
+      return
+    }
+    const sessionSignal = sessionSignalFor(session)
+    if (sessionSignal.aborted) {
+      const reason = sessionSignal.reason instanceof Error ? sessionSignal.reason : operationInterruptedError()
+      await markBrowserOperationInterrupted(ledger, id, method, reason)
+      completeIncomingCommand(id, method)
+      return
+    }
+
+    // Dialog control and recovery commands bypass the 32-command semaphore.
+    const bypassSlot = isQueueBypassCommand(method)
+    let slotHeld = false
+    if (!bypassSlot) {
+      await acquireCommandSlot()
+      slotHeld = true
+    }
+    if (cancelledCommandIds.delete(id)) {
+      if (slotHeld) { releaseCommandSlot(); slotHeld = false }
+      await markBrowserOperationCancelled(ledger, id, method)
+      completeIncomingCommand(id, method)
+      return
+    }
+    if (sessionSignal.aborted) {
+      if (slotHeld) { releaseCommandSlot(); slotHeld = false }
+      const reason = sessionSignal.reason instanceof Error ? sessionSignal.reason : operationInterruptedError()
+      await markBrowserOperationInterrupted(ledger, id, method, reason)
+      completeIncomingCommand(id, method)
+      return
+    }
+
+    const commandController = new AbortController()
+    commandControllers.set(id, commandController)
+    const abortFromSession = () => {
+      const reason = sessionSignal.reason instanceof Error ? sessionSignal.reason : operationInterruptedError()
+      try { commandController.abort(reason) } catch {}
+    }
+    sessionSignal.addEventListener('abort', abortFromSession, { once: true })
+    try {
+      await handleBrowserRequest(session, command, sessionSignal, commandController.signal, { transport, ledger })
+    } catch (error) {
+      recordDiagnostic('command-error', { operationId: id, method, detail: safeErrorText(error) })
+    } finally {
+      sessionSignal.removeEventListener('abort', abortFromSession)
+      if (commandControllers.get(id) === commandController) commandControllers.delete(id)
+      if (slotHeld) releaseCommandSlot()
+      completeIncomingCommand(id, method)
+    }
+  } catch (error) {
+    recordDiagnostic('command-error', { operationId: id, method, detail: safeErrorText(error) })
+    completeIncomingCommand(id, method)
+  }
+}
+
+async function handleBrowserRequest(session, command, signal, commandSignal, meta = {}) {
+  if (!isRecord(command) || typeof command.id !== 'string' || typeof command.method !== 'string'
+    || !isRecord(command.params ?? {})) {
+    await reportInvalidBrowserCommand(session, command, meta.transport)
+    return
+  }
+  const id = command.id
+  const method = command.method
+  const dragTabId = method === 'page.drag' && Number.isSafeInteger(command.params?.tabId)
     ? command.params.tabId
     : undefined
-  const dragTraceId = dragTabId === undefined ? undefined : command.id
+  const dragTraceId = dragTabId === undefined ? undefined : id
   if (dragTraceId !== undefined) {
     dragTraceByTab.set(dragTabId, dragTraceId)
     logDragTrace(dragTraceId, 'command-received')
   }
+  let ledger = meta.ledger
+  if (ledger === undefined) {
+    ledger = await ensureStartupRecovery().catch(() => undefined)
+    if (ledger === undefined) ledger = await ensureLedger().catch(() => undefined)
+  }
+  if (ledger === undefined) {
+    // The durable ledger could not be opened: keep the legacy direct path.
+    try {
+      if (dragTraceId !== undefined) logDragTrace(dragTraceId, 'operation-start')
+      const result = await executeBrowserOperation(method, command.params ?? {}, commandSignal, {
+        operationId: id,
+        timeoutMs: command.timeoutMs,
+      })
+      if (dragTraceId !== undefined) logDragTrace(dragTraceId, 'operation-finished')
+      await postJson(session.origin, RESPONSE_PATH, {
+        sessionToken: session.sessionToken,
+        id,
+        ok: true,
+        result,
+      }, signal, responseTimeoutMs(method, result))
+    } catch (error) {
+      if (dragTraceId !== undefined) logDragTrace(dragTraceId, 'operation-or-response-error', {
+        error: String(error instanceof Error ? error.message : error).slice(0, 200),
+      })
+      await postJson(session.origin, RESPONSE_PATH, {
+        sessionToken: session.sessionToken,
+        id,
+        ok: false,
+        error: { message: error instanceof Error ? error.message : String(error) },
+      }, signal).catch(() => {})
+    } finally {
+      if (dragTraceId !== undefined) {
+        if (dragTraceByTab.get(dragTabId) === dragTraceId) dragTraceByTab.delete(dragTabId)
+        logDragTrace(dragTraceId, 'command-finished')
+      }
+    }
+    return
+  }
+  await ledger.create({
+    id,
+    method,
+    tabId: Number.isSafeInteger(command.params?.tabId) ? command.params.tabId : undefined,
+    timeoutMs: Number.isFinite(command.timeoutMs) && command.timeoutMs > 0 ? command.timeoutMs : undefined,
+  }).catch(() => {})
+  const startedAt = Date.now()
+  await updateOperationRecord(ledger, id, record => operationStageRecord(record, 'running', {
+    state: 'running',
+    startedAt: record.startedAt ?? startedAt,
+    error: undefined,
+    completedAt: undefined,
+  }, startedAt))
+  recordDiagnostic('execute-start', { operationId: id, method })
+  let result
+  let failure
   try {
     if (dragTraceId !== undefined) logDragTrace(dragTraceId, 'operation-start')
-    const result = await executeBrowserOperation(command.method, command.params ?? {}, commandSignal)
+    result = await executeBrowserOperation(method, command.params ?? {}, commandSignal, {
+      operationId: id,
+      timeoutMs: command.timeoutMs,
+      transport: meta.transport,
+    })
     if (dragTraceId !== undefined) logDragTrace(dragTraceId, 'operation-finished')
-    if (dragTraceId !== undefined) logDragTrace(dragTraceId, 'response-post-start')
-    await postJson(session.origin, RESPONSE_PATH, {
-      sessionToken: session.sessionToken,
-      id: command.id,
-      ok: true,
-      result,
-    }, signal, responseTimeoutMs(command.method, result))
-    if (dragTraceId !== undefined) logDragTrace(dragTraceId, 'response-post-finished')
   } catch (error) {
+    failure = error
     if (dragTraceId !== undefined) logDragTrace(dragTraceId, 'operation-or-response-error', {
       error: String(error instanceof Error ? error.message : error).slice(0, 200),
     })
-    await postJson(session.origin, RESPONSE_PATH, {
-      sessionToken: session.sessionToken,
-      id: command.id,
-      ok: false,
-      error: { message: error instanceof Error ? error.message : String(error) },
-    }, signal).catch(() => {})
+  }
+  try {
+    if (failure === undefined) {
+      const completedAt = Date.now()
+      await updateOperationRecord(ledger, id, record => operationStageRecord(record, 'completed', {
+        state: 'completed',
+        result,
+        error: undefined,
+        completedAt,
+        delivery: {
+          ...(isRecord(record.delivery) ? record.delivery : { attempts: 0 }),
+          state: 'pending',
+          nextAttemptAt: undefined,
+          lastError: undefined,
+        },
+      }, completedAt))
+      recordDiagnostic('execute-finish', { operationId: id, method })
+      // Delivery happens in the outbox, so a slow DSH response never turns a
+      // completed action into a failed one.
+      requestOutboxDelivery(id)
+    } else {
+      const completedAt = Date.now()
+      const classification = classifyBrowserOperationFailure(failure, commandSignal)
+      const message = failure instanceof Error ? failure.message : String(failure)
+      if (classification === 'cancelled') {
+        await updateOperationRecord(ledger, id, record => operationStageRecord(record, 'cancelled', {
+          state: 'cancelled',
+          error: { message },
+          completedAt,
+          resultDropped: true,
+          delivery: {
+            ...(isRecord(record.delivery) ? record.delivery : { attempts: 0 }),
+            state: 'unavailable',
+            nextAttemptAt: undefined,
+          },
+        }, completedAt))
+        recordDiagnostic('execute-error', { operationId: id, method, detail: 'cancelled: ' + safeErrorText(failure) })
+      } else {
+        const state = classification === 'interrupted' ? 'interrupted' : 'failed'
+        await updateOperationRecord(ledger, id, record => operationStageRecord(record, state, {
+          state,
+          error: { message },
+          completedAt,
+          delivery: {
+            ...(isRecord(record.delivery) ? record.delivery : { attempts: 0 }),
+            state: 'pending',
+            nextAttemptAt: undefined,
+            lastError: undefined,
+          },
+        }, completedAt))
+        recordDiagnostic('execute-error', { operationId: id, method, detail: state + ': ' + safeErrorText(failure) })
+        requestOutboxDelivery(id)
+      }
+    }
   } finally {
     if (dragTraceId !== undefined) {
       if (dragTraceByTab.get(dragTabId) === dragTraceId) dragTraceByTab.delete(dragTabId)
@@ -2250,12 +3607,19 @@ async function attemptAutoReconnect() {
 async function clearSession(session, options = {}) {
   if (activeSession?.sessionToken !== session.sessionToken) return
   activeSession = undefined
-  completedCommandIds.clear()
-  cancelledCommandIds.clear()
-  pollController?.abort(new Error('Chrome browser session ended'))
+  const sessionError = operationInterruptedError(SESSION_ENDED_INTERRUPTED_MESSAGE)
+  abortSessionOperations(sessionError)
+  releaseAllTabOperations(sessionError)
+  releaseTablessOperations(sessionError)
+  stopWebSocketTransport('session-ended')
+  stopPollLoop('Chrome browser session ended')
+  pauseOutboxForSession()
+  clearInMemoryCommandState()
   stopKeepalive()
   await detachAllDebuggerTargets()
   await chrome.storage.session.remove(SESSION_KEY)
+  // The ledger and pending deliveries survive an unexpected session loss so
+  // they can be delivered after reconnect.
   if (options.autoReconnect !== false) {
     const settings = await readConnectionSettings().catch(() => undefined)
     if (settings?.autoConnect === true && PAIRING_CODE_PATTERN.test(settings.pairingCode)) {
@@ -2266,15 +3630,21 @@ async function clearSession(session, options = {}) {
   }
 }
 
-async function disconnect() {
+async function disconnect(options = {}) {
+  const preserveLedger = options.preserveLedger === true
   const session = activeSession
   const previousPoll = pollTask
   activeSession = undefined
-  completedCommandIds.clear()
-  cancelledCommandIds.clear()
-  pollController?.abort(new Error('Disconnected by user'))
+  const sessionError = operationInterruptedError(SESSION_ENDED_INTERRUPTED_MESSAGE)
+  abortSessionOperations(sessionError)
+  releaseAllTabOperations(sessionError)
+  releaseTablessOperations(sessionError)
+  stopWebSocketTransport('disconnected')
+  stopPollLoop('Disconnected by user')
+  pauseOutboxForSession()
+  clearInMemoryCommandState()
   stopKeepalive()
-  pollController = undefined
+  if (!preserveLedger) await clearOutboxAndLedger()
   await detachAllDebuggerTargets()
   await chrome.storage.session.remove(SESSION_KEY)
   if (session !== undefined) {
@@ -2287,11 +3657,21 @@ async function disconnect() {
 async function restoreSession() {
   if (restoreTask !== undefined) return restoreTask
   restoreTask = chrome.storage.session.get(SESSION_KEY).then(async value => {
-    const session = value[SESSION_KEY]
-    if (isRecord(session) && typeof session.origin === 'string' && typeof session.sessionToken === 'string') {
-      activeSession = session
+    const stored = value[SESSION_KEY]
+    if (isRecord(stored) && typeof stored.origin === 'string' && typeof stored.sessionToken === 'string') {
+      const previousToken = activeSession?.sessionToken
+      const sessionChanged = activeSession === undefined || previousToken !== stored.sessionToken
+      activeSession = {
+        ...stored,
+        features: Array.isArray(stored.features) ? stored.features.filter(feature => typeof feature === 'string') : [],
+      }
       startKeepalive()
-      if (pollTask === undefined) startPollLoop(session)
+      if (!wsReady && pollTask === undefined) startPollLoop(activeSession)
+      if (sessionChanged) {
+        setTransportMode(wsReady ? 'websocket' : 'poll')
+        void kickOutbox({ reason: 'session-restored' })
+      }
+      maybeStartWebSocket(activeSession)
       return
     }
     stopKeepalive()
@@ -2309,6 +3689,24 @@ async function restoreSession() {
     restoreTask = undefined
   })
   return restoreTask
+}
+
+/** Open the durable ledger, recover stale operations, and rearm the outbox alarm. */
+async function initializeReliability() {
+  if (reliabilityInitTask !== undefined) return reliabilityInitTask
+  reliabilityInitTask = (async () => {
+    await ensureStartupRecovery().catch(() => undefined)
+    await ensureOutboxAlarm()
+    try {
+      await restoreSession()
+    } catch (error) {
+      recordDiagnostic('startup-error', { detail: 'restoreSession: ' + safeErrorText(error) })
+    }
+    if (activeSession !== undefined) maybeStartWebSocket(activeSession)
+  })().catch(error => {
+    recordDiagnostic('startup-error', { detail: safeErrorText(error) })
+  })
+  return reliabilityInitTask
 }
 
 function normalizeSequenceCommand(params, defaultDelayMs = DEFAULT_BEHAVIOR_SETTINGS.sequenceDelayMs) {
@@ -2845,48 +4243,292 @@ async function runBrowserDialogCommand(method, params, signal) {
   return { tabId, status: accept ? 'accepted' : 'dismissed' }
 }
 
-function executeBrowserOperation(method, params, signal) {
+function nextOperationEntryId() {
+  tabOperationEntrySeq += 1
+  return 'local-' + String(tabOperationEntrySeq)
+}
+
+function createOperationEntry(tabId, method, params, externalSignal, options = {}) {
+  const operationId = typeof options.operationId === 'string' && options.operationId !== '' ? options.operationId : undefined
+  return {
+    id: operationId ?? nextOperationEntryId(),
+    operationId,
+    method,
+    tabId,
+    params,
+    externalSignal,
+    controller: new AbortController(),
+    timer: undefined,
+    watchdogMs: commandWatchdogMs(method, options.timeoutMs),
+    state: 'queued',
+    stateRef: undefined,
+    callerSettled: false,
+    released: false,
+    dialogInterrupted: false,
+    callerResolve: undefined,
+    callerReject: undefined,
+    externalAbortListener: undefined,
+    underlying: undefined,
+    startedAt: undefined,
+  }
+}
+
+function armEntryWatchdog(entry) {
+  if (entry.timer !== undefined) return
+  entry.timer = startReliabilityTimer(() => {
+    entry.timer = undefined
+    onEntryWatchdogTimeout(entry)
+  }, entry.watchdogMs)
+}
+
+function clearEntryTimer(entry) {
+  if (entry.timer === undefined) return
+  stopReliabilityTimer(entry.timer)
+  entry.timer = undefined
+}
+
+function attachEntryExternalSignal(entry) {
+  const signal = entry.externalSignal
+  if (signal === undefined || signal === null) return
+  const onAbort = () => {
+    const reason = signal.reason instanceof Error ? signal.reason : operationInterruptedError()
+    handleEntryExternalAbort(entry, reason)
+  }
+  entry.externalAbortListener = onAbort
+  signal.addEventListener('abort', onAbort, { once: true })
+}
+
+function detachEntryExternalSignal(entry) {
+  if (entry.externalAbortListener !== undefined && entry.externalSignal !== undefined) {
+    entry.externalSignal.removeEventListener('abort', entry.externalAbortListener)
+  }
+  entry.externalAbortListener = undefined
+}
+
+function finishEntryCaller(entry, result, error) {
+  if (entry.callerSettled) return false
+  entry.callerSettled = true
+  const resolve = entry.callerResolve
+  const reject = entry.callerReject
+  entry.callerResolve = undefined
+  entry.callerReject = undefined
+  if (resolve === undefined || reject === undefined) return false
+  if (error !== undefined) reject(error)
+  else resolve(result)
+  return true
+}
+
+function removeQueuedEntry(state, entry) {
+  if (state === undefined) return
+  const index = state.queue.indexOf(entry)
+  if (index >= 0) state.queue.splice(index, 1)
+}
+
+function handleEntryExternalAbort(entry, reason) {
+  if (entry.state === 'done' || entry.released) return
+  if (entry.state === 'queued') {
+    removeQueuedEntry(entry.stateRef, entry)
+    clearEntryTimer(entry)
+    detachEntryExternalSignal(entry)
+    entry.state = 'done'
+    finishEntryCaller(entry, undefined, reason)
+    return
+  }
+  // Running: abort the underlying operation and reject the caller now so a
+  // stuck CDP promise cannot hold the request. The watchdog stays armed until
+  // the underlying call settles or releases the tab queue.
+  try { entry.controller.abort(reason) } catch {}
+  if (!entry.callerSettled) finishEntryCaller(entry, undefined, reason)
+}
+
+function startNextTabOperation(state, tabId) {
+  if (state.released || state.active !== null || tabOperationStates.get(tabId) !== state) return
+  while (state.active === null && state.queue.length > 0) {
+    const entry = state.queue.shift()
+    if (entry.released || entry.state === 'done') continue
+    if (entry.externalSignal?.aborted) {
+      const reason = entry.externalSignal.reason instanceof Error ? entry.externalSignal.reason : operationInterruptedError()
+      clearEntryTimer(entry)
+      detachEntryExternalSignal(entry)
+      entry.state = 'done'
+      finishEntryCaller(entry, undefined, reason)
+      continue
+    }
+    const pending = browserDialogs.get(tabId)
+    if (pending !== undefined) {
+      clearEntryTimer(entry)
+      detachEntryExternalSignal(entry)
+      entry.state = 'done'
+      finishEntryCaller(entry, { blockedByDialog: pending.info.id })
+      continue
+    }
+    runTabOperationEntry(state, tabId, entry)
+  }
+  if (state.active === null && state.queue.length === 0 && tabOperationStates.get(tabId) === state) {
+    tabOperationStates.delete(tabId)
+  }
+}
+
+function runTabOperationEntry(state, tabId, entry) {
+  entry.state = 'running'
+  entry.startedAt = Date.now()
+  state.active = entry
+  const operationSignal = entry.externalSignal !== undefined && entry.externalSignal !== null
+    ? AbortSignal.any([entry.externalSignal, entry.controller.signal])
+    : entry.controller.signal
+  activeTabOperations.set(tabId, {
+    signal: operationSignal,
+    entry,
+    onDialog(id) {
+      if (entry.callerSettled) return
+      clearEntryTimer(entry)
+      entry.dialogInterrupted = true
+      finishEntryCaller(entry, { blockedByDialog: id })
+      entry.controller.abort(new Error('A browser dialog interrupted this action'))
+    },
+  })
+  entry.underlying = executeBrowserOperationNow(entry.method, entry.params, operationSignal).then(
+    result => settleTabOperationEntry(entry, { result }),
+    error => settleTabOperationEntry(entry, { error }),
+  )
+}
+
+function settleTabOperationEntry(entry, outcome) {
+  clearEntryTimer(entry)
+  detachEntryExternalSignal(entry)
+  entry.underlying = undefined
+  const state = entry.stateRef
+  const tabId = entry.tabId
+  if (entry.state === 'running' && state !== undefined && tabOperationStates.get(tabId) === state) {
+    if (state.active === entry) state.active = null
+    const activeOperation = activeTabOperations.get(tabId)
+    if (activeOperation?.entry === entry) activeTabOperations.delete(tabId)
+  }
+  if (entry.released || entry.state === 'done') {
+    entry.state = 'done'
+    return
+  }
+  const callerAlreadySettled = entry.callerSettled
+  entry.state = 'done'
+  if (outcome.error !== undefined) {
+    if (!callerAlreadySettled) finishEntryCaller(entry, undefined, outcome.error)
+  } else if (!callerAlreadySettled) {
+    finishEntryCaller(entry, outcome.result)
+  }
+  // A stuck underlying call from a released entry never touches a newer state.
+  if (state !== undefined && !state.released && tabOperationStates.get(tabId) === state) {
+    startNextTabOperation(state, tabId)
+  }
+}
+
+function onEntryWatchdogTimeout(entry) {
+  if (entry.released || entry.state === 'done') return
+  const error = operationTimeoutError(entry.operationId, entry.watchdogMs)
+  recordDiagnostic('watchdog-timeout', {
+    operationId: entry.operationId,
+    method: entry.method,
+    detail: (entry.state === 'queued' ? 'queued' : 'running') + '; ' + String(entry.watchdogMs) + ' ms',
+  })
+  if (entry.state === 'queued') {
+    removeQueuedEntry(entry.stateRef, entry)
+    clearEntryTimer(entry)
+    detachEntryExternalSignal(entry)
+    entry.state = 'done'
+    finishEntryCaller(entry, undefined, error)
+    return
+  }
+  const tabId = entry.tabId
+  if (tabId !== undefined) {
+    const state = entry.stateRef
+    if (state !== undefined && tabOperationStates.get(tabId) === state) {
+      releaseTabOperationEntries(
+        tabId,
+        releasedEntry => releasedEntry === entry
+          ? error
+          : operationTimeoutError(releasedEntry.operationId, releasedEntry.watchdogMs),
+        { event: 'watchdog-timeout', detail: 'tab ' + String(tabId) },
+      )
+      void detachDebuggerTargetForTab(tabId, { reason: 'watchdog' }).catch(() => {})
+    } else {
+      releaseTabOperationEntry(entry, error)
+    }
+    return
+  }
+  tablessOperationEntries.delete(entry)
+  releaseTabOperationEntry(entry, error)
+}
+
+function startTablessOperation(method, params, signal, options = {}) {
+  const entry = createOperationEntry(undefined, method, params, signal, options)
+  const promise = new Promise((resolve, reject) => {
+    entry.callerResolve = resolve
+    entry.callerReject = reject
+  })
+  entry.state = 'running'
+  entry.startedAt = Date.now()
+  tablessOperationEntries.add(entry)
+  armEntryWatchdog(entry)
+  attachEntryExternalSignal(entry)
+  const operationSignal = signal !== undefined && signal !== null
+    ? AbortSignal.any([signal, entry.controller.signal])
+    : entry.controller.signal
+  entry.underlying = executeBrowserOperationNow(method, params, operationSignal).then(
+    result => settleTablessOperationEntry(entry, { result }),
+    error => settleTablessOperationEntry(entry, { error }),
+  )
+  return promise
+}
+
+function settleTablessOperationEntry(entry, outcome) {
+  clearEntryTimer(entry)
+  detachEntryExternalSignal(entry)
+  entry.underlying = undefined
+  tablessOperationEntries.delete(entry)
+  if (entry.released || entry.state === 'done') {
+    entry.state = 'done'
+    return
+  }
+  const callerAlreadySettled = entry.callerSettled
+  entry.state = 'done'
+  if (outcome.error !== undefined) {
+    if (!callerAlreadySettled) finishEntryCaller(entry, undefined, outcome.error)
+  } else if (!callerAlreadySettled) {
+    finishEntryCaller(entry, outcome.result)
+  }
+}
+
+function enqueueTabOperation(tabId, method, params, signal, options = {}) {
+  let state = tabOperationStates.get(tabId)
+  if (state === undefined || state.released) {
+    state = { generation: ++tabOperationEntrySeq, active: null, queue: [], released: false }
+    tabOperationStates.set(tabId, state)
+  }
+  const entry = createOperationEntry(tabId, method, params, signal, options)
+  entry.stateRef = state
+  const promise = new Promise((resolve, reject) => {
+    entry.callerResolve = resolve
+    entry.callerReject = reject
+  })
+  state.queue.push(entry)
+  armEntryWatchdog(entry)
+  attachEntryExternalSignal(entry)
+  startNextTabOperation(state, tabId)
+  return promise
+}
+
+function executeBrowserOperation(method, params, signal, options = {}) {
+  if (isRecoveryCommand(method)) return runRecoveryCommand(method, params, signal)
   if (isBrowserDialogCommand(method)) return runBrowserDialogCommand(method, params, signal)
   const tabId = Number.isSafeInteger(params?.tabId) ? params.tabId : undefined
-  if (tabId === undefined) return executeBrowserOperationNow(method, params, signal)
-
+  if (signal?.aborted) return Promise.reject(signal.reason ?? operationInterruptedError())
+  if (tabId === undefined) return startTablessOperation(method, params, signal, options)
   const pending = browserDialogs.get(tabId)
   if (pending) return Promise.resolve({ blockedByDialog: pending.info.id })
-
-  let reportDialog
-  const interrupted = new Promise(resolve => { reportDialog = resolve })
-  const previous = tabOperationTails.get(tabId) ?? Promise.resolve()
-  const current = previous.then(async () => {
-    signal?.throwIfAborted()
-    const pending = browserDialogs.get(tabId)
-    if (pending) return { blockedByDialog: pending.info.id }
-
-    const controller = new AbortController()
-    const operationSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
-    activeTabOperations.set(tabId, {
-      signal: operationSignal,
-      onDialog(id) {
-        reportDialog({ blockedByDialog: id })
-        controller.abort(new Error('A browser dialog interrupted this action'))
-      },
-    })
-    try {
-      return await executeBrowserOperationNow(method, params, operationSignal)
-    } finally {
-      activeTabOperations.delete(tabId)
-    }
-  })
-  // Let DSH ask the user while Chrome finishes the call that opened the dialog.
-  // Keep ordinary same-tab operations serialized until that call settles.
-  const tail = current.then(() => {}, () => {})
-  tabOperationTails.set(tabId, tail)
-  void tail.then(() => {
-    if (tabOperationTails.get(tabId) === tail) tabOperationTails.delete(tabId)
-  })
-  return Promise.race([current, interrupted])
+  return enqueueTabOperation(tabId, method, params, signal, options)
 }
 
 async function executeBrowserOperationNow(method, params, signal) {
+  if (isRecoveryCommand(method)) return runRecoveryCommand(method, params, signal)
   const policy = await getDomainFilter()
   signal?.throwIfAborted()
   if (policy.mode === 'off' || !Number.isSafeInteger(params.tabId)) {
@@ -2953,6 +4595,10 @@ async function activateTab(tabId) {
 }
 
 async function dispatchBrowserOperation(method, params, signal, policy) {
+  if (method === 'browser.operationStatus' || method === 'browser.operationList'
+    || method === 'browser.operationDiagnostics' || method === 'browser.resetTab') {
+    return runRecoveryCommand(method, params, signal)
+  }
   if (typeof method === 'string' && (method.startsWith('page.workbook') || method === 'page.googleSheets')) {
     // Every workbook command targets a dedicated Excel Online or Google Sheets
     // tab. Activate it before validation/resolution and before any UI work so
@@ -5007,6 +6653,71 @@ async function enableTabDialogEvents(tabId, signal) {
   signal?.throwIfAborted()
 }
 
+async function detachDebuggerTargetQuietly(target) {
+  try {
+    if (typeof chrome !== 'undefined' && typeof chrome.debugger?.detach === 'function') {
+      await chrome.debugger.detach(target)
+    }
+  } catch {
+    // The target may already be gone.
+  }
+}
+
+/**
+ * Bound chrome.debugger.attach so a hung attach cannot hold the tab queue.
+ * If the attach resolves after the timeout/abort, detach it so no debugger
+ * attachment leaks.
+ */
+function attachDebuggerTarget(target, signal) {
+  return new Promise((resolve, reject) => {
+    let settled = false
+    let timer
+    let abortListener
+    const cleanup = () => {
+      if (timer !== undefined) { stopReliabilityTimer(timer); timer = undefined }
+      if (abortListener !== undefined && signal !== undefined) signal.removeEventListener('abort', abortListener)
+      abortListener = undefined
+    }
+    const finish = (error, value) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      if (error !== undefined) reject(error)
+      else resolve(value)
+    }
+    const onAbort = () => {
+      const reason = signal?.reason instanceof Error ? signal.reason : operationInterruptedError()
+      finish(reason)
+    }
+    if (signal?.aborted) {
+      onAbort()
+      return
+    }
+    if (signal !== undefined) {
+      abortListener = onAbort
+      signal.addEventListener('abort', abortListener, { once: true })
+    }
+    timer = startReliabilityTimer(() => {
+      finish(debuggerCommandTimeoutError('chrome.debugger.attach', DEBUGGER_ATTACH_TIMEOUT_MS))
+    }, DEBUGGER_ATTACH_TIMEOUT_MS)
+    let attachPromise
+    try {
+      attachPromise = chrome.debugger.attach(target, '1.3')
+    } catch (error) {
+      finish(error)
+      return
+    }
+    Promise.resolve(attachPromise).then(value => {
+      if (settled) {
+        // The attach finished after a timeout/abort: do not leak the attachment.
+        if (activeDebuggerTargets.get(target.tabId) !== target) void detachDebuggerTargetQuietly(target)
+        return
+      }
+      finish(undefined, value)
+    }, error => finish(error))
+  })
+}
+
 async function withDebugger(tabIdValue, operation) {
   const tabId = requireTabId(tabIdValue)
   const signal = activeTabOperations.get(tabId)?.signal
@@ -5019,10 +6730,26 @@ async function withDebugger(tabIdValue, operation) {
   }
   const target = { tabId }
   debuggerTargetsNeedingFreshCoordinates.add(target)
-  const attachStartedAt = performance.now()
+  const hasPerf = typeof performance !== 'undefined' && typeof performance.now === 'function'
+  const attachStartedAt = hasPerf ? performance.now() : Date.now()
   if (traceId !== undefined) logDragTrace(traceId, 'debugger-attach-start')
-  await chrome.debugger.attach(target, '1.3')
-  if (traceId !== undefined) logDragTrace(traceId, 'debugger-attach-finished', { elapsedMs: Math.round(performance.now() - attachStartedAt) })
+  await attachDebuggerTarget(target, signal)
+  if (traceId !== undefined) {
+    logDragTrace(traceId, 'debugger-attach-finished', {
+      elapsedMs: Math.round((hasPerf ? performance.now() : Date.now()) - attachStartedAt),
+    })
+  }
+  try {
+    signal?.throwIfAborted()
+  } catch (error) {
+    await detachDebuggerTargetQuietly(target)
+    throw error
+  }
+  const concurrentlyAttached = activeDebuggerTargets.get(tabId)
+  if (concurrentlyAttached !== undefined) {
+    await detachDebuggerTargetQuietly(target)
+    return operation(concurrentlyAttached)
+  }
   activeDebuggerTargets.set(tabId, target)
   try {
     await debuggerCommand(target, 'Page.enable')
@@ -5032,10 +6759,19 @@ async function withDebugger(tabIdValue, operation) {
       activeDebuggerTargets.delete(tabId)
       browserDialogs.delete(tabId)
     }
-    await chrome.debugger.detach(target).catch(() => {})
+    await detachDebuggerTargetQuietly(target)
     throw error
   }
-  signal?.throwIfAborted()
+  try {
+    signal?.throwIfAborted()
+  } catch (error) {
+    if (activeDebuggerTargets.get(tabId) === target) {
+      activeDebuggerTargets.delete(tabId)
+      browserDialogs.delete(tabId)
+      await detachDebuggerTargetQuietly(target)
+    }
+    throw error
+  }
   return operation(target)
 }
 
@@ -15496,22 +17232,55 @@ async function getDownloadStatus(downloadId) {
   }
 }
 
-async function debuggerCommand(target, method, params = {}) {
+async function debuggerCommand(target, method, params = {}, timeoutMs = DEBUGGER_COMMAND_TIMEOUT_MS) {
   const traceId = dragTraceByTab.get(target.tabId)
-  if (traceId === undefined) return chrome.debugger.sendCommand(target, method, params)
-  const startedAt = performance.now()
-  logDragTrace(traceId, 'cdp-command-start', { method })
+  const hasPerf = typeof performance !== 'undefined' && typeof performance.now === 'function'
+  const startedAt = hasPerf ? performance.now() : Date.now()
+  if (traceId !== undefined) logDragTrace(traceId, 'cdp-command-start', { method })
+  let timer
+  let timedOut = false
   try {
-    const result = await chrome.debugger.sendCommand(target, method, params)
-    logDragTrace(traceId, 'cdp-command-finished', { method, elapsedMs: Math.round(performance.now() - startedAt) })
+    const sendPromise = chrome.debugger.sendCommand(target, method, params)
+    let result
+    if (isReliabilityTimerAvailable() && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      result = await new Promise((resolve, reject) => {
+        timer = startReliabilityTimer(() => {
+          timedOut = true
+          reject(debuggerCommandTimeoutError(method, timeoutMs))
+        }, timeoutMs)
+        Promise.resolve(sendPromise).then(
+          value => { stopReliabilityTimer(timer); timer = undefined; resolve(value) },
+          error => { stopReliabilityTimer(timer); timer = undefined; reject(error) },
+        )
+      })
+    } else {
+      result = await sendPromise
+    }
+    if (traceId !== undefined) {
+      logDragTrace(traceId, 'cdp-command-finished', {
+        method,
+        elapsedMs: Math.round((hasPerf ? performance.now() : Date.now()) - startedAt),
+      })
+    }
     return result
   } catch (error) {
-    logDragTrace(traceId, 'cdp-command-error', {
-      method,
-      elapsedMs: Math.round(performance.now() - startedAt),
-      error: String(error instanceof Error ? error.message : error).slice(0, 200),
-    })
+    if (timedOut && method === 'Runtime.evaluate') {
+      // The expression outlived its budget; ask Chrome to stop running it.
+      try {
+        const cleanup = chrome.debugger.sendCommand(target, 'Runtime.terminateExecution', {})
+        Promise.resolve(cleanup).catch(() => {})
+      } catch {}
+    }
+    if (traceId !== undefined) {
+      logDragTrace(traceId, 'cdp-command-error', {
+        method,
+        elapsedMs: Math.round((hasPerf ? performance.now() : Date.now()) - startedAt),
+        error: String(error instanceof Error ? error.message : error).slice(0, 200),
+      })
+    }
     throw error
+  } finally {
+    if (timer !== undefined) { stopReliabilityTimer(timer); timer = undefined }
   }
 }
 
@@ -15576,6 +17345,10 @@ chrome.alarms.onAlarm.addListener(alarm => {
     void expireCaptureCleanups().catch(() => {})
     return
   }
+  if (alarm.name === OUTBOX_ALARM) {
+    void kickOutbox({ reason: 'alarm', onlyDue: true }).catch(() => {})
+    return
+  }
   if (alarm.name === RECONNECT_ALARM) {
     void restoreSession().then(() => attemptAutoReconnect()).catch(() => {})
     return
@@ -15613,9 +17386,67 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true
   }
   if (message?.type === 'status') {
-    void restoreSession().then(() => {
-      sendResponse({ connected: activeSession !== undefined, origin: activeSession?.origin })
-    })
+    void (async () => {
+      try {
+        await restoreSession()
+        let operations = { active: 0, pendingDelivery: 0, total: 0 }
+        try {
+          operations = (await operationStatusSummary()).operations
+        } catch (error) {
+          recordDiagnostic('status-error', { detail: safeErrorText(error) })
+        }
+        sendResponse({
+          connected: activeSession !== undefined,
+          origin: activeSession?.origin,
+          transport: transportName(),
+          operations,
+        })
+      } catch (error) {
+        sendResponse({
+          connected: activeSession !== undefined,
+          origin: activeSession?.origin,
+          transport: transportName(),
+          operations: { active: 0, pendingDelivery: 0, total: 0 },
+          error: error instanceof Error ? error.message : String(error),
+        })
+      }
+    })()
+    return true
+  }
+  if (message?.type === 'DSH_RECOVERY_STATE') {
+    void (async () => {
+      try {
+        await restoreSession().catch(() => {})
+        sendResponse(await recoveryStateSnapshot())
+      } catch (error) {
+        sendResponse({ ok: false, error: error instanceof Error ? error.message : String(error) })
+      }
+    })()
+    return true
+  }
+  if (message?.type === 'DSH_RECOVERY_RETRY') {
+    void (async () => {
+      try {
+        const pending = await kickOutbox({ reason: 'manual', immediate: true })
+        sendResponse({ ok: true, pending })
+      } catch (error) {
+        sendResponse({ ok: false, error: error instanceof Error ? error.message : String(error) })
+      }
+    })()
+    return true
+  }
+  if (message?.type === 'DSH_RECOVERY_RESET_TAB') {
+    void (async () => {
+      try {
+        if (!Number.isSafeInteger(message.tabId) || message.tabId < 0) {
+          throw new Error('A valid Chrome tabId is required')
+        }
+        const result = await resetTab(message.tabId)
+        sendResponse({ ok: true, ...result })
+      } catch (error) {
+        sendResponse({ ok: false, error: error instanceof Error ? error.message : String(error) })
+      }
+    })()
     return true
   }
   if (message?.type === 'disconnect') {
@@ -15664,6 +17495,12 @@ chrome.webRequest.onBeforeRedirect.addListener(details => {
 }, { urls: ['http://*/*', 'https://*/*'], types: ['main_frame'] })
 
 chrome.tabs.onRemoved.addListener(tabId => {
+  releaseTabOperationEntries(
+    tabId,
+    operationInterruptedError(TAB_CLOSED_INTERRUPTED_MESSAGE),
+    { preserveActiveMethod: 'tabs.close', event: 'tab-close', detail: 'tab ' + tabId },
+  )
+  recordDiagnostic('tab-close', { detail: 'tab ' + tabId })
   void chrome.storage.session.remove([noteDraftKey(tabId), noteViewKey(tabId)]).catch(() => {})
   void clearNoteRedirectOnNavigation(tabId).catch(() => {})
   overlayTabs.delete(tabId)
@@ -15677,7 +17514,19 @@ chrome.debugger.onEvent.addListener(recordCaptureEvent)
 chrome.debugger.onEvent.addListener(recordFrameChildEvent)
 chrome.debugger.onDetach.addListener(source => {
   if (Number.isInteger(source.tabId)) {
-    activeDebuggerTargets.delete(source.tabId)
+    const tabId = source.tabId
+    const tracked = activeDebuggerTargets.get(tabId)
+    if (tracked !== undefined) {
+      activeDebuggerTargets.delete(tabId)
+      releaseTabOperationEntries(
+        tabId,
+        operationInterruptedError(DEBUGGER_DETACHED_INTERRUPTED_MESSAGE),
+        { preserveActiveMethod: 'tabs.close', event: 'tab-detach', detail: 'tab ' + tabId },
+      )
+      recordDiagnostic('tab-detach', {
+        detail: 'tab ' + tabId + (source.reason ? ' (' + safeErrorText(source.reason) + ')' : ''),
+      })
+    }
     browserDialogs.delete(source.tabId)
     captureSessions.delete(source.tabId)
     clearTabFrameState(source.tabId)
@@ -15692,4 +17541,4 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status === 'loading' || changeInfo.url !== undefined) overlayTabs.delete(tabId)
 })
 
-void restoreSession()
+void initializeReliability()

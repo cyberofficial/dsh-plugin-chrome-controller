@@ -356,6 +356,78 @@ textarea {
   margin-bottom: 8px;
 }
 
+.recovery-panel {
+  display: grid;
+  gap: 8px;
+  max-width: 420px;
+  margin: 16px 0 0;
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+
+.recovery-panel h2 {
+  font-size: 13px;
+  margin: 0;
+}
+
+#recovery-transport {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.recovery-counts {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin: 0;
+}
+
+.recovery-counts div {
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 6px 8px;
+  background: var(--surface);
+}
+
+.recovery-counts dt {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.recovery-counts dd {
+  margin: 0;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.recovery-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.recovery-actions button {
+  flex: 1 1 auto;
+  font-size: 12px;
+}
+
+#recovery-feedback {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+#recovery-feedback[data-state="error"] {
+  color: var(--danger);
+}
+
+#recovery-feedback[data-state="ok"] {
+  color: var(--good);
+}
+
 [hidden] {
   display: none !important;
 }
