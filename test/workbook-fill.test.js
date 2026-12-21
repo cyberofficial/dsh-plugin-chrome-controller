@@ -295,7 +295,10 @@ function makeExcelFillEnv(options = {}) {
   ]
   const menu = options.menu === false ? null : { querySelectorAll: selector => selector === '[role="menuitem"]' ? items : [] }
   if (options.buttonHiddenByAncestor === true && button !== null) {
-    button.parentElement = fakeEl({ x: 0, y: 0, width: 100, height: 100 }, { visibility: 'hidden' })
+    button.parentElement = fakeEl({ x: 0, y: 0, width: 100, height: 100 }, { visibility: 'hidden', opacity: '0' })
+  }
+  if (options.menuHiddenLayerAncestor === true && menu !== null) {
+    menu.parentElement = fakeEl({ x: 0, y: 0, width: 1920, height: 877 }, { visibility: 'hidden', opacity: '1' })
   }
   const selectors = {
     '.ewr-selection-fillhandle-after-fluent': handle,
@@ -361,10 +364,18 @@ describe('Excel Online fill-handle and popup page payload', () => {
     const hiddenAncestor = withGlobals(
       makeExcelFillEnv({ buttonHiddenByAncestor: true, menu: false }),
       () => frameWorkbookFillPayload('popup'))
-    assert.equal(hiddenAncestor.button, null, 'a child of a hidden callout is not a visible popup')
+    assert.equal(hiddenAncestor.button, null, 'a child of an opacity-0 callout is not a visible popup')
     assert.equal(hiddenAncestor.buttonCenter, null)
     assert.equal(hiddenAncestor.menuOpen, false)
     assert.deepEqual(hiddenAncestor.items, [])
+
+    // Fluent UI menus sit under a layer whose own visibility is hidden while
+    // the menu and its items override it to visible. That is a live menu.
+    const layered = withGlobals(
+      makeExcelFillEnv({ menuHiddenLayerAncestor: true }),
+      () => frameWorkbookFillPayload('popup'))
+    assert.equal(layered.menuOpen, true, 'a visible menu can have a visibility:hidden layer ancestor')
+    assert.deepEqual(layered.items.map(item => item.label), ['Copy Cells', 'Fill Series', 'Flash Fill'])
 
     const hitEnv = makeExcelFillEnv()
     hitEnv.document.elementFromPoint = () => hitEnv.elements.items[1]
@@ -456,6 +467,7 @@ describe('spreadsheet fill wiring and documentation', () => {
     assert.match(backgroundSource, /async function doubleClickWorkbookFillHandle\(/u)
     assert.match(backgroundSource, /sendWorkbookResizeMousePress\(target, pointTop, 2\)/u)
     assert.match(backgroundSource, /handleExcelFillPopupAfterDrag/u)
+    assert.match(backgroundSource, /dispatchClickAt\(target, tabId, point\.x, point\.y\)/u)
     assert.match(backgroundSource, /dismissExcelFillPopup/u)
     assert.match(backgroundSource, /readGoogleSheetsArea/u)
     assert.match(backgroundSource, /confirmWorkbookClipboardWrite/u)
@@ -476,7 +488,7 @@ describe('spreadsheet fill wiring and documentation', () => {
     assert.match(excelPageSource, /ancestorRendered/u)
     assert.match(excelPageSource, /readPopupRect/u)
     assert.match(backgroundSource, /Require the same positioned center on two consecutive polls/u)
-    assert.match(backgroundSource, /candidate\.hit === true/u)
+    assert.match(backgroundSource, /after clicking/u)
   })
 
   it('documents the tool, provider switch, limits, popup modes, and verification fields', () => {

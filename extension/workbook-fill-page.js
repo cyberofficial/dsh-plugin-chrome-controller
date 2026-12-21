@@ -160,11 +160,15 @@ export function frameWorkbookFillPayload(action, arg) {
         || className.split(/\s+/u).includes('ewr-selection-fillhandle-after-fluent'),
     }
   }
-  // Fluent UI keeps hidden popup templates in the DOM at the page origin. A
-  // child can report visibility: visible while an ancestor is hidden or
-  // opacity 0, and React positions the callout a frame or two after showing
-  // it. Popup coordinates must come only from a fully rendered ancestor chain.
+  // Fluent UI keeps hidden popup templates in the DOM at the page origin and
+  // portals live menus under layers whose own computed visibility is hidden
+  // while the menu overrides it to visible. CSS visibility is inherited but a
+  // descendant can override it, so the element's own visibility (checked by
+  // readRect) is authoritative; only ancestor display:none and opacity:0 hide
+  // the whole subtree. React also positions the callout a frame or two after
+  // showing it, so popup coordinates must come only from a rendered chain.
   const ancestorRendered = element => {
+    if (element === null || element === undefined) return false
     let current = element
     for (let depth = 0; current !== null && current !== undefined && depth < 12; depth++) {
       let style
@@ -173,8 +177,7 @@ export function frameWorkbookFillPayload(action, arg) {
       } catch {
         return false
       }
-      if (!style || style.display === 'none' || style.visibility === 'hidden'
-        || style.visibility === 'collapse' || Number(style.opacity) === 0) return false
+      if (!style || style.display === 'none' || Number(style.opacity) === 0) return false
       current = current.parentElement
     }
     return true

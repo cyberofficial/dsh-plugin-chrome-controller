@@ -227,6 +227,11 @@ const WORKBOOK_FILL_VERIFY_RETRY_DELAY_MS = 500
 const WORKBOOK_FILL_POPUP_TIMEOUT_MS = 2_000
 const WORKBOOK_FILL_POPUP_MENU_TIMEOUT_MS = 1_500
 const WORKBOOK_FILL_POPUP_POLL_MS = 100
+// Excel's Fluent UI Auto Fill Options button becomes visible immediately but
+// only accepts clicks after its entrance settles; clicking too early dismisses
+// the popup without opening the menu. The menu has the same ready delay.
+const WORKBOOK_FILL_POPUP_CLICK_SETTLE_MS = 2_000
+const WORKBOOK_FILL_POPUP_MENU_SETTLE_MS = 600
 const WORKBOOK_FILL_CLIPBOARD_TIMEOUT_MS = 5_000
 const WORKBOOK_FILL_CLIPBOARD_POLL_MS = 150
 const WORKBOOK_FILL_SHEET_SWITCH_TIMEOUT_MS = 4_000
@@ -6617,15 +6622,15 @@ async function readWorkbookFillTopViewport(tabId) {
 }
 
 async function clickWorkbookFillTopPoint(tabId, point, signal) {
+  // Reuse the browser's ordinary click path (virtual cursor arrival, then the
+  // real mouse move/press/release). This is the path proven to activate Excel's
+  // Fluent UI buttons and worksheet tabs; a hand-rolled paced click did not open
+  // the Auto Fill Options menu even at the correct coordinates.
   await withDebugger(tabId, async target => {
     signal?.throwIfAborted()
-    await sendWorkbookResizeMouseMove(target, point, false)
-    await delay(40, signal ?? new AbortController().signal)
-    await sendWorkbookResizeMousePress(target, point, 1)
-    await delay(40, signal ?? new AbortController().signal)
-    await sendWorkbookResizeMouseRelease(target, point, 1)
+    await dispatchClickAt(target, tabId, point.x, point.y)
   })
-  await delay(100, signal ?? new AbortController().signal)
+  await delay(120, signal ?? new AbortController().signal)
 }
 
 async function clickWorkbookFillLocalPoint(tabId, offset, localPoint, signal) {
@@ -7017,15 +7022,22 @@ async function handleExcelFillPopupAfterDrag(tabId, frameId, offset, seriesMode,
   }
   const label = seriesMode === 'copy' ? 'Copy Cells' : 'Fill Series'
   try {
+    // Fluent UI shows the button before it is ready to receive the click;
+    // clicking during that window dismisses the popup instead of opening the
+    // menu. Wait out the entrance, then read the position again immediately
+    // before clicking so the pointer lands on the live button.
+    await delay(WORKBOOK_FILL_POPUP_CLICK_SETTLE_MS, signal ?? new AbortController().signal)
     const refreshed = await readExcelFillPopupPayload(tabId, frameId).catch(() => null)
     const livePopup = refreshed !== null && isRecord(refreshed.button) && isRecord(refreshed.buttonCenter)
       ? refreshed
       : popup
     if (!isRecord(livePopup.buttonCenter)) throw new Error('The Excel Auto Fill Options button is not clickable')
+    const clickPoint = { x: livePopup.buttonCenter.x + offset.x, y: livePopup.buttonCenter.y + offset.y }
     await clickWorkbookFillLocalPoint(tabId, offset, livePopup.buttonCenter, signal)
     const deadline = Date.now() + WORKBOOK_FILL_POPUP_MENU_TIMEOUT_MS
     let menu = null
     let previousItemCenter = null
+    let lastMenuState = 'no menu payload'
     while (Date.now() < deadline) {
       signal?.throwIfAborted()
       const current = await readExcelFillPopupPayload(tabId, frameId)
@@ -7033,8 +7045,9 @@ async function handleExcelFillPopupAfterDrag(tabId, frameId, offset, seriesMode,
         ? (current.items.find(entry => entry.label === label)
           ?? current.items.find(entry => entry.label.includes(label)))
         : null
+      lastMenuState = 'menuOpen=' + String(current.menuOpen) + ' items=' + String(Array.isArray(current.items) ? current.items.length : 0)
       if (candidate !== null && candidate !== undefined && isRecord(candidate.center)
-        && candidate.hit === true && pointInsideWorkbookFillViewport(candidate.center, current.viewport)) {
+        && pointInsideWorkbookFillViewport(candidate.center, current.viewport)) {
         if (previousItemCenter !== null && pointDistance(previousItemCenter, candidate.center) <= 1) {
           menu = current
           break
@@ -7045,14 +7058,25 @@ async function handleExcelFillPopupAfterDrag(tabId, frameId, offset, seriesMode,
       }
       await delay(WORKBOOK_FILL_POPUP_POLL_MS, signal ?? new AbortController().signal)
     }
-    if (menu === null) throw new Error('Excel did not open the Auto Fill Options menu')
-    const available = menu.items.map(item => item.label).filter(label => typeof label === 'string')
-    const item = menu.items.find(entry => entry.label === label) ?? menu.items.find(entry => entry.label.includes(label))
-    if (!isRecord(item) || !isRecord(item.center) || item.hit !== true) {
+    if (menu === null) {
+      throw new Error('Excel did not open the Auto Fill Options menu after clicking (' + Math.round(clickPoint.x) + ', '
+        + Math.round(clickPoint.y) + ') at popup center (' + Math.round(livePopup.buttonCenter.x) + ', '
+        + Math.round(livePopup.buttonCenter.y) + ') with offset (' + Math.round(offset.x) + ', ' + Math.round(offset.y)
+        + '); ' + lastMenuState)
+    }
+    await delay(WORKBOOK_FILL_POPUP_MENU_SETTLE_MS, signal ?? new AbortController().signal)
+    const menuNow = await readExcelFillPopupPayload(tabId, frameId).catch(() => null)
+    const finalMenu = menuNow !== null && menuNow.menuOpen === true && Array.isArray(menuNow.items)
+      ? menuNow
+      : menu
+    const available = finalMenu.items.map(item => item.label).filter(label => typeof label === 'string')
+    const item = finalMenu.items.find(entry => entry.label === label)
+      ?? finalMenu.items.find(entry => entry.label.includes(label))
+    if (!isRecord(item) || !isRecord(item.center)) {
       throw new Error('Excel Auto Fill Options does not offer a clickable "' + label + '" (available: ' + available.join(', ') + ')')
     }
     await clickWorkbookFillLocalPoint(tabId, offset, item.center, signal)
-    await delay(450, signal ?? new AbortController().signal)
+    await delay(500, signal ?? new AbortController().signal)
     return { popup: { appeared: true, available, chosen: label }, warnings: [] }
   } finally {
     await dismissExcelFillPopup(tabId, frameId, signal).catch(() => {})
