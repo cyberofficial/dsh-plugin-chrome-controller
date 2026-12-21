@@ -21,6 +21,22 @@ import {
 import { PAGE_ERROR_PREFIX } from './page-content.js'
 import { frameGoogleSheetsPayload } from './google-sheets-page.js'
 import { frameGoogleSheetsResizePayload, frameWorkbookResizePayload } from './workbook-resize-page.js'
+import { frameGoogleSheetsFillPayload, frameWorkbookFillPayload } from './workbook-fill-page.js'
+import {
+  WORKBOOK_FILL_MAX_CELLS,
+  WORKBOOK_FILL_MAX_ROW_INDEX,
+  changedFillCells,
+  excelFillTargetPoint,
+  extractFillMatrix,
+  fillAddressForRect,
+  fillMatricesEqual,
+  fillMatrixHasData,
+  fillRangeForChanges,
+  normalizeFillMatrix,
+  parseWorkbookFillAddress,
+  workbookFillParamProblem,
+  workbookFillPlan,
+} from './workbook-fill.js'
 import {
   excelResizeCursorName,
   googleResizeOverlayMatch,
@@ -39,6 +55,7 @@ import {
   googleSheetsEditReadbackMatches,
   normalizeGoogleSheetsFormulaText,
   parseGoogleSheetsAddress,
+  parseTsv,
   renderGoogleSheetsAreaTable,
   requireGoogleSheetsArea,
   truncateGoogleSheetsFileText,
@@ -198,6 +215,23 @@ const WORKBOOK_RESIZE_RELEASE_SETTLE_MS = 180
 const WORKBOOK_RESIZE_ACTIVITY_TIMEOUT_MS = 2_000
 const WORKBOOK_RESIZE_ACTIVITY_POLL_MS = 60
 const WORKBOOK_RESIZE_VERIFY_RETRY_DELAY_MS = 400
+// Spreadsheet fill-handle timing. Hover priming prevents Google from turning
+// an unprimed drag into a selection move; drags use eight interpolated moves
+// over about 350 ms, then verification waits for the fill and popup to settle.
+const WORKBOOK_FILL_HOVER_SETTLE_MS = 200
+const WORKBOOK_FILL_PRESS_DELAY_MS = 80
+const WORKBOOK_FILL_STEP_COUNT = 8
+const WORKBOOK_FILL_STEP_DELAY_MS = 40
+const WORKBOOK_FILL_SETTLE_MS = 600
+const WORKBOOK_FILL_VERIFY_RETRY_DELAY_MS = 500
+const WORKBOOK_FILL_POPUP_TIMEOUT_MS = 2_000
+const WORKBOOK_FILL_POPUP_MENU_TIMEOUT_MS = 1_500
+const WORKBOOK_FILL_POPUP_POLL_MS = 100
+const WORKBOOK_FILL_CLIPBOARD_TIMEOUT_MS = 5_000
+const WORKBOOK_FILL_CLIPBOARD_POLL_MS = 150
+const WORKBOOK_FILL_SHEET_SWITCH_TIMEOUT_MS = 4_000
+const WORKBOOK_FILL_SHEET_SWITCH_POLL_MS = 150
+const WORKBOOK_FILL_MAX_RESULT_VALUES = 1_000
 // Idle keyboard sink inside the Excel Online grid; the area scan uses it to
 // confirm Tab keys land on the grid instead of a retained Name Box.
 const EXCEL_GRID_KEYBOARD_ID = 'gridKeyboardContentEditable_textElement'
@@ -1863,6 +1897,10 @@ function delay(ms, signal) {
  * Every other operation keeps the default 10 s.
  */
 function responseTimeoutMs(method, result) {
+  // Fills can take tens of seconds and post a values matrix. The default 10 s
+  // window for the local DSH result POST is too tight when the operation ran
+  // long or the local bridge is busy; keep the result timeout generous.
+  if (method === 'page.workbookFill') return 60_000
   if (method === 'page.workbookSearchArea') {
     let payloadChars = 0
     if (typeof result?.table === 'string') payloadChars += result.table.length
@@ -3558,6 +3596,9 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
     }
     case 'page.workbookResize': {
       return await dispatchWorkbookResize(params, signal)
+    }
+    case 'page.workbookFill': {
+      return await dispatchWorkbookFill(params, signal, policy)
     }
     case 'page.workbookProbe': {
       const tabId = requireTabId(params.tabId)
@@ -6273,7 +6314,7 @@ async function findGoogleSheetsResizeBoundary(tabId, target, axis, index, signal
   return null
 }
 
-async function findWorkbookResizeFrameOffset(tabId, frameId) {
+async function findWorkbookFrameOffset(tabId, frameId) {
   if (frameId === 0) return { x: 0, y: 0 }
   let offset = { x: 0, y: 0 }
   try {
@@ -6453,7 +6494,7 @@ async function performGoogleSheetsResize(options) {
 
 async function performExcelWorkbookResize(options) {
   const { tabId, frameId, target, action, params, expectedSheetName, selectionAddress, signal } = options
-  const offset = await findWorkbookResizeFrameOffset(tabId, frameId)
+  const offset = await findWorkbookFrameOffset(tabId, frameId)
   const topViewport = await viewportSize(target)
   const before = await findExcelResizeBoundary(tabId, frameId, target, params.axis, params.index, offset, signal)
   if (before === null) throw workbookResizeMissingBoundaryError('excel-online', params.axis, params.index)
@@ -6551,6 +6592,888 @@ async function dispatchWorkbookResize(params, signal) {
   return await withDebugger(tabId, async target => await performExcelWorkbookResize({
     tabId, frameId, target, action, params, expectedSheetName, selectionAddress, signal,
   }))
+}
+
+// ---------------------------------------------------------------------------
+// Spreadsheet fill-handle tool (page.workbookFill). One cross-provider flow:
+// select the source range, prime and measure the fill handle with trusted
+// pointer input, drag or double-click it, handle Excel's Auto Fill Options,
+// then verify with clipboard TSV snapshots. Google and Excel keep separate
+// selection, clipboard, and popup helpers; the orchestration lives below.
+// ---------------------------------------------------------------------------
+
+function workbookFillProviderLabel(provider) {
+  return provider === 'google-sheets' ? 'Google Sheets' : 'Excel Online'
+}
+
+function pointInsideWorkbookFillViewport(point, viewport) {
+  return Number.isFinite(point?.x) && Number.isFinite(point?.y)
+    && Number.isFinite(viewport?.width) && Number.isFinite(viewport?.height)
+    && point.x >= 0 && point.y >= 0 && point.x < viewport.width && point.y < viewport.height
+}
+
+async function readWorkbookFillTopViewport(tabId) {
+  return await withDebugger(tabId, async target => await viewportSize(target))
+}
+
+async function clickWorkbookFillTopPoint(tabId, point, signal) {
+  await withDebugger(tabId, async target => {
+    signal?.throwIfAborted()
+    await sendWorkbookResizeMouseMove(target, point, false)
+    await delay(40, signal ?? new AbortController().signal)
+    await sendWorkbookResizeMousePress(target, point, 1)
+    await delay(40, signal ?? new AbortController().signal)
+    await sendWorkbookResizeMouseRelease(target, point, 1)
+  })
+  await delay(100, signal ?? new AbortController().signal)
+}
+
+async function clickWorkbookFillLocalPoint(tabId, offset, localPoint, signal) {
+  await clickWorkbookFillTopPoint(tabId, { x: localPoint.x + offset.x, y: localPoint.y + offset.y }, signal)
+}
+
+async function pressWorkbookFillEscape(tabId, signal) {
+  await withDebugger(tabId, async target => {
+    signal?.throwIfAborted()
+    await delay(60, signal ?? new AbortController().signal)
+    await pressKey(target, KEYS.Escape)
+  })
+  await delay(120, signal ?? new AbortController().signal)
+}
+
+async function clearWorkbookFillCopyMarquee(tabId, signal) {
+  try {
+    await pressWorkbookFillEscape(tabId, signal)
+  } catch {
+    // Best effort: verification already has the copied values in memory.
+  }
+}
+
+async function activateGoogleFillSheet(tabId, sheetName, signal) {
+  const payload = await runInFrame(tabId, 0, frameGoogleSheetsFillPayload, ['sheet-tab', { sheetName }], 'MAIN')
+  if (!isRecord(payload) || payload.recognized !== true) throw new Error('The Google Sheets sheet tabs are unavailable')
+  const match = payload.match
+  if (!isRecord(match)) {
+    throw new Error('The requested Google Sheets sheet tab is not visible; only visible tabs can be activated for fill')
+  }
+  if (match.active === true) return
+  if (match.hit !== true || !isRecord(match.center)) {
+    throw new Error('The requested Google Sheets sheet tab is covered or outside the viewport')
+  }
+  await clickWorkbookFillTopPoint(tabId, match.center, signal)
+  const deadline = Date.now() + WORKBOOK_FILL_SHEET_SWITCH_TIMEOUT_MS
+  while (Date.now() < deadline) {
+    signal?.throwIfAborted()
+    const state = await inspectGoogleSheetsState(tabId)
+    if (state.dialogVisible === true) throwGoogleSheetsDialog(state)
+    if (sameGoogleSheetsSheetName(state.activeSheetName, sheetName)) {
+      await delay(250, signal ?? new AbortController().signal)
+      return
+    }
+    await delay(WORKBOOK_FILL_SHEET_SWITCH_POLL_MS, signal ?? new AbortController().signal)
+  }
+  throw new Error('Google Sheets did not activate sheet "' + sheetName + '"; the sheet tab may be out of view or still loading')
+}
+
+async function activateExcelFillSheet(tabId, frameId, sheetName, offset, signal) {
+  const payload = await runInFrame(tabId, frameId, frameWorkbookFillPayload, ['sheet-tab', { sheetName }], 'MAIN')
+  if (!isRecord(payload) || payload.recognized !== true) throw new Error('The Excel worksheet tabs are unavailable')
+  const match = payload.match
+  if (!isRecord(match)) {
+    throw new Error('The requested Excel worksheet tab is not visible; only visible tabs can be activated for fill')
+  }
+  if (match.active === true) return
+  if (match.hit !== true || !isRecord(match.center)) {
+    throw new Error('The requested Excel worksheet tab is covered or outside the viewport')
+  }
+  await clickWorkbookFillLocalPoint(tabId, offset, match.center, signal)
+  const deadline = Date.now() + WORKBOOK_FILL_SHEET_SWITCH_TIMEOUT_MS
+  while (Date.now() < deadline) {
+    signal?.throwIfAborted()
+    const visual = await runInFrame(tabId, frameId, frameWorkbookFillPayload, ['sheet-tab', { sheetName }], 'MAIN')
+    const active = isRecord(visual) && isRecord(visual.match) && visual.match.active === true
+    if (active) {
+      const state = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['inspect'], 'MAIN')
+      if (isRecord(state) && sameExcelSheetName(state.activeSheetName, sheetName)
+        && state.nameBoxReady === true && state.editing !== true) {
+        const dialogs = await inspectWorkbookClipboardDialogs(tabId, frameId)
+        if (dialogs.length > 0) throw workbookClipboardDialogError(dialogs)
+        await delay(200, signal ?? new AbortController().signal)
+        return
+      }
+    }
+    await delay(WORKBOOK_FILL_SHEET_SWITCH_POLL_MS, signal ?? new AbortController().signal)
+  }
+  throw new Error('Excel did not activate worksheet "' + sheetName + '"; the sheet tab may be out of view or still loading')
+}
+
+async function readWorkbookFillState(tabId, frameId, provider) {
+  if (provider === 'google-sheets') {
+    const state = await inspectGoogleSheetsState(tabId)
+    if (state.dialogVisible === true) throwGoogleSheetsDialog(state)
+    if (state.editing === true) throw new Error('Google Sheets is currently editing a cell. Commit or cancel the edit before filling.')
+    if (typeof state.activeSheetName !== 'string' || state.activeSheetName === '') {
+      throw new Error('The active Google Sheets sheet name is unavailable')
+    }
+    return state
+  }
+  const state = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['inspect'], 'MAIN')
+  if (!isRecord(state) || state.recognized !== true) throw new Error('The Excel workbook frame is unavailable')
+  if (state.editing === true) throw workbookNavigationEditError(state)
+  if (typeof state.activeSheetName !== 'string' || state.activeSheetName === '') {
+    throw new Error('The active Excel sheet name is unavailable')
+  }
+  const dialogs = await inspectWorkbookClipboardDialogs(tabId, frameId)
+  if (dialogs.length > 0) throw workbookClipboardDialogError(dialogs)
+  return state
+}
+
+async function ensureWorkbookFillSheet(tabId, frameId, provider, offset, requestedSheetName, signal) {
+  const sameSheet = provider === 'google-sheets' ? sameGoogleSheetsSheetName : sameExcelSheetName
+  let state = await readWorkbookFillState(tabId, frameId, provider)
+  if (requestedSheetName !== undefined && !sameSheet(state.activeSheetName, requestedSheetName)) {
+    if (provider === 'google-sheets') await activateGoogleFillSheet(tabId, requestedSheetName, signal)
+    else await activateExcelFillSheet(tabId, frameId, requestedSheetName, offset, signal)
+    state = await readWorkbookFillState(tabId, frameId, provider)
+    if (!sameSheet(state.activeSheetName, requestedSheetName)) {
+      throw new Error('The active sheet changed before the fill could start')
+    }
+  }
+  return { state, sheetName: state.activeSheetName }
+}
+
+async function readGoogleSheetsFillHandle(tabId) {
+  const payload = await runInFrame(tabId, 0, frameGoogleSheetsFillPayload, ['handle'], 'MAIN')
+  if (!isRecord(payload) || payload.recognized !== true) {
+    throw new Error('The Google Sheets fill handle is unavailable in the top-level frame')
+  }
+  if (payload.direction === 'rtl') throw new Error('Google Sheets fill is not supported in right-to-left layouts')
+  return payload
+}
+
+async function readExcelFillHandle(tabId, frameId) {
+  const payload = await runInFrame(tabId, frameId, frameWorkbookFillPayload, ['handle'], 'MAIN')
+  if (!isRecord(payload) || payload.recognized !== true) {
+    throw new Error('The Excel Online fill handle is unavailable in the editor frame')
+  }
+  if (payload.direction === 'rtl') throw new Error('Excel Online fill is not supported in right-to-left layouts')
+  return payload
+}
+
+function googleFillHandlePoint(payload) {
+  if (!isRecord(payload) || payload.recognized !== true) return null
+  const cover = payload.cover
+  if (!isRecord(cover) || cover.width < 6 || cover.height < 6 || !isRecord(payload.center)) return null
+  const point = { x: payload.center.x, y: payload.center.y }
+  if (!pointInsideWorkbookFillViewport(point, payload.viewport)) return null
+  return {
+    pointTop: point,
+    pointLocal: point,
+    viewport: payload.viewport,
+    handle: cover,
+    hit: payload.hit,
+    payload,
+  }
+}
+
+function excelFillHandlePoint(payload, offset, topViewport) {
+  if (!isRecord(payload) || payload.recognized !== true) return null
+  const handle = payload.handle
+  if (!isRecord(handle) || handle.width < 4 || handle.height < 4 || !isRecord(payload.center)) return null
+  const localPoint = { x: payload.center.x, y: payload.center.y }
+  if (!pointInsideWorkbookFillViewport(localPoint, payload.viewport)) return null
+  const topPoint = { x: localPoint.x + offset.x, y: localPoint.y + offset.y }
+  if (!pointInsideWorkbookFillViewport(topPoint, topViewport)) return null
+  return {
+    pointTop: topPoint,
+    pointLocal: localPoint,
+    viewport: payload.viewport,
+    topViewport,
+    handle,
+    hit: payload.hit,
+    payload,
+  }
+}
+
+async function hoverGoogleFillHandle(tabId, signal) {
+  const initial = await readGoogleSheetsFillHandle(tabId)
+  const first = googleFillHandlePoint(initial)
+  if (first === null) {
+    throw new Error('The Google Sheets fill handle is unavailable or clipped for the selected source range; merged or unusual selections are not supported')
+  }
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    await withDebugger(tabId, async target => {
+      signal?.throwIfAborted()
+      await sendWorkbookResizeMouseMove(target, first.pointTop, false)
+    })
+    await delay(WORKBOOK_FILL_HOVER_SETTLE_MS, signal ?? new AbortController().signal)
+    const current = await readGoogleSheetsFillHandle(tabId)
+    const point = googleFillHandlePoint(current)
+    if (point !== null && point.hit?.isHandle === true) return point
+  }
+  throw new Error('The Google Sheets fill handle could not be hovered or hit-tested; keep the source range visible and retry')
+}
+
+async function hoverExcelFillHandle(tabId, frameId, offset, topViewport, signal) {
+  const initial = await readExcelFillHandle(tabId, frameId)
+  const first = excelFillHandlePoint(initial, offset, topViewport)
+  if (first === null) {
+    throw new Error('The Excel Online fill handle is unavailable, clipped, or outside the viewport for the selected source range')
+  }
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    await withDebugger(tabId, async target => {
+      signal?.throwIfAborted()
+      await sendWorkbookResizeMouseMove(target, first.pointTop, false)
+    })
+    await delay(WORKBOOK_FILL_HOVER_SETTLE_MS, signal ?? new AbortController().signal)
+    const current = await readExcelFillHandle(tabId, frameId)
+    const point = excelFillHandlePoint(current, offset, topViewport)
+    if (point !== null && point.hit?.isHandle === true) return point
+  }
+  throw new Error('The Excel Online fill handle could not be hovered or hit-tested; keep the source range visible and retry')
+}
+
+function verifyExcelFillSelection(navigation, requested) {
+  if (!isRecord(navigation) || navigation.confirmed !== true) {
+    throw new Error(PAGE_ERROR_PREFIX + 'Workbook fill could not select ' + requested.normalized + ': '
+      + String(navigation?.reason ?? 'the selection was not confirmed'))
+  }
+  if (requested.isRange) {
+    if (navigation.selection?.range !== requested.normalized) {
+      throw new Error('Excel selected a different range than requested; merged or expanded selections are not supported for fill')
+    }
+  } else if (normalizeExcelAddress(navigation.selection?.address) !== requested.anchor) {
+    throw new Error('Excel selected a different cell than requested; merged or expanded selections are not supported for fill')
+  }
+}
+
+async function selectGoogleFillRange(tabId, range, expectedSheetName, signal) {
+  const requested = parseWorkbookFillAddress(range)
+  if (requested === null) throw new Error('The fill range is not a bounded A1 address')
+  const selected = await selectGoogleSheetsRange(tabId, requested.normalized, expectedSheetName, signal)
+  if (!isRecord(selected) || !isRecord(selected.selection) || selected.selection.normalized !== requested.normalized) {
+    throw new Error('Google Sheets selected a different range than requested; merged or expanded selections are not supported for fill')
+  }
+  return selected
+}
+
+async function selectExcelFillRange(tabId, frameId, range, expectedSheetName, signal, policy) {
+  const requested = parseWorkbookFillAddress(range)
+  if (requested === null) throw new Error('The fill range is not a bounded A1 address')
+  const navigation = await selectWorkbookCellWithRetry(tabId, frameId, requested.normalized, expectedSheetName, signal, policy)
+  verifyExcelFillSelection(navigation, requested)
+  return navigation
+}
+
+async function selectWorkbookFillRange(tabId, frameId, provider, range, expectedSheetName, signal, policy) {
+  if (provider === 'google-sheets') return await selectGoogleFillRange(tabId, range, expectedSheetName, signal)
+  return await selectExcelFillRange(tabId, frameId, range, expectedSheetName, signal, policy)
+}
+
+async function readGoogleFillMatrix(tabId, range, expectedSheetName, signal) {
+  const area = requireGoogleSheetsArea(range, WORKBOOK_FILL_MAX_CELLS, true)
+  const result = await readGoogleSheetsArea(tabId, area, expectedSheetName, signal)
+  const rows = []
+  for (let row = 0; row < area.rowCount; row++) {
+    rows.push(result.cells.slice(row * area.columnCount, (row + 1) * area.columnCount))
+  }
+  await clearWorkbookFillCopyMarquee(tabId, signal)
+  return rows
+}
+
+async function readExcelFillClipboardText(tabId, originalText, signal) {
+  const started = Date.now()
+  let lastText = null
+  while (Date.now() - started < WORKBOOK_FILL_CLIPBOARD_TIMEOUT_MS) {
+    signal?.throwIfAborted()
+    try {
+      const clip = await readClipboardFromTab(tabId)
+      lastText = typeof clip.text === 'string' ? clip.text : ''
+    } catch {
+      await delay(WORKBOOK_FILL_CLIPBOARD_POLL_MS, signal ?? new AbortController().signal)
+      continue
+    }
+    if (/retrieving data/iu.test(lastText)) {
+      await delay(200, signal ?? new AbortController().signal)
+      continue
+    }
+    if (lastText !== originalText) return lastText
+    if (Date.now() - started >= 500) return lastText
+    await delay(WORKBOOK_FILL_CLIPBOARD_POLL_MS, signal ?? new AbortController().signal)
+  }
+  throw new Error('Excel copied the selected range but the clipboard text could not be read; check Clipboard access and retry')
+}
+
+async function readExcelFillMatrix(tabId, frameId, range, expectedSheetName, signal, policy) {
+  const requested = parseWorkbookFillAddress(range)
+  if (requested === null) throw new Error('The verification range is not a bounded A1 address')
+  let originalText
+  try {
+    const clip = await readClipboardFromTab(tabId)
+    if (!isRecord(clip) || typeof clip.text !== 'string') throw new Error('The clipboard could not be read')
+    originalText = clip.text
+  } catch (error) {
+    throw new Error('Could not read the current clipboard before verifying filled cells: ' + String(error?.message ?? error))
+  }
+  let failure = null
+  let matrix = null
+  try {
+    const navigation = await selectWorkbookCellWithRetry(
+      tabId, frameId, requested.normalized, expectedSheetName, signal, policy)
+    verifyExcelFillSelection(navigation, requested)
+    await focusWorkbookClipboardGrid(tabId, frameId, expectedSheetName)
+    const dialogs = await inspectWorkbookClipboardDialogs(tabId, frameId)
+    if (dialogs.length > 0) throw workbookClipboardDialogError(dialogs)
+    await sendWorkbookClipboardShortcut(tabId, 'copy', signal)
+    const confirmation = await confirmWorkbookClipboardWrite(tabId, frameId, signal)
+    if (confirmation.verified === false) {
+      throw new Error('Excel did not write the selected range to the clipboard; the fill could not be verified')
+    }
+    const text = await readExcelFillClipboardText(tabId, originalText, signal)
+    const rows = text === '' ? [] : parseTsv(text)
+    matrix = normalizeFillMatrix(rows, requested)
+  } catch (error) {
+    failure = error
+  }
+  await clearWorkbookFillCopyMarquee(tabId, signal)
+  let restoreFailure = null
+  try {
+    await clipboardOperation('write', originalText)
+  } catch (error) {
+    restoreFailure = error
+  }
+  if (failure !== null) {
+    if (restoreFailure !== null) {
+      throw new Error(String(failure?.message ?? failure) + ' The original clipboard also could not be restored.')
+    }
+    throw failure
+  }
+  if (restoreFailure !== null) {
+    throw new Error('Filled cells were read but the original clipboard could not be restored; copy the desired content again if needed.')
+  }
+  return matrix
+}
+
+async function readWorkbookFillMatrix(tabId, frameId, provider, range, expectedSheetName, signal, policy) {
+  if (provider === 'google-sheets') return await readGoogleFillMatrix(tabId, range, expectedSheetName, signal)
+  return await readExcelFillMatrix(tabId, frameId, range, expectedSheetName, signal, policy)
+}
+
+async function readExcelFillPopupPayload(tabId, frameId) {
+  const payload = await runInFrame(tabId, frameId, frameWorkbookFillPayload, ['popup'], 'MAIN')
+  if (!isRecord(payload) || payload.recognized !== true) throw new Error('The Excel Auto Fill Options popup is unavailable')
+  return payload
+}
+
+async function waitForExcelFillPopup(tabId, frameId, signal, timeoutMs) {
+  const deadline = Date.now() + timeoutMs
+  let previousCenter = null
+  while (Date.now() < deadline) {
+    signal?.throwIfAborted()
+    const payload = await readExcelFillPopupPayload(tabId, frameId)
+    const center = payload.buttonCenter
+    if (isRecord(payload.button) && isRecord(center)
+      && pointInsideWorkbookFillViewport(center, payload.viewport)) {
+      // Require the same positioned center on two consecutive polls so React
+      // has finished moving the callout away from its hidden template origin.
+      if (previousCenter !== null && pointDistance(previousCenter, center) <= 1) return payload
+      previousCenter = center
+    } else {
+      previousCenter = null
+    }
+    await delay(WORKBOOK_FILL_POPUP_POLL_MS, signal ?? new AbortController().signal)
+  }
+  return null
+}
+
+async function dismissExcelFillPopup(tabId, frameId, signal) {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const payload = await readExcelFillPopupPayload(tabId, frameId).catch(() => null)
+    if (payload === null || (!isRecord(payload.button) && payload.menuOpen !== true)) return true
+    await pressWorkbookFillEscape(tabId, signal)
+    await delay(160, signal ?? new AbortController().signal)
+  }
+  const payload = await readExcelFillPopupPayload(tabId, frameId).catch(() => null)
+  return payload === null || (!isRecord(payload.button) && payload.menuOpen !== true)
+}
+
+async function handleExcelFillPopupAfterDrag(tabId, frameId, offset, seriesMode, signal) {
+  const popup = await waitForExcelFillPopup(tabId, frameId, signal, WORKBOOK_FILL_POPUP_TIMEOUT_MS)
+  if (popup === null) {
+    if (seriesMode === 'default') {
+      return {
+        popup: { appeared: false },
+        warnings: ['Excel Auto Fill Options did not appear after the drag; the default fill, if any, remains in place.'],
+      }
+    }
+    throw new Error('Excel Auto Fill Options did not appear after the drag; the requested seriesMode was not applied')
+  }
+  if (seriesMode === 'default') {
+    const dismissed = await dismissExcelFillPopup(tabId, frameId, signal)
+    return {
+      popup: { appeared: true, chosen: null },
+      warnings: dismissed ? [] : ['The Excel Auto Fill Options popup could not be dismissed; press Escape in Chrome if it remains visible.'],
+    }
+  }
+  const label = seriesMode === 'copy' ? 'Copy Cells' : 'Fill Series'
+  try {
+    const refreshed = await readExcelFillPopupPayload(tabId, frameId).catch(() => null)
+    const livePopup = refreshed !== null && isRecord(refreshed.button) && isRecord(refreshed.buttonCenter)
+      ? refreshed
+      : popup
+    if (!isRecord(livePopup.buttonCenter)) throw new Error('The Excel Auto Fill Options button is not clickable')
+    await clickWorkbookFillLocalPoint(tabId, offset, livePopup.buttonCenter, signal)
+    const deadline = Date.now() + WORKBOOK_FILL_POPUP_MENU_TIMEOUT_MS
+    let menu = null
+    let previousItemCenter = null
+    while (Date.now() < deadline) {
+      signal?.throwIfAborted()
+      const current = await readExcelFillPopupPayload(tabId, frameId)
+      const candidate = current.menuOpen === true && Array.isArray(current.items)
+        ? (current.items.find(entry => entry.label === label)
+          ?? current.items.find(entry => entry.label.includes(label)))
+        : null
+      if (candidate !== null && candidate !== undefined && isRecord(candidate.center)
+        && candidate.hit === true && pointInsideWorkbookFillViewport(candidate.center, current.viewport)) {
+        if (previousItemCenter !== null && pointDistance(previousItemCenter, candidate.center) <= 1) {
+          menu = current
+          break
+        }
+        previousItemCenter = candidate.center
+      } else {
+        previousItemCenter = null
+      }
+      await delay(WORKBOOK_FILL_POPUP_POLL_MS, signal ?? new AbortController().signal)
+    }
+    if (menu === null) throw new Error('Excel did not open the Auto Fill Options menu')
+    const available = menu.items.map(item => item.label).filter(label => typeof label === 'string')
+    const item = menu.items.find(entry => entry.label === label) ?? menu.items.find(entry => entry.label.includes(label))
+    if (!isRecord(item) || !isRecord(item.center) || item.hit !== true) {
+      throw new Error('Excel Auto Fill Options does not offer a clickable "' + label + '" (available: ' + available.join(', ') + ')')
+    }
+    await clickWorkbookFillLocalPoint(tabId, offset, item.center, signal)
+    await delay(450, signal ?? new AbortController().signal)
+    return { popup: { appeared: true, available, chosen: label }, warnings: [] }
+  } finally {
+    await dismissExcelFillPopup(tabId, frameId, signal).catch(() => {})
+  }
+}
+
+async function dragWorkbookFillHandle(tabId, startTop, endTop, signal) {
+  let pressed = false
+  let current = startTop
+  try {
+    await withDebugger(tabId, async target => {
+      signal?.throwIfAborted()
+      await sendWorkbookResizeMouseMove(target, startTop, false)
+      await delay(WORKBOOK_FILL_PRESS_DELAY_MS, signal ?? new AbortController().signal)
+      await sendWorkbookResizeMousePress(target, startTop, 1)
+      pressed = true
+      await delay(WORKBOOK_FILL_PRESS_DELAY_MS, signal ?? new AbortController().signal)
+      for (let step = 1; step <= WORKBOOK_FILL_STEP_COUNT; step++) {
+        signal?.throwIfAborted()
+        const progress = step / WORKBOOK_FILL_STEP_COUNT
+        current = {
+          x: startTop.x + (endTop.x - startTop.x) * progress,
+          y: startTop.y + (endTop.y - startTop.y) * progress,
+        }
+        await sendWorkbookResizeMouseMove(target, current, true)
+        await delay(WORKBOOK_FILL_STEP_DELAY_MS, signal ?? new AbortController().signal)
+      }
+      await sendWorkbookResizeMouseRelease(target, endTop, 1)
+      pressed = false
+    })
+  } finally {
+    if (pressed) {
+      await withDebugger(tabId, async target => {
+        await sendWorkbookResizeMouseRelease(target, current, 1)
+      }).catch(() => {})
+    }
+  }
+}
+
+async function doubleClickWorkbookFillHandle(tabId, pointTop, signal) {
+  let pressed = false
+  let count = 1
+  try {
+    await withDebugger(tabId, async target => {
+      signal?.throwIfAborted()
+      await sendWorkbookResizeMouseMove(target, pointTop, false)
+      await delay(WORKBOOK_FILL_PRESS_DELAY_MS, signal ?? new AbortController().signal)
+      await sendWorkbookResizeMousePress(target, pointTop, 1)
+      pressed = true
+      count = 1
+      await delay(60, signal ?? new AbortController().signal)
+      await sendWorkbookResizeMouseRelease(target, pointTop, 1)
+      pressed = false
+      await delay(80, signal ?? new AbortController().signal)
+      await sendWorkbookResizeMousePress(target, pointTop, 2)
+      pressed = true
+      count = 2
+      await delay(60, signal ?? new AbortController().signal)
+      await sendWorkbookResizeMouseRelease(target, pointTop, 2)
+      pressed = false
+    })
+  } finally {
+    if (pressed) {
+      await withDebugger(tabId, async target => {
+        await sendWorkbookResizeMouseRelease(target, pointTop, count)
+      }).catch(() => {})
+    }
+  }
+}
+
+async function hoverWorkbookFillHandle(tabId, frameId, provider, offset, topViewport, signal) {
+  if (provider === 'google-sheets') return await hoverGoogleFillHandle(tabId, signal)
+  return await hoverExcelFillHandle(tabId, frameId, offset, topViewport, signal)
+}
+
+async function readWorkbookFillHandlePoint(tabId, frameId, provider, offset, topViewport) {
+  if (provider === 'google-sheets') {
+    const payload = await readGoogleSheetsFillHandle(tabId)
+    return googleFillHandlePoint(payload)
+  }
+  const payload = await readExcelFillHandle(tabId, frameId)
+  return excelFillHandlePoint(payload, offset, topViewport)
+}
+
+function pointDistance(left, right) {
+  return Math.hypot(left.x - right.x, left.y - right.y)
+}
+
+async function measureWorkbookFillDragTarget(options) {
+  const { tabId, frameId, provider, plan, expectedSheetName, offset, topViewport, signal, policy } = options
+  await selectWorkbookFillRange(tabId, frameId, provider, plan.sourceRange, expectedSheetName, signal, policy)
+  let sourceHandle = await hoverWorkbookFillHandle(tabId, frameId, provider, offset, topViewport, signal)
+  let initialPoint = sourceHandle.pointTop
+  try {
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      signal?.throwIfAborted()
+      await selectWorkbookFillRange(tabId, frameId, provider, plan.tempRange, expectedSheetName, signal, policy)
+      const tempPoint = await readWorkbookFillHandlePoint(tabId, frameId, provider, offset, topViewport)
+      if (tempPoint === null) {
+        throw new Error('Could not measure the destination fill handle; the destination may be outside the visible viewport or clipped')
+      }
+      let targetTop
+      if (provider === 'google-sheets') {
+        targetTop = tempPoint.pointTop
+        if (!pointInsideWorkbookFillViewport(targetTop, tempPoint.viewport)) {
+          throw new Error('The destination is outside the current visible Google Sheets viewport; auto-scroll is not supported for fill drags, so bring the destination into view and retry')
+        }
+      } else {
+        const targetLocal = excelFillTargetPoint(tempPoint.pointLocal, plan.direction)
+        targetTop = { x: targetLocal.x + offset.x, y: targetLocal.y + offset.y }
+        if (!pointInsideWorkbookFillViewport(targetLocal, tempPoint.viewport)
+          || !pointInsideWorkbookFillViewport(targetTop, topViewport)) {
+          throw new Error('The destination is outside the current visible Excel Online viewport; auto-scroll is not supported for fill drags, so bring the destination into view and retry')
+        }
+      }
+      await selectWorkbookFillRange(tabId, frameId, provider, plan.sourceRange, expectedSheetName, signal, policy)
+      sourceHandle = await hoverWorkbookFillHandle(tabId, frameId, provider, offset, topViewport, signal)
+      const drift = pointDistance(sourceHandle.pointTop, initialPoint)
+      if (drift <= 2) return { sourceHandle, sourcePoint: sourceHandle.pointTop, targetPoint: targetTop }
+      initialPoint = sourceHandle.pointTop
+    }
+    throw new Error('The spreadsheet scrolled while measuring the destination; keep the source and destination visible together and retry')
+  } catch (error) {
+    await selectWorkbookFillRange(tabId, frameId, provider, plan.sourceRange, expectedSheetName, signal, policy).catch(() => {})
+    throw error
+  }
+}
+
+function boundWorkbookFillValues(matrix) {
+  if (!Array.isArray(matrix)) return { values: null, truncated: false }
+  const values = []
+  let remaining = WORKBOOK_FILL_MAX_RESULT_VALUES
+  let truncated = false
+  for (const row of matrix) {
+    if (remaining <= 0) {
+      truncated = true
+      break
+    }
+    if (!Array.isArray(row)) continue
+    if (row.length > remaining) {
+      values.push(row.slice(0, remaining))
+      remaining = 0
+      truncated = true
+      continue
+    }
+    values.push(row.slice())
+    remaining -= row.length
+  }
+  return { values, truncated }
+}
+
+function fillDownBelowRect(plan) {
+  if (plan.source.endRow >= plan.windowRect.endRow) return null
+  return {
+    startRow: plan.source.endRow + 1,
+    startColumn: plan.source.startColumn,
+    endRow: plan.windowRect.endRow,
+    endColumn: plan.source.endColumn,
+  }
+}
+
+function fillReadbackErrorText(error) {
+  const text = String(error?.message ?? error)
+  return text.startsWith(PAGE_ERROR_PREFIX) ? text : 'Fill verification failed: ' + text
+}
+
+async function restoreBestEffortFillSelection(tabId, frameId, provider, range, expectedSheetName, signal, policy) {
+  if (typeof range !== 'string' || range === '') return
+  try {
+    await selectWorkbookFillRange(tabId, frameId, provider, range, expectedSheetName, signal, policy)
+  } catch {
+    // The fill result and its verification are already established.
+  }
+}
+
+async function verifyWorkbookFillDrag(options) {
+  const {
+    tabId, frameId, provider, plan, expectedSheetName, preMatrix, offset, topViewport, signal, policy,
+    popup, warnings, seriesModeApplied,
+  } = options
+  let postMatrix = null
+  let readbackError = null
+  let destinationChanged = false
+  let destinationHasData = false
+  let sourceHasData = false
+  let verification = 'readback-failed'
+  let verified = false
+
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    signal?.throwIfAborted()
+    postMatrix = null
+    readbackError = null
+    try {
+      postMatrix = await readWorkbookFillMatrix(
+        tabId, frameId, provider, plan.resultRange, expectedSheetName, signal, policy)
+    } catch (error) {
+      readbackError = error
+      postMatrix = null
+    }
+    if (postMatrix !== null) {
+      const preSource = extractFillMatrix(preMatrix, plan.resultRect, plan.source)
+      const preDestination = extractFillMatrix(preMatrix, plan.resultRect, plan.destinationRect)
+      const postDestination = extractFillMatrix(postMatrix, plan.resultRect, plan.destinationRect)
+      sourceHasData = fillMatrixHasData(preSource)
+      destinationHasData = fillMatrixHasData(postDestination)
+      destinationChanged = !fillMatricesEqual(preDestination, postDestination)
+      verified = !sourceHasData || destinationChanged
+      verification = !sourceHasData ? 'source-empty' : (destinationChanged ? 'destination-changed' : 'destination-unchanged')
+      if (verified || attempt === 2) break
+    } else if (attempt === 2) {
+      break
+    }
+    await delay(WORKBOOK_FILL_VERIFY_RETRY_DELAY_MS, signal ?? new AbortController().signal)
+  }
+
+  const resultWarnings = Array.isArray(warnings) ? warnings.slice() : []
+  if (readbackError !== null && postMatrix === null) {
+    resultWarnings.push(fillReadbackErrorText(readbackError))
+    return {
+      tabId, frameId, provider, sheetName: expectedSheetName, action: 'drag',
+      sourceRange: plan.sourceRange, destinationRange: plan.destinationRange, direction: plan.direction,
+      seriesMode: plan.seriesMode,
+      ...(seriesModeApplied === undefined ? {} : { seriesModeApplied }),
+      actualRange: plan.resultRange,
+      verified: false,
+      verification: 'readback-failed',
+      changed: false,
+      values: null,
+      ...(popup === undefined ? {} : { popup }),
+      ...(resultWarnings.length === 0 ? {} : { warnings: resultWarnings }),
+    }
+  }
+  if (!sourceHasData) {
+    resultWarnings.push('The source range is empty in displayed values, so no filled values were expected.')
+  } else if (!destinationChanged) {
+    resultWarnings.push('The destination values did not change after the fill; inspect the sheet before retrying.')
+  }
+  const bounded = boundWorkbookFillValues(postMatrix)
+  if (bounded.truncated) resultWarnings.push('The returned values matrix was truncated; inspect the sheet for the full range.')
+  await restoreBestEffortFillSelection(tabId, frameId, provider, plan.resultRange, expectedSheetName, signal, policy)
+  return {
+    tabId, frameId, provider, sheetName: expectedSheetName, action: 'drag',
+    sourceRange: plan.sourceRange, destinationRange: plan.destinationRange, direction: plan.direction,
+    seriesMode: plan.seriesMode,
+    ...(seriesModeApplied === undefined ? {} : { seriesModeApplied }),
+    actualRange: plan.resultRange,
+    verified,
+    verification,
+    changed: destinationChanged,
+    values: bounded.values,
+    ...(bounded.truncated ? { valuesTruncated: true } : {}),
+    ...(popup === undefined ? {} : { popup }),
+    ...(resultWarnings.length === 0 ? {} : { warnings: resultWarnings }),
+  }
+}
+
+async function verifyWorkbookFillDown(options) {
+  const { tabId, frameId, provider, plan, expectedSheetName, preMatrix, signal, policy, warnings } = options
+  let postMatrix = null
+  let readbackError = null
+  let changes = []
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    signal?.throwIfAborted()
+    postMatrix = null
+    readbackError = null
+    try {
+      postMatrix = await readWorkbookFillMatrix(
+        tabId, frameId, provider, plan.windowRange, expectedSheetName, signal, policy)
+    } catch (error) {
+      readbackError = error
+      postMatrix = null
+    }
+    if (postMatrix !== null) {
+      changes = changedFillCells(preMatrix, postMatrix, plan.windowRect, plan.source)
+      if (changes.length > 0 || attempt === 2) break
+    } else if (attempt === 2) {
+      break
+    }
+    await delay(WORKBOOK_FILL_VERIFY_RETRY_DELAY_MS, signal ?? new AbortController().signal)
+  }
+  const resultWarnings = Array.isArray(warnings) ? warnings.slice() : []
+  if (readbackError !== null && postMatrix === null) {
+    resultWarnings.push(fillReadbackErrorText(readbackError))
+    await restoreBestEffortFillSelection(tabId, frameId, provider, plan.sourceRange, expectedSheetName, signal, policy)
+    return {
+      tabId, frameId, provider, sheetName: expectedSheetName, action: 'fill_down',
+      sourceRange: plan.sourceRange, seriesMode: 'default',
+      actualRange: null,
+      verified: false,
+      verification: 'readback-failed',
+      changedCellCount: 0,
+      values: null,
+      ...(resultWarnings.length === 0 ? {} : { warnings: resultWarnings }),
+    }
+  }
+  if (changes.length === 0) {
+    resultWarnings.push('No filled cells were detected below the source. The adjacent data may already be filled or the double-click may not have reached the fill handle.')
+    await restoreBestEffortFillSelection(tabId, frameId, provider, plan.sourceRange, expectedSheetName, signal, policy)
+    return {
+      tabId, frameId, provider, sheetName: expectedSheetName, action: 'fill_down',
+      sourceRange: plan.sourceRange, seriesMode: 'default',
+      actualRange: null,
+      verified: false,
+      verification: 'no-filled-cells-detected',
+      changedCellCount: 0,
+      values: null,
+      ...(resultWarnings.length === 0 ? {} : { warnings: resultWarnings }),
+    }
+  }
+  const actualRect = fillRangeForChanges(plan.source, changes)
+  const actualRange = fillAddressForRect(actualRect)
+  const actualValues = extractFillMatrix(postMatrix, plan.windowRect, actualRect)
+  const extentMayContinue = actualRect.endRow === plan.windowRect.endRow
+    && plan.windowRect.endRow < WORKBOOK_FILL_MAX_ROW_INDEX
+  const verified = !extentMayContinue
+  const verification = extentMayContinue ? 'extent-may-exceed-verification-window' : 'cells-filled'
+  if (extentMayContinue) {
+    resultWarnings.push('The filled cells reach the last row of the verification window; the fill may extend further than the reported range.')
+  }
+  const bounded = boundWorkbookFillValues(actualValues)
+  if (bounded.truncated) resultWarnings.push('The returned values matrix was truncated; inspect the sheet for the full range.')
+  await restoreBestEffortFillSelection(tabId, frameId, provider, actualRange, expectedSheetName, signal, policy)
+  return {
+    tabId, frameId, provider, sheetName: expectedSheetName, action: 'fill_down',
+    sourceRange: plan.sourceRange, seriesMode: 'default',
+    actualRange,
+    verified,
+    verification,
+    changedCellCount: changes.length,
+    values: bounded.values,
+    ...(bounded.truncated ? { valuesTruncated: true } : {}),
+    ...(resultWarnings.length === 0 ? {} : { warnings: resultWarnings }),
+  }
+}
+
+async function dispatchWorkbookFill(params, signal, policy) {
+  const problem = workbookFillParamProblem(params)
+  if (problem !== null) throw new Error(problem)
+  const plan = workbookFillPlan(params)
+  const tabId = requireTabId(params.tabId)
+  const provider = params.provider
+  const requestedFrameId = params.frameId === undefined ? undefined : requireFrameId(params.frameId)
+  if (!(await clipboardAccessAllowed())) {
+    throw new Error('Spreadsheet fill verification uses the clipboard. Enable Clipboard access in the extension Settings page after acknowledging the risks, then retry.')
+  }
+  const workbook = await resolveWorkbookFrame(tabId, requestedFrameId)
+  if (workbook.state.provider !== provider) {
+    throw new Error('provider "' + provider + '" does not match the active workbook provider ("'
+      + String(workbook.state.provider) + '")')
+  }
+  const frameId = workbook.frameId
+  const offset = provider === 'excel-online' ? await findWorkbookFrameOffset(tabId, frameId) : { x: 0, y: 0 }
+  const { sheetName } = await ensureWorkbookFillSheet(tabId, frameId, provider, offset, params.sheetName, signal)
+  signal?.throwIfAborted()
+  const topViewport = provider === 'excel-online' ? await readWorkbookFillTopViewport(tabId) : null
+  let xOffset = offset
+  let topBounds = topViewport
+
+  try {
+    const preRange = plan.action === 'drag' ? plan.resultRange : plan.windowRange
+    const preMatrix = await readWorkbookFillMatrix(
+      tabId, frameId, provider, preRange, sheetName, signal, policy)
+
+    if (plan.action === 'drag') {
+      const preDestination = extractFillMatrix(preMatrix, plan.resultRect, plan.destinationRect)
+      if (!plan.overwrite && fillMatrixHasData(preDestination)) {
+        throw new Error('The destination range ' + plan.destinationRange
+          + ' contains non-empty cells. Pass overwrite: true to allow the fill to replace them.')
+      }
+    } else {
+      const belowRect = fillDownBelowRect(plan)
+      const preBelow = belowRect === null ? null : extractFillMatrix(preMatrix, plan.windowRect, belowRect)
+      if (!plan.overwrite && fillMatrixHasData(preBelow)) {
+        throw new Error('Some cells below the source in ' + plan.sourceRange
+          + ' contain data. Pass overwrite: true to allow the fill to replace them, or move the source to an empty area.')
+      }
+    }
+
+    if (plan.action === 'drag') {
+      const measured = await measureWorkbookFillDragTarget({
+        tabId, frameId, provider, plan, expectedSheetName: sheetName,
+        offset: xOffset, topViewport: topBounds, signal, policy,
+      })
+      await dragWorkbookFillHandle(tabId, measured.sourcePoint, measured.targetPoint, signal)
+      let popup
+      let warnings = []
+      let seriesModeApplied = 'default'
+      if (provider === 'excel-online') {
+        const popupOutcome = await handleExcelFillPopupAfterDrag(
+          tabId, frameId, xOffset, plan.seriesMode, signal)
+        popup = popupOutcome.popup
+        warnings = popupOutcome.warnings ?? []
+        if (popup?.chosen) seriesModeApplied = plan.seriesMode
+        await delay(300, signal ?? new AbortController().signal)
+      } else {
+        await delay(WORKBOOK_FILL_SETTLE_MS, signal ?? new AbortController().signal)
+      }
+      return await verifyWorkbookFillDrag({
+        tabId, frameId, provider, plan, expectedSheetName: sheetName, preMatrix,
+        offset: xOffset, topViewport: topBounds, signal, policy, popup, warnings, seriesModeApplied,
+      })
+    }
+
+    await selectWorkbookFillRange(tabId, frameId, provider, plan.sourceRange, sheetName, signal, policy)
+    const handle = await hoverWorkbookFillHandle(tabId, frameId, provider, xOffset, topBounds, signal)
+    await doubleClickWorkbookFillHandle(tabId, handle.pointTop, signal)
+    if (provider === 'excel-online') {
+      const stray = await waitForExcelFillPopup(tabId, frameId, signal, 500).catch(() => null)
+      if (stray !== null) await dismissExcelFillPopup(tabId, frameId, signal).catch(() => {})
+      await delay(WORKBOOK_FILL_SETTLE_MS, signal ?? new AbortController().signal)
+    } else {
+      await delay(WORKBOOK_FILL_SETTLE_MS, signal ?? new AbortController().signal)
+    }
+    return await verifyWorkbookFillDown({
+      tabId, frameId, provider, plan, expectedSheetName: sheetName, preMatrix, signal, policy,
+    })
+  } finally {
+    if (provider === 'excel-online') {
+      await dismissExcelFillPopup(tabId, frameId, new AbortController().signal).catch(() => {})
+    }
+  }
 }
 
 async function resolveWorkbookFrame(tabId, requestedFrameId) {
@@ -10875,13 +11798,26 @@ function frameWorkbookNavigationPayload(action, expectedSheetName, expectedAddre
     if (googleSheets) {
       const activeTabs = document.querySelectorAll('.docs-sheet-active-tab .docs-sheet-tab-name')
       if (activeTabs.length === 1) activeSheetName = activeTabs[0].textContent.trim() || null
-    } else if (context !== null) {
-      try {
-        const workbookContext = JSON.parse(context.value)
-        if (typeof workbookContext?.ActiveSheetName === 'string' && workbookContext.ActiveSheetName !== '') {
-          activeSheetName = workbookContext.ActiveSheetName
+    } else {
+      // Excel's workbookContext ActiveSheetName can stay on the previous sheet
+      // after switching tabs. Prefer the selected worksheet tab, whose label is
+      // live, and fall back to the workbook context when the tab is unavailable.
+      const selectedTab = document.querySelector('[aria-label^="Worksheet "][aria-selected="true"]')
+      if (selectedTab !== null) {
+        const label = selectedTab.getAttribute('aria-label')
+        if (typeof label === 'string' && label.startsWith('Worksheet ')) {
+          const name = label.slice('Worksheet '.length).trim()
+          if (name !== '') activeSheetName = name
         }
-      } catch {}
+      }
+      if (activeSheetName === null && context !== null) {
+        try {
+          const workbookContext = JSON.parse(context.value)
+          if (typeof workbookContext?.ActiveSheetName === 'string' && workbookContext.ActiveSheetName !== '') {
+            activeSheetName = workbookContext.ActiveSheetName
+          }
+        } catch {}
+      }
     }
     const active = document.activeElement
     const documentFocused = document.hasFocus()
