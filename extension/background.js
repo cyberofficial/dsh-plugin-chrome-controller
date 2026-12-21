@@ -20,6 +20,12 @@ import {
 } from './evaluation-sanitize.js'
 import { PAGE_ERROR_PREFIX } from './page-content.js'
 import { frameGoogleSheetsPayload } from './google-sheets-page.js'
+import {
+  googleSheetsShortcutAfterWarnings,
+  googleSheetsShortcutStateError,
+  listGoogleSheetsShortcuts,
+  resolveGoogleSheetsShortcut,
+} from './google-sheets-shortcuts.js'
 import { frameGoogleSheetsResizePayload, frameWorkbookResizePayload } from './workbook-resize-page.js'
 import { frameGoogleSheetsFillPayload, frameWorkbookFillPayload } from './workbook-fill-page.js'
 import {
@@ -212,6 +218,10 @@ const GOOGLE_SHEETS_CLIPBOARD_EVENT_TIMEOUT_MS = 2_500
 const GOOGLE_SHEETS_CLIPBOARD_POLL_MS = 60
 const GOOGLE_SHEETS_CLIPBOARD_WRITE_SETTLE_MS = 300
 const GOOGLE_SHEETS_CLIPBOARD_PASTE_SETTLE_MS = 1_400
+// Keyboard shortcut sequences (for example Ctrl+Alt+A, Ctrl+Alt+C) need the
+// app to see each chord before the next arrives; single chords return at once.
+const GOOGLE_SHEETS_SHORTCUT_CHORD_DELAY_MS = 200
+const GOOGLE_SHEETS_SHORTCUT_SETTLE_MS = 180
 // Spreadsheet boundary resizing. Hover/cursor discovery uses trusted CDP mouse
 // moves and reads the page after each move; the drag always releases the button
 // in a finally block so a failed verification never leaves a drag active.
@@ -716,6 +726,23 @@ const KEYS = {
   PageUp: { key: 'PageUp', code: 'PageUp', virtualKey: 33 },
   PageDown: { key: 'PageDown', code: 'PageDown', virtualKey: 34 },
   Space: { key: ' ', code: 'Space', virtualKey: 32, text: ' ' },
+  Insert: { key: 'Insert', code: 'Insert', virtualKey: 45 },
+  F1: { key: 'F1', code: 'F1', virtualKey: 112 },
+  F2: { key: 'F2', code: 'F2', virtualKey: 113 },
+  F3: { key: 'F3', code: 'F3', virtualKey: 114 },
+  F4: { key: 'F4', code: 'F4', virtualKey: 115 },
+  F5: { key: 'F5', code: 'F5', virtualKey: 116 },
+  F6: { key: 'F6', code: 'F6', virtualKey: 117 },
+  F7: { key: 'F7', code: 'F7', virtualKey: 118 },
+  F8: { key: 'F8', code: 'F8', virtualKey: 119 },
+  F9: { key: 'F9', code: 'F9', virtualKey: 120 },
+  F10: { key: 'F10', code: 'F10', virtualKey: 121 },
+  F11: { key: 'F11', code: 'F11', virtualKey: 122 },
+  F12: { key: 'F12', code: 'F12', virtualKey: 123 },
+  '→': { key: 'ArrowRight', code: 'ArrowRight', virtualKey: 39 },
+  '←': { key: 'ArrowLeft', code: 'ArrowLeft', virtualKey: 37 },
+  '↑': { key: 'ArrowUp', code: 'ArrowUp', virtualKey: 38 },
+  '↓': { key: 'ArrowDown', code: 'ArrowDown', virtualKey: 40 },
 }
 
 /** US-layout key descriptors for printable ASCII 32..126. */
@@ -915,7 +942,11 @@ function parseKeyChord(value) {
   if ((modifiers & 1) !== 0 && isF4) return undefined
   if (((modifiers & 2) !== 0 || (modifiers & 4) !== 0) && isW) return undefined
   if ((modifiers & 2) !== 0 && (modifiers & 8) !== 0 && keyLower === 'q') return undefined
-  const text = (modifiers & ~8) === 0 ? base.text : undefined
+  // Shift+Space is a Google Sheets/Excel row-selection shortcut. Sending the
+  // space as text turns it into a cell edit that inserts a literal space, so
+  // omit text for the shifted Space chord while keeping plain Space typable.
+  const shiftedSpace = base.code === 'Space' && (modifiers & 8) !== 0
+  const text = (modifiers & ~8) === 0 && !shiftedSpace ? base.text : undefined
   return {
     key: base.key,
     code: base.code,
@@ -950,10 +981,13 @@ function keyChordCaseHint(value) {
 
 /** Modifier keys, dispatched around a chord so Chromium's input tracker stays balanced. */
 const MODIFIER_KEYS = [
-  { bit: 1, key: 'Alt', code: 'AltLeft', vk: 164 },
-  { bit: 2, key: 'Control', code: 'ControlLeft', vk: 162 },
+  // Browser key events expose keyCode 18/17/16 for Alt/Control/Shift, not the
+  // left-specific 164/162/160 codes. Google Sheets tracks Shift by that keyCode
+  // when deciding between Shift+Space row selection and a literal space edit.
+  { bit: 1, key: 'Alt', code: 'AltLeft', vk: 18 },
+  { bit: 2, key: 'Control', code: 'ControlLeft', vk: 17 },
   { bit: 4, key: 'Meta', code: 'MetaLeft', vk: 91 },
-  { bit: 8, key: 'Shift', code: 'ShiftLeft', vk: 160 },
+  { bit: 8, key: 'Shift', code: 'ShiftLeft', vk: 16 },
 ]
 
 async function dispatchKey(target, type, key, modifiers) {
@@ -972,18 +1006,23 @@ async function dispatchKey(target, type, key, modifiers) {
  * browser restarts; balanced modifier keyDown/keyUp pairs prevent that. Every
  * keyDown is released in `finally`, so an aborted press cannot leave a key stuck.
  */
-async function pressKey(target, key) {
+async function pressKey(target, key, options = {}) {
   const modifiers = key.modifiers ?? 0
   const modifierKeys = MODIFIER_KEYS.filter(m => (modifiers & m.bit) !== 0)
   const pressed = []
   let held = 0
+  // Shortcut chords and Shift+Space must not take the text-producing keyDown
+  // path: on a Sheets grid it turns Space into a cell edit with a literal space.
+  // rawKeyDown sends the real key event without generating text.
+  const useRawKeyDown = options.rawKeyDown === true || (key.code === 'Space' && (modifiers & 8) !== 0)
+  const keyDownType = useRawKeyDown ? 'rawKeyDown' : 'keyDown'
   try {
     for (const m of modifierKeys) {
       held |= m.bit
-      await dispatchKey(target, 'keyDown', { key: m.key, code: m.code, vk: m.vk }, held)
+      await dispatchKey(target, keyDownType, { key: m.key, code: m.code, vk: m.vk }, held)
       pressed.push({ key: m.key, code: m.code, vk: m.vk, bit: m.bit })
     }
-    await dispatchKey(target, 'keyDown', { key: key.key, code: key.code, vk: key.virtualKey, text: key.text }, modifiers)
+    await dispatchKey(target, keyDownType, { key: key.key, code: key.code, vk: key.virtualKey, text: key.text }, modifiers)
     pressed.push({ key: key.key, code: key.code, vk: key.virtualKey, bit: 0 })
     await dispatchKey(target, 'keyUp', { key: key.key, code: key.code, vk: key.virtualKey }, modifiers)
     pressed.pop()
@@ -1017,7 +1056,7 @@ async function typeCharacter(target, char, prevChar, baseDelayMs, settings, sign
   if (shifted) {
     await debuggerCommand(target, 'Input.dispatchKeyEvent', {
       type: 'keyDown', key: 'Shift', code: 'ShiftLeft', modifiers,
-      windowsVirtualKeyCode: 160, nativeVirtualKeyCode: 160,
+      windowsVirtualKeyCode: 16, nativeVirtualKeyCode: 16,
     }).catch(() => {})
   }
   try {
@@ -1042,7 +1081,7 @@ async function typeCharacter(target, char, prevChar, baseDelayMs, settings, sign
     if (shifted) {
       await debuggerCommand(target, 'Input.dispatchKeyEvent', {
         type: 'keyUp', key: 'Shift', code: 'ShiftLeft', modifiers: 0,
-        windowsVirtualKeyCode: 160, nativeVirtualKeyCode: 160,
+        windowsVirtualKeyCode: 16, nativeVirtualKeyCode: 16,
       }).catch(() => {})
     }
   }
@@ -4599,6 +4638,11 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
     || method === 'browser.operationDiagnostics' || method === 'browser.resetTab') {
     return runRecoveryCommand(method, params, signal)
   }
+  // Shortcut discovery is a read-only catalog lookup. It needs no tab, so it
+  // must not take the automatic workbook activation path below.
+  if (method === 'page.googleSheets' && params?.action === 'shortcuts') {
+    return await dispatchGoogleSheets(params, signal)
+  }
   if (typeof method === 'string' && (method.startsWith('page.workbook') || method === 'page.googleSheets')) {
     // Every workbook command targets a dedicated Excel Online or Google Sheets
     // tab. Activate it before validation/resolution and before any UI work so
@@ -7808,12 +7852,104 @@ async function dispatchGoogleSheetsClipboard(tabId, action, params, expectedShee
   return result
 }
 
+async function dispatchGoogleSheetsShortcut(tabId, params, signal) {
+  const resolution = resolveGoogleSheetsShortcut({
+    shortcut: params.shortcut,
+    keys: params.keys,
+    category: params.category,
+    sequence: params.sequence,
+    allowCompatible: params.allowCompatible === true,
+    allowContext: params.allowContext === true,
+    confirm: params.confirm === true,
+  })
+  let state = await inspectGoogleSheetsState(tabId)
+  if (state.dialogVisible) throwGoogleSheetsDialog(state)
+  const activeSheet = requireGoogleSheetsSheet(state, params.sheetName)
+  const stateError = googleSheetsShortcutStateError(resolution, state)
+  if (stateError !== null) throw new Error(stateError)
+  const before = {
+    sheetName: state.activeSheetName ?? activeSheet,
+    address: state.nameBox ?? null,
+    editing: state.editing === true,
+    dialogVisible: state.dialogVisible === true,
+    nameBoxFocused: state.nameBoxFocused === true,
+    activeElementId: state.activeElementId ?? null,
+  }
+  const chords = resolution.normalizedChords
+  await withDebugger(tabId, async target => {
+    for (let index = 0; index < chords.length; index += 1) {
+      signal?.throwIfAborted()
+      const parsed = parseKeyChord(chords[index])
+      if (parsed === undefined) throw new Error('Unsupported Google Sheets shortcut chord: ' + chords[index])
+      // Shortcut chords are commands, not typed text. Omitting text keeps
+      // Shift+Space (row selection), single-letter shortcuts, and function keys
+      // from inserting characters while Chrome still receives the real key.
+      await pressKey(target, { ...parsed, text: undefined }, { rawKeyDown: true })
+      if (index < chords.length - 1) {
+        await delay(GOOGLE_SHEETS_SHORTCUT_CHORD_DELAY_MS, signal ?? new AbortController().signal)
+      }
+    }
+  })
+  await delay(GOOGLE_SHEETS_SHORTCUT_SETTLE_MS, signal ?? new AbortController().signal)
+  let after = null
+  try {
+    after = await inspectGoogleSheetsState(tabId)
+  } catch {}
+  const warnings = resolution.warnings.concat(googleSheetsShortcutAfterWarnings(resolution, after))
+  return {
+    tabId,
+    frameId: 0,
+    provider: 'google-sheets',
+    sheetName: activeSheet,
+    shortcut: {
+      ...resolution.action,
+      keys: resolution.keys,
+      sequenceIndex: resolution.sequenceIndex,
+      compatible: resolution.compatible,
+      preferred: resolution.preferred,
+      matchedBy: resolution.matchedBy,
+    },
+    pressed: true,
+    chords: chords.slice(),
+    warnings,
+    before,
+    after: after === null ? null : {
+      sheetName: after.activeSheetName ?? null,
+      address: after.nameBox ?? null,
+      editing: after.editing === true,
+      dialogVisible: after.dialogVisible === true,
+      nameBoxFocused: after.nameBoxFocused === true,
+      formulaFocused: after.formulaFocused === true,
+      activeElementId: after.activeElementId ?? null,
+    },
+    verification: 'state-read',
+  }
+}
+
 async function dispatchGoogleSheets(params, signal) {
   if (!isRecord(params)) throw new Error('Google Sheets parameters are required')
   const action = params.action
-  const actions = ['status', 'navigate', 'edit', 'copy', 'cut', 'paste', 'cancel', 'values', 'search_area', 'probe', 'file']
+  const actions = ['status', 'navigate', 'edit', 'copy', 'cut', 'paste', 'cancel', 'values', 'search_area', 'probe', 'file', 'shortcuts', 'shortcut']
   if (typeof action !== 'string' || !actions.includes(action)) {
     throw new Error('action must be one of ' + actions.join(', '))
+  }
+  if (action === 'shortcuts') {
+    if (params.query !== undefined && (typeof params.query !== 'string' || params.query.trim() === ''
+      || params.query.length > 100 || /[\u0000-\u001f\u007f]/u.test(params.query))) {
+      throw new Error('query must be 1 to 100 characters of single-line text')
+    }
+    if (params.category !== undefined && (typeof params.category !== 'string' || params.category.trim() === ''
+      || params.category.length > 60 || /[\u0000-\u001f\u007f]/u.test(params.category))) {
+      throw new Error('category must be 1 to 60 characters of single-line text')
+    }
+    if (params.limit !== undefined && (!Number.isSafeInteger(params.limit) || params.limit < 1 || params.limit > 50)) {
+      throw new Error('limit must be an integer between 1 and 50')
+    }
+    if (params.tabId !== undefined) requireTabId(params.tabId)
+    return {
+      provider: 'google-sheets',
+      ...listGoogleSheetsShortcuts({ query: params.query, category: params.category, limit: params.limit }),
+    }
   }
   const tabId = requireTabId(params.tabId)
   if (params.sheetName !== undefined
@@ -7821,6 +7957,8 @@ async function dispatchGoogleSheets(params, signal) {
     throw new Error('sheetName must be a non-empty Google Sheets sheet name of at most 100 characters')
   }
   await requireGoogleSheetsMainFrame(tabId)
+
+  if (action === 'shortcut') return await dispatchGoogleSheetsShortcut(tabId, params, signal)
 
   if (action === 'status') {
     const state = await inspectGoogleSheetsState(tabId)
@@ -7837,7 +7975,7 @@ async function dispatchGoogleSheets(params, signal) {
       },
       capabilities: {
         status: true, navigate: true, edit: true, copy: true, cut: true, paste: true, cancel: true,
-        values: true, searchArea: true, probe: true, file: true,
+        values: true, searchArea: true, probe: true, file: true, shortcuts: true, shortcut: true,
       },
     }
   }
