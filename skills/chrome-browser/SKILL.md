@@ -246,6 +246,8 @@ Use `dsh_browser_sequence` for 1 to 32 known steps on one tab. Pass `tabId`, an 
 - Navigation and waiting actions are `navigate`, `back`, `forward`, `reload`, `wait`, and `wait_for_element`.
 - Inspection actions are `snapshot`, `get_html`, `get_source`, `evaluate`, and `extract`. A `snapshot` step takes the same `maxChars`, `maxLinks` (1 to 100), `includeLinks`, and `frameId` as the standalone tool. Use standalone tools for a frame-specific HTML read or evaluation. Within a sequence, `frameId` is accepted by `scroll` and `snapshot`.
 
+`dsh_browser_sequence` runs page actions only. Do not try to put workbook or Google Sheets actions into it; run those as separate, sequential calls under the spreadsheet execution style above.
+
 The tool returns `ok`, `completedSteps`, and `results`. A step error stops the rest of the sequence and can include `failedStep`, `failedAction`, and `error`. A navigation step that lands on Chrome's error page fails the sequence the same way, even when the step reply looks loaded. Completed actions may already have taken effect. Check each relevant result and verify the page before resuming. Keep approval, form submission, and steps that depend on a visual check outside a fill sequence.
 
 Example for `dsh_browser_sequence` to fill two known fields in a draft, leaving the final action for review.
@@ -363,6 +365,19 @@ Example for `dsh_browser_handle_dialog` to review the pending dialog on a tracke
 ```
 
 ## Excel Online and Google Sheets
+
+### Spreadsheet execution style
+
+**One user command can contain several spreadsheet steps. Execute it as an ordered chain of separate tool calls, one action after another — do not group the steps.**
+
+- **One action per call, in the order requested.** Call a single `workbook_*` tool or a single `dsh_browser_google_sheets` action, wait for its result, check the confirmation and verification fields the tool requires, then make the next call. Never put several spreadsheet actions in one call, a parallel tool batch, or a `dsh_browser_sequence` (that tool supports page actions, not workbook or Google Sheets actions). Spreadsheet focus, selection, Name Box, clipboard, and edit state are shared; grouping or overlapping calls can write to the wrong cell or silently lose an action.
+- **A single user instruction is not a reason to stop between routine steps.** If the user says “write A1, then B1, then resize column C” in one message, carry out all three in the same turn, in order. Do not ask the user to split one command into separate messages or to confirm each ordinary step. Ask only when a step needs a choice only the user can make, a dialog or verification challenge blocks it, or the state is ambiguous.
+- **Stop before the next dependent step when state is uncertain.** If a step returns `confirmed: false`, `verified: false`, an `editGuard`, a dialog, a different sheet or selection than expected, or a timeout, inspect and recover first (`workbook_status`, a range read, or `dsh_browser_operation` for a timed-out or uncertain action). Completed earlier steps may already have applied; report them. Do not continue a dependent step on a stale assumption.
+- **Optimize each step, not by merging steps.** Use the most efficient single action the tool supports: a range read instead of repeated single-cell reads, a range edit or fill instead of many cell-by-cell edits, one `workbook_navigate` or `navigate` followed by the working action, and no redundant status or probe calls once the target is known. Still check every confirmation and verification field the tool's contract requires; never trade correctness for fewer calls.
+- **Use the provider's dedicated tool.** Excel Online uses `dsh_browser_workbook_*`; Google Sheets uses `dsh_browser_google_sheets`. Do not mix them, and do not drive spreadsheet grids through generic page clicks or typing when a dedicated action exists; use generic input only for ribbon, dialog, or other controls the dedicated tools do not cover.
+- **Report the chain once.** Give one ordered summary of what succeeded, what stopped it, and the final selection or state, instead of returning after each individual step.
+
+**Example:** if the user asks “set A1 to 5, then B1 to 10, then resize column B” in one message, use separate calls in this order — edit A1, edit B1, resize column B — verifying each result before the next call. Do not send them as one grouped request or parallel batch, and do not ask the user to repeat each step.
 
 | Tool | Supported use | How to verify |
 | --- | --- | --- |
