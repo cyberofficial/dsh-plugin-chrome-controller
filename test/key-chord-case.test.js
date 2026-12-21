@@ -85,6 +85,15 @@ describe('key chord case hint', () => {
     assert.equal(parseKeyChord('Ctrl+Shift+=').modifiers, 10)
     assert.equal(parseKeyChord('Ctrl+Alt+-').key, '-')
     assert.equal(parseKeyChord('Ctrl+Shift+`').code, 'Backquote')
+    const numpadAdd = parseKeyChord('Ctrl+NumpadAdd')
+    assert.equal(numpadAdd.code, 'NumpadAdd')
+    assert.equal(numpadAdd.virtualKey, 107)
+    assert.equal(numpadAdd.modifiers, 2)
+    assert.equal(numpadAdd.text, undefined)
+    const numpadSubtract = parseKeyChord('Ctrl+Alt+NumpadSubtract')
+    assert.equal(numpadSubtract.code, 'NumpadSubtract')
+    assert.equal(numpadSubtract.virtualKey, 109)
+    assert.equal(numpadSubtract.modifiers, 3)
   })
 
   it('stays quiet for lowercase chords, explicit Shift, plain capitals, and non-letter keys', () => {

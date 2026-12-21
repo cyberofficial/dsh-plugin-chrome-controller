@@ -2107,7 +2107,7 @@ describe('reliability documentation and release metadata', () => {
     const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
     const manifest = JSON.parse(await readFile(new URL('../extension/manifest.json', import.meta.url), 'utf8'))
     assert.equal(pkg.version, manifest.version, 'package.json and manifest.json versions match')
-    assert.equal(pkg.version, '0.1.139', 'target release version is 0.1.139')
+    assert.equal(pkg.version, '0.1.140', 'target release version is 0.1.140')
   })
 })
 
@@ -2168,7 +2168,7 @@ describe('extension manifest CSP for the WebSocket transport', () => {
 
   it('allows WebSocket and HTTP(S) sources for supported DSH origins while keeping script/object restrictions', async () => {
     const { manifest, policy, directives } = await manifestCsp()
-    assert.equal(manifest.version, '0.1.139')
+    assert.equal(manifest.version, '0.1.140')
     assert.equal(manifest.manifest_version, 3)
 
     const scriptSources = directives.get('script-src') ?? []

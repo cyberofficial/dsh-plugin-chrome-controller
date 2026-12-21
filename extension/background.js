@@ -26,6 +26,12 @@ import {
   listGoogleSheetsShortcuts,
   resolveGoogleSheetsShortcut,
 } from './google-sheets-shortcuts.js'
+import {
+  excelShortcutAfterWarnings,
+  excelShortcutStateError,
+  listExcelShortcuts,
+  resolveExcelShortcut,
+} from './excel-shortcuts.js'
 import { frameGoogleSheetsResizePayload, frameWorkbookResizePayload } from './workbook-resize-page.js'
 import { frameGoogleSheetsFillPayload, frameWorkbookFillPayload } from './workbook-fill-page.js'
 import {
@@ -222,6 +228,10 @@ const GOOGLE_SHEETS_CLIPBOARD_PASTE_SETTLE_MS = 1_400
 // app to see each chord before the next arrives; single chords return at once.
 const GOOGLE_SHEETS_SHORTCUT_CHORD_DELAY_MS = 200
 const GOOGLE_SHEETS_SHORTCUT_SETTLE_MS = 180
+// Excel keytip sequences (for example Alt, W) need a pause between steps;
+// held chords inside a step are sent together.
+const EXCEL_SHORTCUT_STEP_DELAY_MS = 260
+const EXCEL_SHORTCUT_SETTLE_MS = 220
 // Spreadsheet boundary resizing. Hover/cursor discovery uses trusted CDP mouse
 // moves and reads the page after each move; the drag always releases the button
 // in a finally block so a failed verification never leaves a drag active.
@@ -743,6 +753,8 @@ const KEYS = {
   '←': { key: 'ArrowLeft', code: 'ArrowLeft', virtualKey: 37 },
   '↑': { key: 'ArrowUp', code: 'ArrowUp', virtualKey: 38 },
   '↓': { key: 'ArrowDown', code: 'ArrowDown', virtualKey: 40 },
+  NumpadAdd: { key: '+', code: 'NumpadAdd', virtualKey: 107 },
+  NumpadSubtract: { key: '-', code: 'NumpadSubtract', virtualKey: 109 },
 }
 
 /** US-layout key descriptors for printable ASCII 32..126. */
@@ -4643,6 +4655,7 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
   if (method === 'page.googleSheets' && params?.action === 'shortcuts') {
     return await dispatchGoogleSheets(params, signal)
   }
+  if (method === 'page.workbookShortcuts') return await dispatchWorkbookShortcuts(params, signal)
   if (typeof method === 'string' && (method.startsWith('page.workbook') || method === 'page.googleSheets')) {
     // Every workbook command targets a dedicated Excel Online or Google Sheets
     // tab. Activate it before validation/resolution and before any UI work so
@@ -5295,6 +5308,9 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
     }
     case 'page.workbookFill': {
       return await dispatchWorkbookFill(params, signal, policy)
+    }
+    case 'page.workbookShortcut': {
+      return await dispatchWorkbookShortcut(params, signal)
     }
     case 'page.workbookProbe': {
       const tabId = requireTabId(params.tabId)
@@ -7922,6 +7938,297 @@ async function dispatchGoogleSheetsShortcut(tabId, params, signal) {
       formulaFocused: after.formulaFocused === true,
       activeElementId: after.activeElementId ?? null,
     },
+    verification: 'state-read',
+  }
+}
+
+async function dispatchWorkbookShortcuts(params, signal) {
+  signal?.throwIfAborted()
+  if (!isRecord(params)) throw new Error('Excel shortcut parameters are required')
+  if (params.tabId !== undefined || params.frameId !== undefined) {
+    throw new Error('tabId and frameId do not apply to the shortcuts action')
+  }
+  if (params.query !== undefined && (typeof params.query !== 'string' || params.query.trim() === ''
+    || params.query.length > 100 || /[\u0000-\u001f\u007f]/u.test(params.query))) {
+    throw new Error('query must be 1 to 100 characters of single-line text')
+  }
+  if (params.category !== undefined && (typeof params.category !== 'string' || params.category.trim() === ''
+    || params.category.length > 60 || /[\u0000-\u001f\u007f]/u.test(params.category))) {
+    throw new Error('category must be 1 to 60 characters of single-line text')
+  }
+  if (params.limit !== undefined && (!Number.isSafeInteger(params.limit) || params.limit < 1 || params.limit > 50)) {
+    throw new Error('limit must be an integer between 1 and 50')
+  }
+  return listExcelShortcuts({ query: params.query, category: params.category, limit: params.limit })
+}
+
+function excelModifierDescriptor(name) {
+  if (name === 'Alt') return { key: 'Alt', code: 'AltLeft', virtualKey: 18, bit: 1 }
+  if (name === 'Ctrl') return { key: 'Control', code: 'ControlLeft', virtualKey: 17, bit: 2 }
+  if (name === 'Meta') return { key: 'Meta', code: 'MetaLeft', virtualKey: 91, bit: 4 }
+  if (name === 'Shift') return { key: 'Shift', code: 'ShiftLeft', virtualKey: 16, bit: 8 }
+  throw new Error('Unsupported Excel shortcut modifier: ' + String(name))
+}
+
+function planExcelShortcutStep(descriptor) {
+  if (!isRecord(descriptor) || typeof descriptor.kind !== 'string') {
+    throw new Error('The Excel shortcut step plan is invalid')
+  }
+  if (descriptor.kind === 'modifier') {
+    // A bare keytip modifier (Alt, Ctrl, Shift, Meta) must be pressed as a real
+    // modifier: its own keydown event carries the modifier bit (for example
+    // altKey: true). Excel does not enter Key Tips mode for altKey: false.
+    return { kind: 'modifier', modifier: excelModifierDescriptor(descriptor.name) }
+  }
+  if (descriptor.kind === 'modifier-chord') {
+    if (!Array.isArray(descriptor.modifiers) || descriptor.modifiers.length === 0) {
+      throw new Error('The Excel shortcut modifier step is invalid')
+    }
+    return { kind: 'modifier-chord', modifiers: descriptor.modifiers.map(excelModifierDescriptor) }
+  }
+  if (descriptor.kind === 'chord') {
+    const parsed = parseKeyChord(descriptor.canonical)
+    if (parsed === undefined) {
+      throw new Error('Unsupported Excel shortcut step: ' + String(descriptor.canonical ?? 'unknown'))
+    }
+    // Keep parsed.text on the plan step: keytip letters need it for their char
+    // event; rawKeyDown chords ignore text because dispatchKey only adds text
+    // for keyDown events.
+    return { kind: 'chord', key: parsed }
+  }
+  throw new Error('Unsupported Excel shortcut step kind: ' + descriptor.kind)
+}
+
+/** Hold a pure modifier chord (for example Alt+Windows) and release it in reverse. */
+async function pressModifierChord(target, modifiers) {
+  const pressed = []
+  let held = 0
+  try {
+    for (const modifier of modifiers) {
+      held |= modifier.bit
+      await dispatchKey(target, 'rawKeyDown', {
+        key: modifier.key, code: modifier.code, vk: modifier.virtualKey,
+      }, held)
+      pressed.push(modifier)
+    }
+  } finally {
+    while (pressed.length > 0) {
+      const modifier = pressed.pop()
+      held &= ~modifier.bit
+      await dispatchKey(target, 'keyUp', {
+        key: modifier.key, code: modifier.code, vk: modifier.virtualKey,
+      }, held).catch(() => {})
+    }
+  }
+}
+
+/**
+ * Send one keytip letter (after a bare modifier or modifier chord) with a real
+ * char event. Excel consumes keytip letters on keypress/char, not on keydown
+ * alone; a rawKeyDown-only letter is ignored and leaves Key Tips active.
+ */
+async function pressKeytipStep(target, key, signal) {
+  // Printable key descriptors (CHAR_KEYS) carry no text field; derive the char
+  // from the key itself for keytip letters such as w or h. Named keys and
+  // modifier chords stay raw.
+  const singleCharacterKey = Array.from(String(key.key)).length === 1
+  const text = typeof key.text === 'string' && key.text !== ''
+    ? key.text
+    : (singleCharacterKey ? key.key : '')
+  if (Array.from(text).length !== 1 || (key.modifiers & ~8) !== 0) {
+    await pressKey(target, { ...key, text: undefined }, { rawKeyDown: true })
+    return
+  }
+  await dispatchKey(target, 'rawKeyDown', { key: key.key, code: key.code, vk: key.virtualKey }, key.modifiers)
+  try {
+    signal?.throwIfAborted()
+    await debuggerCommand(target, 'Input.dispatchKeyEvent', {
+      type: 'char', key: key.key, code: key.code, modifiers: key.modifiers,
+      text, unmodifiedText: text,
+    })
+  } finally {
+    await dispatchKey(target, 'keyUp', { key: key.key, code: key.code, vk: key.virtualKey }, key.modifiers).catch(() => {})
+  }
+}
+
+function summarizeExcelShortcutState(state) {
+  if (!isRecord(state)) return null
+  return {
+    sheetName: typeof state.activeSheetName === 'string' ? state.activeSheetName : null,
+    address: typeof state.address === 'string' ? state.address : null,
+    editing: state.editing === true,
+    dialogVisible: state.dialogVisible === true,
+    ...(typeof state.dialogTitle === 'string' && state.dialogTitle !== '' ? { dialogTitle: state.dialogTitle } : {}),
+    nameBoxFocused: state.focused === true,
+    activeElementId: typeof state.activeElementId === 'string' ? state.activeElementId : null,
+    documentFocused: state.documentFocused === true,
+  }
+}
+
+async function dispatchWorkbookShortcut(params, signal) {
+  if (!isRecord(params)) throw new Error('Excel shortcut parameters are required')
+  const tabId = requireTabId(params.tabId)
+  const requestedFrameId = params.frameId === undefined ? undefined : requireFrameId(params.frameId)
+  if (params.sheetName !== undefined
+    && (typeof params.sheetName !== 'string' || params.sheetName.length < 1 || params.sheetName.length > 31)) {
+    throw new Error('sheetName must be a non-empty Excel sheet name of at most 31 characters')
+  }
+  for (const key of ['allowCommon', 'allowContext', 'confirm']) {
+    if (params[key] !== undefined && typeof params[key] !== 'boolean') throw new Error(key + ' must be a boolean')
+  }
+  const resolution = resolveExcelShortcut({
+    shortcut: params.shortcut,
+    keys: params.keys,
+    category: params.category,
+    sequence: params.sequence,
+    allowCommon: params.allowCommon,
+    allowContext: params.allowContext === true,
+    confirm: params.confirm === true,
+  })
+  const workbook = await resolveWorkbookFrame(tabId, requestedFrameId)
+  if (workbook.state.provider !== 'excel-online') {
+    throw new Error('This tool works on Excel Online. For Google Sheets use dsh_browser_google_sheets actions shortcuts and shortcut.')
+  }
+  const frameId = workbook.frameId
+  let state = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['inspect'], 'MAIN')
+  if (!isRecord(state) || state.recognized !== true) throw new Error('The Excel workbook frame is no longer available')
+  const activeSheetName = state.activeSheetName
+  if (typeof activeSheetName !== 'string' || activeSheetName === '') {
+    throw new Error('The active Excel sheet name is unavailable')
+  }
+  if (params.sheetName !== undefined && params.sheetName.toLowerCase() !== activeSheetName.toLowerCase()) {
+    throw new Error('The requested sheet does not match the active Excel sheet; sheet switching is not supported')
+  }
+  const stateError = excelShortcutStateError(resolution, state)
+  if (stateError !== null) throw new Error(stateError)
+  const before = summarizeExcelShortcutState(state)
+  let focusRestored = false
+  let focusCleared = false
+  if (resolution.context !== 'formula' && resolution.context !== 'dialog') {
+    if (state.focused === true || state.activeElementId !== EXCEL_GRID_KEYBOARD_ID) {
+      // If focus was on the ribbon, menu, or another non-grid control, Excel can
+      // retain Key Tips or menu mode. Escape must reach that active ribbon mode
+      // BEFORE the grid steals DOM focus; once focus is on the grid, Escape no
+      // longer clears the Key Tips handler and the next Alt+letter can type a
+      // literal character into the cell. Send Escape first, then focus the grid.
+      const hadNonGridFocus = state.focused !== true && state.activeElementId !== null
+        && state.activeElementId !== EXCEL_GRID_KEYBOARD_ID
+      // Key Tips need a two-phase Escape: one while the ribbon still owns focus,
+      // and one after the grid sink takes focus. A single Escape in either order
+      // can leave Excel's keytip mode active, so the next Alt+letter only toggles
+      // mode off and types the letter into the cell. Short pauses let each phase
+      // settle before the next key event.
+      if (hadNonGridFocus) {
+        await withDebugger(tabId, async target => {
+          signal?.throwIfAborted()
+          await pressKey(target, KEYS.Escape)
+        })
+        focusCleared = true
+        await delay(300, signal ?? new AbortController().signal)
+      }
+      let focused = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['focus-grid'], 'MAIN')
+      if (!isRecord(focused) || typeof focused.error === 'string') {
+        throw new Error(PAGE_ERROR_PREFIX + String(focused?.error ?? 'The Excel grid keyboard focus could not be restored'))
+      }
+      if (!sameExcelSheetName(focused.activeSheetName, activeSheetName)) {
+        throw new Error('The active sheet changed before the shortcut could be sent')
+      }
+      if (focused.editing === true) {
+        throw new Error('Excel is editing a cell. Commit or cancel the edit before sending this shortcut.')
+      }
+      if (focused.dialogVisible === true) {
+        throw new Error('Excel shows a dialog; handle or dismiss it before sending a shortcut.')
+      }
+      if (focused.activeElementId !== EXCEL_GRID_KEYBOARD_ID) {
+        throw new Error('The Excel grid did not take keyboard focus')
+      }
+      if (hadNonGridFocus) {
+        await withDebugger(tabId, async target => {
+          signal?.throwIfAborted()
+          await pressKey(target, KEYS.Escape)
+        })
+        await delay(300, signal ?? new AbortController().signal)
+        focused = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['inspect'], 'MAIN')
+        if (!isRecord(focused) || focused.recognized !== true) {
+          throw new Error('The Excel workbook frame is no longer available after clearing the ribbon mode')
+        }
+        if (!sameExcelSheetName(focused.activeSheetName, activeSheetName)) {
+          throw new Error('The active sheet changed before the shortcut could be sent')
+        }
+        if (focused.editing === true) {
+          throw new Error('Excel is editing a cell. Commit or cancel the edit before sending this shortcut.')
+        }
+        if (focused.dialogVisible === true) {
+          throw new Error('Excel shows a dialog; handle or dismiss it before sending a shortcut.')
+        }
+        if (focused.activeElementId !== EXCEL_GRID_KEYBOARD_ID) {
+          throw new Error('The Excel grid did not take keyboard focus after clearing the ribbon mode')
+        }
+      }
+      focusRestored = true
+      state = focused
+    }
+  }
+  if (state.documentFocused === false) {
+    throw new Error('The Excel tab does not have document focus; activate the tab and try again.')
+  }
+  // Validate every step before sending any key so a bad later step cannot leave
+  // a partial keytip or chord sequence behind. Once a bare modifier or modifier
+  // chord opens Key Tips, following letter steps are keytip letters and need a
+  // char event; held chords elsewhere stay raw key commands.
+  let keytipMode = false
+  const plan = resolution.steps.map((step, index) => {
+    const planned = planExcelShortcutStep(resolution.stepDescriptors[index])
+    if (planned.kind === 'modifier' || planned.kind === 'modifier-chord') {
+      keytipMode = true
+      return planned
+    }
+    return { ...planned, keytip: keytipMode }
+  })
+  await withDebugger(tabId, async target => {
+    signal?.throwIfAborted()
+    await delay(40, signal ?? new AbortController().signal)
+    for (let index = 0; index < plan.length; index += 1) {
+      signal?.throwIfAborted()
+      const step = plan[index]
+      if (step.kind === 'modifier') await pressModifierChord(target, [step.modifier])
+      else if (step.kind === 'modifier-chord') await pressModifierChord(target, step.modifiers)
+      else if (step.keytip === true) await pressKeytipStep(target, step.key, signal)
+      else await pressKey(target, step.key, { rawKeyDown: true })
+      if (index < plan.length - 1) {
+        await delay(EXCEL_SHORTCUT_STEP_DELAY_MS, signal ?? new AbortController().signal)
+      }
+    }
+  })
+  await delay(EXCEL_SHORTCUT_SETTLE_MS, signal ?? new AbortController().signal)
+  let after = null
+  try {
+    after = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['inspect'], 'MAIN')
+  } catch {}
+  const warnings = resolution.warnings.concat(excelShortcutAfterWarnings(resolution, after))
+  return {
+    tabId,
+    frameId,
+    provider: 'excel-online',
+    sheetName: activeSheetName,
+    shortcut: {
+      ...resolution.action,
+      keys: resolution.keys,
+      sequenceIndex: resolution.sequenceIndex,
+      status: resolution.status,
+      common: resolution.common,
+      preferred: resolution.preferred,
+      windowsKey: resolution.windowsKey,
+      matchedBy: resolution.matchedBy,
+    },
+    pressed: true,
+    steps: resolution.steps.slice(),
+    focusRestored,
+    focusCleared,
+    warnings,
+    before,
+    after: summarizeExcelShortcutState(after),
+    selectionVerification: 'name-box-active-cell-only',
     verification: 'state-read',
   }
 }
@@ -13757,6 +14064,23 @@ function frameWorkbookNavigationPayload(action, expectedSheetName, expectedAddre
       const style = getComputedStyle(element)
       return style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) !== 0
     }
+    // Excel dialogs, including Keyboard Shortcuts, are role="dialog" surfaces.
+    // Guard querySelectorAll so lightweight state tests with partial DOM fakes
+    // can still exercise the rest of this payload.
+    const dialog = typeof document.querySelectorAll === 'function'
+      ? [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], .fui-DialogSurface')]
+        .filter(isVisible)[0] ?? null
+      : null
+    const dialogTitle = dialog === null ? null : (() => {
+      const label = dialog.getAttribute?.('aria-label')
+      if (typeof label === 'string' && label.trim() !== '') return label.trim().slice(0, 120)
+      const heading = typeof dialog.querySelector === 'function'
+        ? dialog.querySelector('h1, h2, h3, [role="heading"]')
+        : null
+      const text = heading?.textContent?.trim()
+      return typeof text === 'string' && text !== '' ? text.slice(0, 120) : null
+    })()
+    const dialogText = dialog === null ? null : String(dialog.textContent ?? '').trim().slice(0, 300)
     const describeButton = selector => {
       const button = document.querySelector(selector)
       if (button === null) return null
@@ -13832,6 +14156,9 @@ function frameWorkbookNavigationPayload(action, expectedSheetName, expectedAddre
       editButtons,
       formulaFocused: formulaEditorFocused,
       formulaText: formulaEditor === null ? null : formulaEditor.textContent,
+      dialogVisible: dialog !== null,
+      dialogTitle,
+      dialogText,
     }
   }
 
