@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "DeepSeek Harness Browser",
-  "version": "0.1.133",
+  "version": "0.2.1",
   "description": "Pair Chrome with DeepSeek Harness for browser control.",
   "minimum_chrome_version": "125",
   "permissions": [
@@ -62,6 +62,6 @@
     }
   ],
   "content_security_policy": {
-    "extension_pages": "script-src 'self'; object-src 'none'; connect-src 'self' http://127.0.0.1:* https://127.0.0.1:* https:;"
+    "extension_pages": "script-src 'self'; object-src 'none'; connect-src 'self' http://127.0.0.1:* https://127.0.0.1:* ws://127.0.0.1:* wss://127.0.0.1:* http://localhost:* https://localhost:* ws://localhost:* wss://localhost:* http://[::1]:* https://[::1]:* ws://[::1]:* wss://[::1]:* https: wss:;"
   }
 }

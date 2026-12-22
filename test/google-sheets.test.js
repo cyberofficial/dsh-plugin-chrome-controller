@@ -173,7 +173,7 @@ describe('dsh_browser_google_sheets plugin tool', () => {
     }
   })
 
-  it('forwards navigate, edit, clipboard, values, search_area, probe, and file actions', async () => {
+  it('forwards navigate, edit, clipboard, values, search_area, probe, file, and shortcut actions', async () => {
     const cases = [
       { args: { action: 'navigate', tabId: 7, address: 'A1:C3' } },
       { args: { action: 'edit', tabId: 7, address: 'B2', value: '=SUM(A1:A2)' } },
@@ -186,6 +186,10 @@ describe('dsh_browser_google_sheets plugin tool', () => {
       { args: { action: 'probe', tabId: 7 } },
       { args: { action: 'file', tabId: 7 } },
       { args: { action: 'edit', tabId: 7, address: 'B2', value: '', discardExistingEdit: true } },
+      { args: { action: 'shortcuts', query: 'fill', limit: 5 } },
+      { args: { action: 'shortcuts', category: 'Editing' } },
+      { args: { action: 'shortcut', tabId: 7, shortcut: 'Fill down' } },
+      { args: { action: 'shortcut', tabId: 7, keys: 'Shift+Space', category: 'Selection', sequence: 0, allowCompatible: true, allowContext: true, confirm: true } },
     ]
     const { context, tool } = await mount()
     try {
@@ -248,6 +252,18 @@ describe('dsh_browser_google_sheets plugin tool', () => {
         tool.execute({ action: 'edit', tabId: 7, address: 'B2', value: 'x'.repeat(GOOGLE_SHEETS_MAX_EDIT_VALUE_CHARS + 1) }, exec()),
         /at most 32767 characters/u,
       )
+      await assert.rejects(tool.execute({ action: 'shortcut', shortcut: 'Bold' }, exec()), /tabId/u)
+      await assert.rejects(tool.execute({ action: 'shortcut', tabId: 7 }, exec()), /either shortcut or keys/u)
+      await assert.rejects(tool.execute({ action: 'shortcut', tabId: 7, shortcut: 'Bold', keys: 'Ctrl+B' }, exec()), /either shortcut or keys/u)
+      await assert.rejects(tool.execute({ action: 'shortcut', tabId: 7, shortcut: '' }, exec()), /shortcut must be 1 to 120/u)
+      await assert.rejects(tool.execute({ action: 'shortcut', tabId: 7, shortcut: 'Bold', sequence: -1 }, exec()), /sequence/u)
+      await assert.rejects(tool.execute({ action: 'shortcut', tabId: 7, shortcut: 'Bold', confirm: 'yes' }, exec()), /Invalid browser argument: confirm|confirm must be a boolean/u)
+      await assert.rejects(tool.execute({ action: 'shortcut', tabId: 7, shortcut: 'Bold', address: 'A1' }, exec()), /address does not apply to the shortcut action/u)
+      await assert.rejects(tool.execute({ action: 'shortcuts', address: 'A1' }, exec()), /address does not apply to the shortcuts action/u)
+      await assert.rejects(tool.execute({ action: 'shortcuts', shortcut: 'Bold' }, exec()), /shortcut does not apply to the shortcuts action/u)
+      await assert.rejects(tool.execute({ action: 'shortcuts', query: 'x'.repeat(101) }, exec()), /query must be 1 to 100/u)
+      await assert.rejects(tool.execute({ action: 'shortcuts', limit: 51 }, exec()), /limit must be an integer between 1 and 50/u)
+      await assert.rejects(tool.execute({ action: 'status', tabId: 7, query: 'fill' }, exec()), /query does not apply to the status action/u)
     } finally {
       await dispose(context)
     }
@@ -291,6 +307,12 @@ describe('Google Sheets tool wiring and documentation', () => {
     assert.match(definition, /copy.*cut.*paste.*cancel/su)
     assert.match(definition, /Google internal formats/u)
     assert.match(definition, /hasInternalFormats|native clipboard event formats/u)
+    assert.match(definition, /shortcuts \(search the embedded PC-layout Google Sheets keyboard-shortcut catalog/u)
+    assert.match(definition, /shortcut \(press one cataloged Google Sheets keyboard shortcut/u)
+    assert.match(definition, /allowCompatible/u)
+    assert.match(definition, /allowContext/u)
+    assert.match(definition, /browser-reserved/u)
+    assert.match(definition, /Provide either shortcut or keys, not both/u)
     const row = skillSource.split(/\r?\n/u).find(line => line.startsWith('| `dsh_browser_google_sheets` |'))
     assert.ok(row, 'dsh_browser_google_sheets is documented in SKILL.md')
     assert.match(row, /Clipboard access/u)
@@ -299,7 +321,11 @@ describe('Google Sheets tool wiring and documentation', () => {
     assert.match(row, /10,000 cells/u)
     assert.match(row, /Spreadsheet Settings tab, Google Sheets section/u)
     assert.match(row, /protected-range confirmation/u)
+    assert.match(row, /shortcuts/u)
+    assert.match(row, /shortcut/u)
+    assert.match(skillSource, /### Google Sheets keyboard shortcuts/u)
     assert.match(readmeSource, /dsh_browser_google_sheets/u)
+    assert.match(readmeSource, /keyboard-shortcut catalog/u)
     assert.match(readmeSource, /copy\/cut\/paste\/cancel through Google Sheets/u)
   })
 })

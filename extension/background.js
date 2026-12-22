@@ -21,11 +21,54 @@ import {
 import { PAGE_ERROR_PREFIX } from './page-content.js'
 import { frameGoogleSheetsPayload } from './google-sheets-page.js'
 import {
+  googleSheetsShortcutAfterWarnings,
+  googleSheetsShortcutStateError,
+  listGoogleSheetsShortcuts,
+  resolveGoogleSheetsShortcut,
+} from './google-sheets-shortcuts.js'
+import {
+  excelShortcutAfterWarnings,
+  excelShortcutStateError,
+  listExcelShortcuts,
+  resolveExcelShortcut,
+} from './excel-shortcuts.js'
+import { frameGoogleSheetsResizePayload, frameWorkbookResizePayload } from './workbook-resize-page.js'
+import { frameGoogleSheetsFillPayload, frameWorkbookFillPayload } from './workbook-fill-page.js'
+import {
+  WORKBOOK_FILL_MAX_CELLS,
+  WORKBOOK_FILL_MAX_ROW_INDEX,
+  changedFillCells,
+  excelFillTargetPoint,
+  extractFillMatrix,
+  fillAddressForRect,
+  fillMatricesEqual,
+  fillColumnName,
+  fillMatrixHasData,
+  fillRangeForChanges,
+  normalizeFillMatrix,
+  parseWorkbookFillAddress,
+  workbookFillParamProblem,
+  workbookFillPlan,
+} from './workbook-fill.js'
+import {
+  excelResizeCursorName,
+  googleResizeOverlayMatch,
+  resizeSelectionInfo,
+  verifyResizeBoundary,
+  workbookResizeDragSteps,
+  workbookResizeEndPoint,
+  workbookResizeParamProblem,
+  workbookResizePointInViewport,
+  workbookResizeScanPlan,
+  workbookResizeScanPoint,
+} from './workbook-resize.js'
+import {
   GOOGLE_SHEETS_MAX_EDIT_VALUE_CHARS,
   extractAreaCellsFromTsv,
   googleSheetsEditReadbackMatches,
   normalizeGoogleSheetsFormulaText,
   parseGoogleSheetsAddress,
+  parseTsv,
   renderGoogleSheetsAreaTable,
   requireGoogleSheetsArea,
   truncateGoogleSheetsFileText,
@@ -69,6 +112,12 @@ import {
   frameUnstampPayload,
 } from './frame-context.js'
 import { NAVIGATION_TIMEOUT_MS, TABS_OPEN_TIMEOUT_MS, isCommittedPage, isFailedPage, replyReportsFailedLoad } from './tab-load.js'
+import {
+  createIndexedDbLedgerStorage,
+  createMemoryLedgerStorage,
+  openOperationLedger,
+} from './operation-ledger.js'
+import { connectExtensionSocket } from './extension-socket-client.js'
 
 const AUTHORIZE_PATH = '/dsh-browser-extension/authorize'
 const CONNECT_PATH = '/dsh-browser-extension/connect'
@@ -95,7 +144,7 @@ const POLL_TIMEOUT_MS = 20_000
 // Long-poll workers. Chrome allows only ~6 concurrent connections per host
 // (HTTP/1.1), so keep the hanging-poll count well under that; each poll is
 // answered by the host with a batch of queued commands.
-const MAX_POLL_WORKERS = 4
+const MAX_POLL_WORKERS = 2
 // Cap on concurrently executing commands: workers receive batches, and this
 // semaphore bounds execution at workers * batch. Commands for the same tab are
 // serialized host-side, so useful parallelism is bounded by the number of
@@ -175,6 +224,46 @@ const GOOGLE_SHEETS_CLIPBOARD_EVENT_TIMEOUT_MS = 2_500
 const GOOGLE_SHEETS_CLIPBOARD_POLL_MS = 60
 const GOOGLE_SHEETS_CLIPBOARD_WRITE_SETTLE_MS = 300
 const GOOGLE_SHEETS_CLIPBOARD_PASTE_SETTLE_MS = 1_400
+// Keyboard shortcut sequences (for example Ctrl+Alt+A, Ctrl+Alt+C) need the
+// app to see each chord before the next arrives; single chords return at once.
+const GOOGLE_SHEETS_SHORTCUT_CHORD_DELAY_MS = 200
+const GOOGLE_SHEETS_SHORTCUT_SETTLE_MS = 180
+// Excel keytip sequences (for example Alt, W) need a pause between steps;
+// held chords inside a step are sent together.
+const EXCEL_SHORTCUT_STEP_DELAY_MS = 260
+const EXCEL_SHORTCUT_SETTLE_MS = 220
+// Spreadsheet boundary resizing. Hover/cursor discovery uses trusted CDP mouse
+// moves and reads the page after each move; the drag always releases the button
+// in a finally block so a failed verification never leaves a drag active.
+const WORKBOOK_RESIZE_HOVER_DELAY_MS = 25
+const WORKBOOK_RESIZE_PRESS_DELAY_MS = 30
+const WORKBOOK_RESIZE_STEP_DELAY_MS = 22
+const WORKBOOK_RESIZE_RELEASE_SETTLE_MS = 180
+const WORKBOOK_RESIZE_ACTIVITY_TIMEOUT_MS = 2_000
+const WORKBOOK_RESIZE_ACTIVITY_POLL_MS = 60
+const WORKBOOK_RESIZE_VERIFY_RETRY_DELAY_MS = 400
+// Spreadsheet fill-handle timing. Hover priming prevents Google from turning
+// an unprimed drag into a selection move; drags use eight interpolated moves
+// over about 350 ms, then verification waits for the fill and popup to settle.
+const WORKBOOK_FILL_HOVER_SETTLE_MS = 200
+const WORKBOOK_FILL_PRESS_DELAY_MS = 80
+const WORKBOOK_FILL_STEP_COUNT = 8
+const WORKBOOK_FILL_STEP_DELAY_MS = 40
+const WORKBOOK_FILL_SETTLE_MS = 600
+const WORKBOOK_FILL_VERIFY_RETRY_DELAY_MS = 500
+const WORKBOOK_FILL_POPUP_TIMEOUT_MS = 2_000
+const WORKBOOK_FILL_POPUP_MENU_TIMEOUT_MS = 1_500
+const WORKBOOK_FILL_POPUP_POLL_MS = 100
+// Excel's Fluent UI Auto Fill Options button becomes visible immediately but
+// only accepts clicks after its entrance settles; clicking too early dismisses
+// the popup without opening the menu. The menu has the same ready delay.
+const WORKBOOK_FILL_POPUP_CLICK_SETTLE_MS = 2_000
+const WORKBOOK_FILL_POPUP_MENU_SETTLE_MS = 600
+const WORKBOOK_FILL_CLIPBOARD_TIMEOUT_MS = 5_000
+const WORKBOOK_FILL_CLIPBOARD_POLL_MS = 150
+const WORKBOOK_FILL_SHEET_SWITCH_TIMEOUT_MS = 4_000
+const WORKBOOK_FILL_SHEET_SWITCH_POLL_MS = 150
+const WORKBOOK_FILL_MAX_RESULT_VALUES = 1_000
 // Idle keyboard sink inside the Excel Online grid; the area scan uses it to
 // confirm Tab keys land on the grid instead of a retained Name Box.
 const EXCEL_GRID_KEYBOARD_ID = 'gridKeyboardContentEditable_textElement'
@@ -363,6 +452,218 @@ const FRAME_OBJECT_GROUP = 'dsh-frame'
 // Bound one resolution's work when a page creates a large number of frames.
 const MAX_FRAME_PROBE_CONTEXTS = 500
 
+// ---------------------------------------------------------------------------
+// Reliability: durable operation ledger, result outbox, command WebSocket
+// transport, execution watchdog, tab recovery, and diagnostics.
+// ---------------------------------------------------------------------------
+const OUTBOX_ALARM = 'dsh-browser-outbox'
+const OUTBOX_ALARM_PERIOD_MINUTES = 0.5
+const DELIVERY_TIMEOUT_MS = 15_000
+const DELIVERY_MAX_TIMEOUT_MS = 25_000
+const DELIVERY_LARGE_PAYLOAD_CHARS = 1_000_000
+const WS_RESULT_ACK_TIMEOUT_MS = 10_000
+const WS_RECONNECT_BACKOFF_MS = [2_000, 5_000, 15_000, 30_000]
+const OUTBOX_RETRY_BACKOFF_MS = [500, 2_000, 5_000, 15_000, 30_000, 30_000]
+const DEBUGGER_ATTACH_TIMEOUT_MS = 15_000
+const DEBUGGER_COMMAND_TIMEOUT_MS = 45_000
+const TAB_RESET_DETACH_TIMEOUT_MS = 5_000
+const WATCHDOG_MIN_MS = 5_000
+const WATCHDOG_MAX_MS = 300_000
+const WATCHDOG_MARGIN_MS = 10_000
+const WATCHDOG_FALLBACK_MS = 60_000
+const WATCHDOG_WORKBOOK_MS = 300_000
+const WATCHDOG_WORKBOOK_METHOD_PREFIXES = [
+  'page.workbookSearchArea',
+  'page.workbookFill',
+  'page.workbookClipboard',
+  'page.workbookResize',
+]
+const MAX_PENDING_ACKS = 512
+const EXTENSION_TRACE_LIMIT = 300
+const RECOVERY_COMMAND_METHODS = new Set([
+  'browser.operationStatus',
+  'browser.operationList',
+  'browser.operationDiagnostics',
+  'browser.resetTab',
+])
+const STARTUP_INTERRUPTED_MESSAGE = 'The Chrome extension service worker restarted before this operation finished; the action may still have completed. Call dsh_browser_operation with action "status" and this operationId before retrying.'
+const RESET_INTERRUPTED_MESSAGE = 'The Chrome browser operation was interrupted because the tab was reset; the action may still have completed. Call dsh_browser_operation with action "status" before retrying.'
+const TAB_CLOSED_INTERRUPTED_MESSAGE = 'The Chrome browser operation was interrupted because the tab was closed.'
+const DEBUGGER_DETACHED_INTERRUPTED_MESSAGE = 'The Chrome browser operation was interrupted because the debugger detached.'
+const SESSION_ENDED_INTERRUPTED_MESSAGE = 'The Chrome browser operation was interrupted because the browser session ended; the action may still have completed.'
+const CANCELLED_BY_DSH_MESSAGE = 'Browser operation was cancelled by DSH'
+
+let operationLedger
+let ledgerInitTask
+let startupRecoveryTask
+let reliabilityInitTask
+let activeSessionAbortController
+let activeSessionAbortToken
+let transportMode = 'none'
+let wsPeer
+let wsReady = false
+let wsConnecting = false
+let wsReconnectTimer
+let wsReconnectAttempt = 0
+let wsGeneration = 0
+let wsClosedGeneration = 0
+let wsSessionToken
+let tabOperationEntrySeq = 0
+const pendingAcks = new Set()
+const commandRegistry = new Map()
+const outboxInFlight = new Map()
+const outboxRetryTimers = new Map()
+const wsResultWaiters = new Map()
+const extensionTrace = []
+const tabOperationStates = new Map()
+const tablessOperationEntries = new Set()
+
+function isReliabilityTimerAvailable() {
+  return typeof setTimeout === 'function' && typeof clearTimeout === 'function'
+}
+
+function startReliabilityTimer(callback, ms) {
+  if (!isReliabilityTimerAvailable()) return undefined
+  const timer = setTimeout(callback, Math.max(0, ms))
+  // Node test harnesses supply real timers; unref them so a pending long
+  // watchdog or retry timer never keeps a finished test process alive.
+  if (timer !== null && typeof timer === 'object' && typeof timer.unref === 'function') timer.unref()
+  return timer
+}
+
+function stopReliabilityTimer(timer) {
+  if (timer === undefined || typeof clearTimeout !== 'function') return
+  clearTimeout(timer)
+}
+
+function safeErrorText(error, maxChars = 300) {
+  let text = error instanceof Error ? error.message : typeof error === 'string' ? error : String(error)
+  if (typeof text !== 'string') text = 'Unknown error'
+  text = text.replace(/[\r\n\t]+/gu, ' ').trim()
+  return text.length > maxChars ? text.slice(0, maxChars) : text
+}
+
+function isRecordLike(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function recordDiagnostic(event, fields = {}) {
+  const entry = { event, at: Date.now() }
+  if (typeof fields.operationId === 'string' && fields.operationId !== '') entry.operationId = fields.operationId
+  if (typeof fields.method === 'string' && fields.method !== '') entry.method = fields.method
+  if (fields.detail !== undefined) entry.detail = safeErrorText(fields.detail, 400)
+  extensionTrace.push(entry)
+  if (extensionTrace.length > EXTENSION_TRACE_LIMIT) extensionTrace.splice(0, extensionTrace.length - EXTENSION_TRACE_LIMIT)
+}
+
+function operationErrorWithCode(message, code) {
+  const error = new Error(message)
+  error.code = code
+  return error
+}
+
+function operationTimeoutError(operationId, timeoutMs) {
+  const idPart = typeof operationId === 'string' && operationId !== '' ? operationId : 'unknown'
+  const error = operationErrorWithCode(
+    'Chrome browser operation timed out after ' + String(timeoutMs) + ' ms; the action may still complete. Operation id: '
+      + idPart + '. Call dsh_browser_operation with action "status" and this operationId before retrying.',
+    'operation-timeout',
+  )
+  error.operationId = idPart
+  return error
+}
+
+function debuggerCommandTimeoutError(method, timeoutMs) {
+  return operationErrorWithCode(
+    'Chrome debugger command timed out after ' + String(timeoutMs) + ' ms: ' + String(method) + '. The operation may still complete.',
+    'debugger-command-timeout',
+  )
+}
+
+function operationInterruptedError(message = SESSION_ENDED_INTERRUPTED_MESSAGE) {
+  return operationErrorWithCode(message, 'operation-interrupted')
+}
+
+function operationCancelledError() {
+  return operationErrorWithCode(CANCELLED_BY_DSH_MESSAGE, 'operation-cancelled')
+}
+
+function isRecoveryCommand(method) {
+  return typeof method === 'string' && RECOVERY_COMMAND_METHODS.has(method)
+}
+
+function isQueueBypassCommand(method) {
+  return isBrowserDialogCommand(method) || isRecoveryCommand(method)
+}
+
+function commandWatchdogMs(method, timeoutMs) {
+  if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    return Math.min(WATCHDOG_MAX_MS, Math.max(WATCHDOG_MIN_MS, Math.round(timeoutMs) + WATCHDOG_MARGIN_MS))
+  }
+  if (typeof method === 'string' && WATCHDOG_WORKBOOK_METHOD_PREFIXES.some(prefix => method.startsWith(prefix))) {
+    return WATCHDOG_WORKBOOK_MS
+  }
+  return WATCHDOG_FALLBACK_MS
+}
+
+function outboxRetryDelayMs(previousAttempts) {
+  const index = Number.isFinite(previousAttempts) && previousAttempts > 0 ? Math.floor(previousAttempts) : 0
+  return OUTBOX_RETRY_BACKOFF_MS[Math.min(index, OUTBOX_RETRY_BACKOFF_MS.length - 1)]
+}
+
+function deliveryTimeoutMs(record) {
+  let payloadChars = Number.isFinite(record?.resultChars) ? record.resultChars : 0
+  if (payloadChars === 0 && record?.result !== undefined) {
+    try { payloadChars = JSON.stringify(record.result)?.length ?? 0 } catch { payloadChars = 0 }
+  }
+  if (payloadChars > DELIVERY_LARGE_PAYLOAD_CHARS) {
+    const extra = Math.ceil((payloadChars - DELIVERY_LARGE_PAYLOAD_CHARS) / (1024 * 1024)) * 5_000
+    return Math.min(DELIVERY_MAX_TIMEOUT_MS, DELIVERY_TIMEOUT_MS + extra)
+  }
+  return DELIVERY_TIMEOUT_MS
+}
+
+function transportName() {
+  return transportMode
+}
+
+function setTransportMode(nextMode) {
+  if (transportMode === nextMode) return
+  const previous = transportMode
+  transportMode = nextMode
+  recordDiagnostic('transport-switch', { detail: previous + ' -> ' + nextMode })
+}
+
+function sessionSignalFor(session) {
+  const token = session?.sessionToken
+  if (activeSession !== undefined && activeSession.sessionToken === token) {
+    if (activeSessionAbortController === undefined || activeSessionAbortToken !== token) {
+      activeSessionAbortController = new AbortController()
+      activeSessionAbortToken = token
+    }
+    return activeSessionAbortController.signal
+  }
+  // The session already ended: hand back an aborted signal so queued work
+  // cannot execute against a dead pairing.
+  const controller = new AbortController()
+  controller.abort(operationInterruptedError(SESSION_ENDED_INTERRUPTED_MESSAGE))
+  return controller.signal
+}
+
+function abortSessionOperations(reason) {
+  const controller = activeSessionAbortController
+  activeSessionAbortController = undefined
+  activeSessionAbortToken = undefined
+  controller?.abort(reason)
+}
+
+function clearInMemoryCommandState() {
+  commandRegistry.clear()
+  completedCommandIds.clear()
+  cancelledCommandIds.clear()
+  pendingAcks.clear()
+}
+
 function normalizeBehaviorSettings(value) {
   const settings = { ...DEFAULT_BEHAVIOR_SETTINGS }
   if (isRecord(value)) {
@@ -435,6 +736,25 @@ const KEYS = {
   PageUp: { key: 'PageUp', code: 'PageUp', virtualKey: 33 },
   PageDown: { key: 'PageDown', code: 'PageDown', virtualKey: 34 },
   Space: { key: ' ', code: 'Space', virtualKey: 32, text: ' ' },
+  Insert: { key: 'Insert', code: 'Insert', virtualKey: 45 },
+  F1: { key: 'F1', code: 'F1', virtualKey: 112 },
+  F2: { key: 'F2', code: 'F2', virtualKey: 113 },
+  F3: { key: 'F3', code: 'F3', virtualKey: 114 },
+  F4: { key: 'F4', code: 'F4', virtualKey: 115 },
+  F5: { key: 'F5', code: 'F5', virtualKey: 116 },
+  F6: { key: 'F6', code: 'F6', virtualKey: 117 },
+  F7: { key: 'F7', code: 'F7', virtualKey: 118 },
+  F8: { key: 'F8', code: 'F8', virtualKey: 119 },
+  F9: { key: 'F9', code: 'F9', virtualKey: 120 },
+  F10: { key: 'F10', code: 'F10', virtualKey: 121 },
+  F11: { key: 'F11', code: 'F11', virtualKey: 122 },
+  F12: { key: 'F12', code: 'F12', virtualKey: 123 },
+  '→': { key: 'ArrowRight', code: 'ArrowRight', virtualKey: 39 },
+  '←': { key: 'ArrowLeft', code: 'ArrowLeft', virtualKey: 37 },
+  '↑': { key: 'ArrowUp', code: 'ArrowUp', virtualKey: 38 },
+  '↓': { key: 'ArrowDown', code: 'ArrowDown', virtualKey: 40 },
+  NumpadAdd: { key: '+', code: 'NumpadAdd', virtualKey: 107 },
+  NumpadSubtract: { key: '-', code: 'NumpadSubtract', virtualKey: 109 },
 }
 
 /** US-layout key descriptors for printable ASCII 32..126. */
@@ -634,7 +954,11 @@ function parseKeyChord(value) {
   if ((modifiers & 1) !== 0 && isF4) return undefined
   if (((modifiers & 2) !== 0 || (modifiers & 4) !== 0) && isW) return undefined
   if ((modifiers & 2) !== 0 && (modifiers & 8) !== 0 && keyLower === 'q') return undefined
-  const text = (modifiers & ~8) === 0 ? base.text : undefined
+  // Shift+Space is a Google Sheets/Excel row-selection shortcut. Sending the
+  // space as text turns it into a cell edit that inserts a literal space, so
+  // omit text for the shifted Space chord while keeping plain Space typable.
+  const shiftedSpace = base.code === 'Space' && (modifiers & 8) !== 0
+  const text = (modifiers & ~8) === 0 && !shiftedSpace ? base.text : undefined
   return {
     key: base.key,
     code: base.code,
@@ -669,10 +993,13 @@ function keyChordCaseHint(value) {
 
 /** Modifier keys, dispatched around a chord so Chromium's input tracker stays balanced. */
 const MODIFIER_KEYS = [
-  { bit: 1, key: 'Alt', code: 'AltLeft', vk: 164 },
-  { bit: 2, key: 'Control', code: 'ControlLeft', vk: 162 },
+  // Browser key events expose keyCode 18/17/16 for Alt/Control/Shift, not the
+  // left-specific 164/162/160 codes. Google Sheets tracks Shift by that keyCode
+  // when deciding between Shift+Space row selection and a literal space edit.
+  { bit: 1, key: 'Alt', code: 'AltLeft', vk: 18 },
+  { bit: 2, key: 'Control', code: 'ControlLeft', vk: 17 },
   { bit: 4, key: 'Meta', code: 'MetaLeft', vk: 91 },
-  { bit: 8, key: 'Shift', code: 'ShiftLeft', vk: 160 },
+  { bit: 8, key: 'Shift', code: 'ShiftLeft', vk: 16 },
 ]
 
 async function dispatchKey(target, type, key, modifiers) {
@@ -691,18 +1018,23 @@ async function dispatchKey(target, type, key, modifiers) {
  * browser restarts; balanced modifier keyDown/keyUp pairs prevent that. Every
  * keyDown is released in `finally`, so an aborted press cannot leave a key stuck.
  */
-async function pressKey(target, key) {
+async function pressKey(target, key, options = {}) {
   const modifiers = key.modifiers ?? 0
   const modifierKeys = MODIFIER_KEYS.filter(m => (modifiers & m.bit) !== 0)
   const pressed = []
   let held = 0
+  // Shortcut chords and Shift+Space must not take the text-producing keyDown
+  // path: on a Sheets grid it turns Space into a cell edit with a literal space.
+  // rawKeyDown sends the real key event without generating text.
+  const useRawKeyDown = options.rawKeyDown === true || (key.code === 'Space' && (modifiers & 8) !== 0)
+  const keyDownType = useRawKeyDown ? 'rawKeyDown' : 'keyDown'
   try {
     for (const m of modifierKeys) {
       held |= m.bit
-      await dispatchKey(target, 'keyDown', { key: m.key, code: m.code, vk: m.vk }, held)
+      await dispatchKey(target, keyDownType, { key: m.key, code: m.code, vk: m.vk }, held)
       pressed.push({ key: m.key, code: m.code, vk: m.vk, bit: m.bit })
     }
-    await dispatchKey(target, 'keyDown', { key: key.key, code: key.code, vk: key.virtualKey, text: key.text }, modifiers)
+    await dispatchKey(target, keyDownType, { key: key.key, code: key.code, vk: key.virtualKey, text: key.text }, modifiers)
     pressed.push({ key: key.key, code: key.code, vk: key.virtualKey, bit: 0 })
     await dispatchKey(target, 'keyUp', { key: key.key, code: key.code, vk: key.virtualKey }, modifiers)
     pressed.pop()
@@ -736,7 +1068,7 @@ async function typeCharacter(target, char, prevChar, baseDelayMs, settings, sign
   if (shifted) {
     await debuggerCommand(target, 'Input.dispatchKeyEvent', {
       type: 'keyDown', key: 'Shift', code: 'ShiftLeft', modifiers,
-      windowsVirtualKeyCode: 160, nativeVirtualKeyCode: 160,
+      windowsVirtualKeyCode: 16, nativeVirtualKeyCode: 16,
     }).catch(() => {})
   }
   try {
@@ -761,7 +1093,7 @@ async function typeCharacter(target, char, prevChar, baseDelayMs, settings, sign
     if (shifted) {
       await debuggerCommand(target, 'Input.dispatchKeyEvent', {
         type: 'keyUp', key: 'Shift', code: 'ShiftLeft', modifiers: 0,
-        windowsVirtualKeyCode: 160, nativeVirtualKeyCode: 160,
+        windowsVirtualKeyCode: 16, nativeVirtualKeyCode: 16,
       }).catch(() => {})
     }
   }
@@ -1840,6 +2172,10 @@ function delay(ms, signal) {
  * Every other operation keeps the default 10 s.
  */
 function responseTimeoutMs(method, result) {
+  // Fills can take tens of seconds and post a values matrix. The default 10 s
+  // window for the local DSH result POST is too tight when the operation ran
+  // long or the local bridge is busy; keep the result timeout generous.
+  if (method === 'page.workbookFill') return 60_000
   if (method === 'page.workbookSearchArea') {
     let payloadChars = 0
     if (typeof result?.table === 'string') payloadChars += result.table.length
@@ -1853,6 +2189,856 @@ function responseTimeoutMs(method, result) {
     || method === 'page.captureDownload'
   if (!carriesFileBytes || typeof result?.base64 !== 'string') return 10_000
   return 10_000 + Math.ceil(result.base64.length / (1024 * 1024)) * 10_000
+}
+
+
+const OPERATION_LIST_QUERY_LIMIT = 200
+
+async function ensureLedger() {
+  if (operationLedger !== undefined) return operationLedger
+  if (ledgerInitTask !== undefined) return ledgerInitTask
+  ledgerInitTask = (async () => {
+    let instance
+    if (typeof indexedDB !== 'undefined') {
+      try {
+        instance = await openOperationLedger({ storage: createIndexedDbLedgerStorage() })
+      } catch (error) {
+        recordDiagnostic('ledger-fallback', { detail: 'IndexedDB unavailable: ' + safeErrorText(error) })
+        instance = undefined
+      }
+    }
+    if (instance === undefined) {
+      instance = await openOperationLedger({ storage: createMemoryLedgerStorage() })
+    }
+    operationLedger = instance
+    return instance
+  })().catch(error => {
+    recordDiagnostic('ledger-error', { detail: 'Could not open operation ledger: ' + safeErrorText(error) })
+    throw error
+  }).finally(() => {
+    ledgerInitTask = undefined
+  })
+  return ledgerInitTask
+}
+
+async function ensureStartupRecovery() {
+  if (startupRecoveryTask !== undefined) return startupRecoveryTask
+  startupRecoveryTask = (async () => {
+    let ledger
+    try {
+      ledger = await ensureLedger()
+    } catch {
+      return undefined
+    }
+    const now = Date.now()
+    try {
+      const interrupted = await ledger.markStaleInterrupted({ now, reason: STARTUP_INTERRUPTED_MESSAGE })
+      for (const record of Array.isArray(interrupted) ? interrupted : []) {
+        recordDiagnostic('startup-interrupted', {
+          operationId: record?.id,
+          method: record?.method,
+          detail: 'queued/running marked interrupted after restart',
+        })
+      }
+    } catch (error) {
+      recordDiagnostic('startup-recovery-error', { detail: 'markStaleInterrupted: ' + safeErrorText(error) })
+    }
+    try {
+      await ledger.cleanup({ now })
+    } catch (error) {
+      recordDiagnostic('startup-recovery-error', { detail: 'cleanup: ' + safeErrorText(error) })
+    }
+    return ledger
+  })().catch(error => {
+    startupRecoveryTask = undefined
+    recordDiagnostic('startup-recovery-error', { detail: 'startup recovery failed: ' + safeErrorText(error) })
+    return undefined
+  })
+  return startupRecoveryTask
+}
+
+function operationStageRecord(record, name, changes = {}, at = Date.now()) {
+  const stages = Array.isArray(record?.stages) ? record.stages.slice() : []
+  const stage = { name, at }
+  if (Number.isFinite(record?.startedAt)) stage.elapsedMs = Math.max(0, at - record.startedAt)
+  stages.push(stage)
+  return { ...record, ...changes, stages: stages.slice(-40) }
+}
+
+async function updateOperationRecord(ledger, id, updater) {
+  try {
+    return await ledger.update(id, updater)
+  } catch (error) {
+    recordDiagnostic('ledger-error', { operationId: id, detail: 'update: ' + safeErrorText(error) })
+    return undefined
+  }
+}
+
+function operationStatusShape(record) {
+  const timestamps = {
+    createdAt: record.createdAt,
+    startedAt: record.startedAt,
+    completedAt: record.completedAt,
+    updatedAt: record.updatedAt,
+  }
+  const shape = {
+    found: true,
+    operationId: record.id,
+    method: record.method ?? null,
+    tabId: Number.isInteger(record.tabId) ? record.tabId : null,
+    state: record.state,
+    ...timestamps,
+    timestamps,
+    delivery: record.delivery ?? { state: 'pending', attempts: 0 },
+    stages: Array.isArray(record.stages) ? record.stages : [],
+    resultDropped: record.resultDropped === true,
+  }
+  if (record.error !== undefined) {
+    shape.error = { message: record.error?.message ?? String(record.error) }
+  }
+  if (record.result !== undefined) shape.result = record.result
+  if (record.resultChars !== undefined) shape.resultChars = record.resultChars
+  return shape
+}
+
+function operationSummaryShape(record) {
+  const timestamps = {
+    createdAt: record.createdAt,
+    startedAt: record.startedAt,
+    completedAt: record.completedAt,
+    updatedAt: record.updatedAt,
+  }
+  const summary = {
+    operationId: record.id,
+    method: record.method ?? null,
+    tabId: Number.isInteger(record.tabId) ? record.tabId : null,
+    state: record.state,
+    ...timestamps,
+    timestamps,
+    delivery: record.delivery ?? { state: 'pending', attempts: 0 },
+    hasResult: record.result !== undefined && record.resultDropped !== true,
+    resultDropped: record.resultDropped === true,
+  }
+  if (record.error !== undefined) summary.error = record.error?.message ?? String(record.error)
+  return summary
+}
+
+function isTrackedOperationRecord(record) {
+  return isRecord(record) && typeof record.id === 'string' && !isRecoveryCommand(record.method)
+}
+
+async function runRecoveryCommand(method, params, signal) {
+  signal?.throwIfAborted?.()
+  if (method === 'browser.operationDiagnostics') {
+    let limit = 100
+    if (params?.limit !== undefined) {
+      if (!Number.isSafeInteger(params.limit) || params.limit < 1 || params.limit > 200) {
+        throw new Error('limit must be an integer between 1 and 200')
+      }
+      limit = params.limit
+    }
+    return { events: extensionTrace.slice(-limit).map(entry => ({ ...entry })) }
+  }
+  if (method === 'browser.resetTab') {
+    return resetTab(params?.tabId)
+  }
+  const ledger = await ensureStartupRecovery()
+  if (ledger === undefined) throw new Error('The Chrome browser operation ledger is unavailable')
+  if (method === 'browser.operationStatus') {
+    if (typeof params?.operationId !== 'string' || params.operationId.length < 1 || params.operationId.length > 128) {
+      throw new Error('A valid operationId is required')
+    }
+    const record = await ledger.get(params.operationId)
+    if (record === undefined) return { found: false, operationId: params.operationId }
+    return operationStatusShape(record)
+  }
+  if (method === 'browser.operationList') {
+    let limit = 20
+    if (params?.limit !== undefined) {
+      if (!Number.isSafeInteger(params.limit) || params.limit < 1 || params.limit > 50) {
+        throw new Error('limit must be an integer between 1 and 50')
+      }
+      limit = params.limit
+    }
+    const records = await ledger.list({ limit: OPERATION_LIST_QUERY_LIMIT })
+    const visible = (Array.isArray(records) ? records : []).filter(isTrackedOperationRecord)
+    return { operations: visible.slice(0, limit).map(operationSummaryShape) }
+  }
+  throw new Error('Unsupported Chrome browser operation: ' + String(method))
+}
+
+async function readOperationSnapshot() {
+  const ledger = await ensureStartupRecovery().catch(() => undefined)
+  if (ledger === undefined) {
+    return { ledger: undefined, records: [], pending: [] }
+  }
+  let records = []
+  let pending = []
+  try {
+    const listed = await ledger.list({ limit: OPERATION_LIST_QUERY_LIMIT })
+    records = (Array.isArray(listed) ? listed : []).filter(isTrackedOperationRecord)
+  } catch (error) {
+    recordDiagnostic('ledger-error', { detail: 'list: ' + safeErrorText(error) })
+  }
+  try {
+    const waiting = await ledger.pendingDeliveries()
+    pending = (Array.isArray(waiting) ? waiting : []).filter(isTrackedOperationRecord)
+  } catch (error) {
+    recordDiagnostic('ledger-error', { detail: 'pendingDeliveries: ' + safeErrorText(error) })
+  }
+  return { ledger, records, pending }
+}
+
+async function operationStatusSummary() {
+  const { records, pending } = await readOperationSnapshot()
+  const active = records.filter(record => record.state === 'queued' || record.state === 'running')
+  return {
+    transport: transportName(),
+    operations: {
+      active: active.length,
+      pendingDelivery: pending.length,
+      total: records.length,
+    },
+  }
+}
+
+async function recoveryStateSnapshot() {
+  const connected = activeSession !== undefined
+  const { records, pending } = await readOperationSnapshot()
+  const active = records
+    .filter(record => record.state === 'queued' || record.state === 'running')
+    .map(record => ({
+      operationId: record.id,
+      method: record.method ?? null,
+      tabId: Number.isInteger(record.tabId) ? record.tabId : null,
+      state: record.state,
+      startedAt: record.startedAt,
+    }))
+  const pendingDelivery = pending.map(record => ({
+    operationId: record.id,
+    method: record.method ?? null,
+    state: record.state,
+    attempts: Number.isFinite(record.delivery?.attempts) ? record.delivery.attempts : 0,
+    lastError: record.delivery?.lastError,
+  }))
+  return {
+    ok: true,
+    connected,
+    transport: transportName(),
+    active,
+    pendingDelivery,
+    totalStored: records.length,
+  }
+}
+
+// --- Tab operation release and reset ---------------------------------------
+
+function releaseTabOperationEntry(entry, error) {
+  clearEntryTimer(entry)
+  detachEntryExternalSignal(entry)
+  entry.released = true
+  if (entry.state !== 'done') {
+    try { entry.controller.abort(error) } catch {}
+  }
+  entry.state = 'done'
+  return finishEntryCaller(entry, undefined, error)
+}
+
+function releaseTabOperationEntries(tabId, reason, options = {}) {
+  const state = tabOperationStates.get(tabId)
+  let released = 0
+  let aborted = 0
+  const releaseErrorFor = entry => {
+    if (typeof reason === 'function') {
+      const produced = reason(entry)
+      if (produced instanceof Error) return produced
+    }
+    if (reason instanceof Error) return reason
+    return operationInterruptedError(String(reason ?? SESSION_ENDED_INTERRUPTED_MESSAGE))
+  }
+  if (state !== undefined) {
+    const preserveActive = state.active !== null
+      && typeof options.preserveActiveMethod === 'string'
+      && state.active.method === options.preserveActiveMethod
+    const entries = []
+    if (state.active !== null && !preserveActive) entries.push(state.active)
+    for (const entry of state.queue) entries.push(entry)
+    state.queue.length = 0
+    for (const entry of entries) {
+      released += 1
+      if (releaseTabOperationEntry(entry, releaseErrorFor(entry))) aborted += 1
+    }
+    if (!preserveActive) {
+      state.released = true
+      state.active = null
+      if (tabOperationStates.get(tabId) === state) tabOperationStates.delete(tabId)
+      activeTabOperations.delete(tabId)
+      tabOperationTails.delete(tabId)
+      dragTraceByTab.delete(tabId)
+    }
+  } else {
+    activeTabOperations.delete(tabId)
+    tabOperationTails.delete(tabId)
+    dragTraceByTab.delete(tabId)
+  }
+  return { released, aborted }
+}
+
+function releaseAllTabOperations(reason, options = {}) {
+  let released = 0
+  let aborted = 0
+  for (const tabId of [...tabOperationStates.keys()]) {
+    const counts = releaseTabOperationEntries(tabId, reason, options)
+    released += counts.released
+    aborted += counts.aborted
+  }
+  return { released, aborted }
+}
+
+function releaseTablessOperations(reason) {
+  let released = 0
+  let aborted = 0
+  for (const entry of [...tablessOperationEntries]) {
+    tablessOperationEntries.delete(entry)
+    released += 1
+    const error = reason instanceof Error
+      ? reason
+      : typeof reason === 'function'
+        ? reason(entry)
+        : operationInterruptedError(String(reason ?? SESSION_ENDED_INTERRUPTED_MESSAGE))
+    if (releaseTabOperationEntry(entry, error instanceof Error ? error : operationInterruptedError())) aborted += 1
+  }
+  return { released, aborted }
+}
+
+function runBoundedPromise(promise, ms, label) {
+  if (!isReliabilityTimerAvailable()) return Promise.resolve(promise)
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      reject(new Error(String(label) + ' timed out after ' + String(ms) + ' ms'))
+    }, Math.max(1, ms))
+    Promise.resolve(promise).then(
+      value => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve(value)
+      },
+      error => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        reject(error)
+      },
+    )
+  })
+}
+
+async function detachDebuggerTargetForTab(tabId, options = {}) {
+  const target = activeDebuggerTargets.get(tabId)
+  if (target === undefined) return { debuggerDetached: false, warnings: [] }
+  activeDebuggerTargets.delete(tabId)
+  browserDialogs.delete(tabId)
+  const warnings = []
+  try {
+    if (typeof chrome === 'undefined' || chrome?.debugger?.detach === undefined) {
+      return { debuggerDetached: false, warnings }
+    }
+    await runBoundedPromise(chrome.debugger.detach(target), TAB_RESET_DETACH_TIMEOUT_MS, 'Chrome debugger detach')
+    return { debuggerDetached: true, warnings }
+  } catch (error) {
+    warnings.push('Could not detach debugger for tab ' + String(tabId) + ': ' + safeErrorText(error))
+    return { debuggerDetached: false, warnings }
+  }
+}
+
+async function resetTab(tabIdValue) {
+  const tabId = requireTabId(tabIdValue)
+  const { released, aborted } = releaseTabOperationEntries(
+    tabId,
+    operationInterruptedError(RESET_INTERRUPTED_MESSAGE),
+    { event: 'tab-reset', detail: 'tab ' + tabId },
+  )
+  const { debuggerDetached, warnings } = await detachDebuggerTargetForTab(tabId)
+  browserDialogs.delete(tabId)
+  captureSessions.delete(tabId)
+  clearTabFrameState(tabId)
+  dragTraceByTab.delete(tabId)
+  activeTabOperations.delete(tabId)
+  tabOperationTails.delete(tabId)
+  recordDiagnostic('tab-reset', {
+    detail: 'tab ' + tabId + ': released ' + released + ', aborted ' + aborted + ', detached ' + String(debuggerDetached),
+  })
+  return { tabId, released, aborted, debuggerDetached, warnings }
+}
+
+// --- Result delivery outbox ------------------------------------------------
+
+function cancelOutboxRetryTimer(id) {
+  const timer = outboxRetryTimers.get(id)
+  if (timer !== undefined) {
+    stopReliabilityTimer(timer)
+    outboxRetryTimers.delete(id)
+  }
+}
+
+function scheduleOutboxRetryTimer(id, delayMs) {
+  cancelOutboxRetryTimer(id)
+  const timer = startReliabilityTimer(() => {
+    outboxRetryTimers.delete(id)
+    requestOutboxDelivery(id)
+  }, delayMs)
+  if (timer !== undefined) outboxRetryTimers.set(id, timer)
+}
+
+function pauseOutboxForSession() {
+  for (const timer of outboxRetryTimers.values()) stopReliabilityTimer(timer)
+  outboxRetryTimers.clear()
+  rejectAllWebSocketResultWaiters(new Error('Chrome browser session ended'))
+}
+
+async function clearOutboxAndLedger() {
+  for (const timer of outboxRetryTimers.values()) stopReliabilityTimer(timer)
+  outboxRetryTimers.clear()
+  rejectAllWebSocketResultWaiters(new Error('Chrome browser session ended'))
+  const ledger = operationLedger ?? await ensureLedger().catch(() => undefined)
+  if (ledger !== undefined) {
+    try {
+      await ledger.clear()
+    } catch (error) {
+      recordDiagnostic('ledger-error', { detail: 'clear: ' + safeErrorText(error) })
+    }
+  }
+  await clearOutboxAlarm()
+  startupRecoveryTask = undefined
+  recordDiagnostic('ledger-cleared', { detail: 'explicit disconnect' })
+}
+
+async function ensureOutboxAlarm() {
+  try {
+    if (typeof chrome === 'undefined' || chrome?.alarms?.get === undefined || chrome?.alarms?.create === undefined) return
+    if (await chrome.alarms.get(OUTBOX_ALARM) === undefined) {
+      await chrome.alarms.create(OUTBOX_ALARM, { periodInMinutes: OUTBOX_ALARM_PERIOD_MINUTES })
+    }
+  } catch {
+    // Outbox retry timers still work while the worker stays alive.
+  }
+}
+
+async function clearOutboxAlarm() {
+  try {
+    if (typeof chrome === 'undefined' || chrome?.alarms?.clear === undefined) return
+    await chrome.alarms.clear(OUTBOX_ALARM)
+  } catch {
+    // best effort
+  }
+}
+
+function registerWebSocketResultWaiter(id, timeoutMs) {
+  let waiter
+  let timer
+  const cleanup = () => {
+    stopReliabilityTimer(timer)
+    const waiters = wsResultWaiters.get(id)
+    if (waiters !== undefined) {
+      waiters.delete(waiter)
+      if (waiters.size === 0 && wsResultWaiters.get(id) === waiters) wsResultWaiters.delete(id)
+    }
+  }
+  const promise = new Promise((resolve, reject) => {
+    waiter = {
+      resolve(value) { cleanup(); resolve(value) },
+      reject(error) { cleanup(); reject(error) },
+    }
+    const waiters = wsResultWaiters.get(id) ?? new Set()
+    waiters.add(waiter)
+    wsResultWaiters.set(id, waiters)
+    timer = startReliabilityTimer(() => {
+      waiter.reject(new Error('WebSocket result acknowledgement timed out after ' + String(timeoutMs) + ' ms'))
+    }, timeoutMs)
+  })
+  promise.catch(() => {})
+  return {
+    promise,
+    cancel() { waiter.reject(new Error('WebSocket result wait cancelled')) },
+  }
+}
+
+function resolveWebSocketResultAccepted(id) {
+  const waiters = wsResultWaiters.get(id)
+  if (waiters === undefined) return
+  for (const waiter of [...waiters]) waiter.resolve({ accepted: true })
+}
+
+function rejectAllWebSocketResultWaiters(error) {
+  for (const waiters of [...wsResultWaiters.values()]) {
+    for (const waiter of [...waiters]) waiter.reject(error)
+  }
+  wsResultWaiters.clear()
+}
+
+async function deliverResultOverWebSocket(session, id, payload) {
+  if (!wsReady || wsPeer === undefined || activeSession?.sessionToken !== session.sessionToken) {
+    throw new Error('WebSocket transport is not ready')
+  }
+  const waiter = registerWebSocketResultWaiter(id, WS_RESULT_ACK_TIMEOUT_MS)
+  const frame = payload.ok
+    ? { type: 'result', id, ok: true, result: payload.result }
+    : { type: 'result', id, ok: false, error: payload.error }
+  const sent = wsPeer.sendJson(frame)
+  if (!sent) {
+    waiter.cancel()
+    throw new Error('WebSocket result send failed')
+  }
+  await waiter.promise
+}
+
+async function deliverOperationResult(id) {
+  const session = activeSession
+  if (session === undefined) return
+  const ledger = await ensureStartupRecovery().catch(() => undefined)
+  if (ledger === undefined) return
+  const record = await ledger.get(id).catch(error => {
+    recordDiagnostic('ledger-error', { operationId: id, detail: 'get: ' + safeErrorText(error) })
+    return undefined
+  })
+  if (record === undefined) return
+  const delivery = isRecord(record.delivery) ? record.delivery : { state: 'pending', attempts: 0 }
+  if (delivery.state === 'delivered' || record.resultDropped === true) return
+  if (!['completed', 'failed', 'interrupted', 'cancelled'].includes(record.state)) return
+  const payload = { sessionToken: session.sessionToken, id, ok: record.state === 'completed' }
+  if (payload.ok) payload.result = record.result
+  else payload.error = { message: record.error?.message ?? 'Chrome browser operation did not complete' }
+  const timeoutMs = deliveryTimeoutMs(record)
+  let lastError
+  let deliveredVia
+  if (wsReady && wsPeer !== undefined && activeSession?.sessionToken === session.sessionToken) {
+    recordDiagnostic('delivery-attempt', { operationId: id, method: record.method, detail: 'websocket' })
+    try {
+      await deliverResultOverWebSocket(session, id, payload)
+      deliveredVia = 'websocket'
+    } catch (error) {
+      lastError = error
+      recordDiagnostic('delivery-failure', { operationId: id, method: record.method, detail: 'websocket: ' + safeErrorText(error) })
+    }
+  }
+  if (deliveredVia === undefined && activeSession?.sessionToken === session.sessionToken) {
+    recordDiagnostic('delivery-attempt', { operationId: id, method: record.method, detail: 'http' })
+    try {
+      await postJson(session.origin, RESPONSE_PATH, payload, sessionSignalFor(session), timeoutMs)
+      deliveredVia = 'http'
+    } catch (error) {
+      if (activeSession?.sessionToken !== session.sessionToken) {
+        recordDiagnostic('delivery-interrupted', { operationId: id, method: record.method, detail: safeErrorText(error) })
+        return
+      }
+      lastError = error
+      recordDiagnostic('delivery-failure', { operationId: id, method: record.method, detail: 'http: ' + safeErrorText(error) })
+    }
+  }
+  if (deliveredVia !== undefined) {
+    const deliveredAt = Date.now()
+    await updateOperationRecord(ledger, id, current => {
+      const previous = isRecord(current.delivery) ? current.delivery : { attempts: 0 }
+      return {
+        ...current,
+        delivery: {
+          ...previous,
+          state: 'delivered',
+          attempts: (Number.isFinite(previous.attempts) ? previous.attempts : 0) + 1,
+          lastAttemptAt: deliveredAt,
+          deliveredAt,
+          via: deliveredVia,
+          nextAttemptAt: undefined,
+          lastError: undefined,
+        },
+      }
+    })
+    recordDiagnostic('delivery-success', { operationId: id, method: record.method, detail: deliveredVia })
+    return
+  }
+  if (activeSession?.sessionToken !== session.sessionToken) return
+  if (lastError === undefined) lastError = new Error('Result delivery failed')
+  const failedAt = Date.now()
+  let scheduled
+  await updateOperationRecord(ledger, id, current => {
+    const previous = isRecord(current.delivery) ? current.delivery : { attempts: 0 }
+    const attemptsBefore = Number.isFinite(previous.attempts) ? previous.attempts : 0
+    const attempts = attemptsBefore + 1
+    const delay = outboxRetryDelayMs(attemptsBefore)
+    scheduled = { attempts, delay, nextAttemptAt: failedAt + delay }
+    return {
+      ...current,
+      delivery: {
+        ...previous,
+        state: 'pending',
+        attempts,
+        lastAttemptAt: failedAt,
+        nextAttemptAt: failedAt + delay,
+        lastError: safeErrorText(lastError, 500),
+      },
+    }
+  })
+  if (scheduled === undefined) {
+    const delay = outboxRetryDelayMs(0)
+    scheduled = { attempts: 1, delay, nextAttemptAt: failedAt + delay }
+  }
+  scheduleOutboxRetryTimer(id, scheduled.delay)
+  void ensureOutboxAlarm()
+  recordDiagnostic('outbox-retry', {
+    operationId: id,
+    method: record.method,
+    detail: 'attempt ' + String(scheduled.attempts) + ' failed; retry in ' + String(scheduled.delay) + ' ms',
+  })
+}
+
+function runOutboxFor(id) {
+  const existing = outboxInFlight.get(id)
+  if (existing !== undefined) return existing
+  const task = deliverOperationResult(id).catch(error => {
+    recordDiagnostic('delivery-error', { operationId: id, detail: safeErrorText(error) })
+  }).finally(() => {
+    if (outboxInFlight.get(id) === task) outboxInFlight.delete(id)
+  })
+  outboxInFlight.set(id, task)
+  return task
+}
+
+function requestOutboxDelivery(id) {
+  cancelOutboxRetryTimer(id)
+  void runOutboxFor(id)
+}
+
+async function kickOutbox({ reason = 'manual', immediate = false, onlyDue = false } = {}) {
+  const ledger = await ensureStartupRecovery().catch(() => undefined)
+  if (ledger === undefined) return 0
+  let pending
+  try {
+    pending = await ledger.pendingDeliveries()
+  } catch (error) {
+    recordDiagnostic('outbox-error', { detail: 'pendingDeliveries: ' + safeErrorText(error) })
+    return 0
+  }
+  const list = (Array.isArray(pending) ? pending : []).filter(record => record && typeof record.id === 'string')
+  const now = Date.now()
+  for (const record of list) {
+    if (immediate) {
+      cancelOutboxRetryTimer(record.id)
+      if (!outboxInFlight.has(record.id)) requestOutboxDelivery(record.id)
+    } else if (onlyDue) {
+      const nextAttemptAt = record.delivery?.nextAttemptAt
+      if (Number.isFinite(nextAttemptAt) && nextAttemptAt > now) {
+        scheduleOutboxRetryTimer(record.id, nextAttemptAt - now)
+      } else if (!outboxInFlight.has(record.id)) {
+        requestOutboxDelivery(record.id)
+      }
+    } else {
+      cancelOutboxRetryTimer(record.id)
+      if (!outboxInFlight.has(record.id)) requestOutboxDelivery(record.id)
+    }
+  }
+  if (list.length > 0 && activeSession !== undefined) void ensureOutboxAlarm()
+  recordDiagnostic('outbox-kick', { detail: reason + ': ' + String(list.length) + ' pending' })
+  return list.length
+}
+
+async function ensureDuplicateDelivery(id) {
+  const ledger = await ensureStartupRecovery().catch(() => undefined)
+  if (ledger === undefined) return
+  const record = await ledger.get(id).catch(() => undefined)
+  if (record === undefined) return
+  if (record.state === 'completed' || record.state === 'failed' || record.state === 'interrupted') {
+    const delivery = isRecord(record.delivery) ? record.delivery : {}
+    if (delivery.state !== 'delivered' && record.resultDropped !== true) requestOutboxDelivery(id)
+  }
+}
+
+// --- Command acknowledgement and WebSocket transport ------------------------
+
+function acknowledgeIncomingCommand(id, transport) {
+  if (typeof id !== 'string' || id === '') return
+  if (transport === 'websocket' && wsReady && wsPeer !== undefined) {
+    let sent = false
+    try { sent = wsPeer.sendJson({ type: 'ack', ids: [id] }) } catch { sent = false }
+    if (sent) {
+      pendingAcks.delete(id)
+      recordDiagnostic('ack', { operationId: id, detail: 'websocket' })
+      return
+    }
+  }
+  pendingAcks.add(id)
+  if (pendingAcks.size > MAX_PENDING_ACKS * 2) {
+    pendingAcks.delete(pendingAcks.values().next().value)
+  }
+  recordDiagnostic('ack', { operationId: id, detail: transport === 'websocket' ? 'websocket-pending' : 'poll' })
+}
+
+function takePendingAcks() {
+  if (pendingAcks.size === 0) return []
+  return [...pendingAcks].slice(0, MAX_PENDING_ACKS)
+}
+
+function confirmPendingAcks(ids) {
+  for (const id of ids) pendingAcks.delete(id)
+}
+
+function flushPendingAcks() {
+  if (!wsReady || wsPeer === undefined || pendingAcks.size === 0) return
+  while (pendingAcks.size > 0) {
+    const batch = takePendingAcks()
+    if (batch.length === 0) break
+    let sent = false
+    try { sent = wsPeer.sendJson({ type: 'ack', ids: batch }) } catch { sent = false }
+    if (!sent) break
+    confirmPendingAcks(batch)
+    for (const id of batch) recordDiagnostic('ack', { operationId: id, detail: 'websocket' })
+  }
+}
+
+function webSocketFeatureAvailable(session) {
+  return session !== undefined
+    && Array.isArray(session.features)
+    && session.features.includes('websocket')
+    && typeof globalThis.WebSocket === 'function'
+}
+
+function clearWsReconnectTimer() {
+  if (wsReconnectTimer !== undefined) {
+    stopReliabilityTimer(wsReconnectTimer)
+    wsReconnectTimer = undefined
+  }
+}
+
+function handleWebSocketClosed(generation, session, token, info = {}) {
+  if (generation !== wsGeneration) return
+  if (wsClosedGeneration === generation) return
+  wsClosedGeneration = generation
+  const wasReady = wsReady === true || info.wasReady === true
+  wsConnecting = false
+  wsReady = false
+  wsPeer = undefined
+  wsSessionToken = undefined
+  rejectAllWebSocketResultWaiters(new Error('WebSocket connection closed'))
+  recordDiagnostic('ws-close', {
+    detail: (info.reason ? safeErrorText(info.reason) : 'closed') + (wasReady ? ' (authenticated)' : ' (before ready)'),
+  })
+  if (wasReady) recordDiagnostic('ws-disconnect', { detail: 'falling back to polling' })
+  if (activeSession === undefined || activeSession.sessionToken !== token) {
+    setTransportMode('none')
+    return
+  }
+  setTransportMode('poll')
+  startPollLoop(activeSession)
+  if (webSocketFeatureAvailable(activeSession) && activeSession.sessionToken === token) {
+    const delayMs = WS_RECONNECT_BACKOFF_MS[Math.min(wsReconnectAttempt, WS_RECONNECT_BACKOFF_MS.length - 1)]
+    wsReconnectAttempt += 1
+    clearWsReconnectTimer()
+    wsReconnectTimer = startReliabilityTimer(() => {
+      wsReconnectTimer = undefined
+      if (activeSession !== undefined && activeSession.sessionToken === token) {
+        maybeStartWebSocket(activeSession, { immediate: true })
+      }
+    }, delayMs)
+  }
+}
+
+function handleWebSocketFrame(frame, session) {
+  if (!isRecord(frame) || typeof frame.type !== 'string') return
+  if (frame.type === 'command') {
+    const command = frame.command
+    void receiveBrowserCommand(session, command, { transport: 'websocket' }).catch(error => {
+      recordDiagnostic('command-error', {
+        operationId: isRecord(command) && typeof command.id === 'string' ? command.id : undefined,
+        method: isRecord(command) && typeof command.method === 'string' ? command.method : undefined,
+        detail: safeErrorText(error),
+      })
+    })
+    return
+  }
+  if (frame.type === 'cancel') {
+    handleCancelledCommandIds(Array.isArray(frame.ids) ? frame.ids : [], 'websocket')
+    return
+  }
+  if (frame.type === 'result-accepted') {
+    if (typeof frame.id === 'string') resolveWebSocketResultAccepted(frame.id)
+    return
+  }
+  if (frame.type === 'error') {
+    recordDiagnostic('ws-error', { detail: typeof frame.error === 'string' ? frame.error : 'WebSocket error frame' })
+  }
+}
+
+function maybeStartWebSocket(session, options = {}) {
+  if (session === undefined || activeSession === undefined || activeSession.sessionToken !== session.sessionToken) return
+  if (!webSocketFeatureAvailable(session)) return
+  if (wsReady || wsConnecting) return
+  if (wsReconnectTimer !== undefined && options.immediate !== true) return
+  clearWsReconnectTimer()
+  if (typeof connectExtensionSocket !== 'function') return
+  const generation = ++wsGeneration
+  const token = session.sessionToken
+  wsSessionToken = token
+  wsConnecting = true
+  let task
+  try {
+    task = connectExtensionSocket({
+      origin: session.origin,
+      sessionToken: token,
+      WebSocketImpl: globalThis.WebSocket,
+      timeoutMs: 15_000,
+      heartbeatMs: 20_000,
+      onMessage: frame => {
+        if (generation !== wsGeneration || activeSession?.sessionToken !== token) return
+        handleWebSocketFrame(frame, session)
+      },
+      onClose: info => {
+        handleWebSocketClosed(generation, session, token, info)
+      },
+    })
+  } catch (error) {
+    wsConnecting = false
+    handleWebSocketClosed(generation, session, token, { code: 0, reason: safeErrorText(error), wasReady: false })
+    return
+  }
+  Promise.resolve(task).then(peer => {
+    if (generation !== wsGeneration || activeSession?.sessionToken !== token) {
+      try { peer?.close?.(1000, 'stale') } catch {}
+      return
+    }
+    wsConnecting = false
+    wsPeer = peer
+    wsReady = true
+    wsReconnectAttempt = 0
+    recordDiagnostic('ws-connect', { detail: 'authenticated' })
+    stopPollLoop('WebSocket transport active')
+    setTransportMode('websocket')
+    flushPendingAcks()
+    void kickOutbox({ reason: 'websocket-ready' })
+  }, error => {
+    wsConnecting = false
+    handleWebSocketClosed(generation, session, token, { code: 0, reason: safeErrorText(error), wasReady: false })
+  })
+}
+
+function stopWebSocketTransport(reason = 'session-ended') {
+  const hadActivity = wsPeer !== undefined || wsReady || wsConnecting || wsReconnectTimer !== undefined
+  wsGeneration += 1
+  wsReconnectAttempt = 0
+  clearWsReconnectTimer()
+  const peer = wsPeer
+  wsPeer = undefined
+  wsReady = false
+  wsConnecting = false
+  wsSessionToken = undefined
+  rejectAllWebSocketResultWaiters(new Error('WebSocket transport stopped'))
+  if (peer !== undefined) {
+    try { peer.close?.(1000, 'transport stopped') } catch {}
+  }
+  setTransportMode('none')
+  if (hadActivity) recordDiagnostic('ws-close', { detail: 'stopped: ' + reason })
 }
 
 async function postJson(origin, path, payload, sessionSignal, timeoutMs = 10_000) {
@@ -1893,17 +3079,23 @@ async function requestPairTokenFromWorker(origin, pairingCode) {
 }
 
 async function pairWithDsh(origin, pairingCode) {
-  await disconnect()
+  // Reconnecting after an unexpected session loss must keep the operation
+  // ledger and its pending result deliveries; an explicit disconnect clears it.
+  await disconnect({ preserveLedger: activeSession === undefined })
   const pairToken = await requestPairTokenFromWorker(origin, pairingCode)
   const result = await postJson(origin, CONNECT_PATH, { pairToken })
   if (!isRecord(result) || result.protocol !== 1 || typeof result.sessionToken !== 'string') {
     throw new Error('DSH Web returned an invalid browser session')
   }
-  activeSession = { origin, sessionToken: result.sessionToken }
+  const features = Array.isArray(result.features) ? result.features.filter(feature => typeof feature === 'string') : []
+  activeSession = { origin, sessionToken: result.sessionToken, features }
   await chrome.storage.session.set({ [SESSION_KEY]: activeSession })
   stopReconnect()
   startKeepalive()
   startPollLoop(activeSession)
+  setTransportMode('poll')
+  maybeStartWebSocket(activeSession)
+  void kickOutbox({ reason: 'paired' })
 }
 
 /** Create the heartbeat alarm once; alarms persist and wake a suspended service worker. */
@@ -1949,6 +3141,13 @@ function startPollLoop(session) {
   pollTask = task
 }
 
+function stopPollLoop(reason = 'Polling stopped') {
+  const controller = pollController
+  pollController = undefined
+  pollTask = undefined
+  if (controller !== undefined) controller.abort(new Error(reason))
+}
+
 let inFlightCommands = 0
 const commandSlotWaiters = []
 
@@ -1982,53 +3181,35 @@ async function pollLoop(session, signal) {
 async function pollWorker(session, signal) {
   let failures = 0
   while (!signal.aborted && activeSession?.sessionToken === session.sessionToken) {
+    const acknowledgementIds = takePendingAcks()
     try {
       const value = await postJson(
         session.origin,
         POLL_PATH,
-        { sessionToken: session.sessionToken },
+        {
+          sessionToken: session.sessionToken,
+          protocol: 2,
+          ...(acknowledgementIds.length > 0 ? { acknowledged: acknowledgementIds } : {}),
+        },
         signal,
         POLL_TIMEOUT_MS,
       )
       failures = 0
-      for (const id of Array.isArray(value?.cancelled) ? value.cancelled : []) {
-        if (typeof id !== 'string') continue
-        if (completedCommandIds.has(id)) continue
-        const controller = commandControllers.get(id)
-        if (controller !== undefined) controller.abort(new Error('Browser operation was cancelled by DSH'))
-        else cancelledCommandIds.add(id)
-      }
+      if (acknowledgementIds.length > 0) confirmPendingAcks(acknowledgementIds)
+      handleCancelledCommandIds(Array.isArray(value?.cancelled) ? value.cancelled : [], 'poll')
       const commands = Array.isArray(value?.commands)
         ? value.commands
         : value?.command == null ? [] : [value.command]
       for (const command of commands) {
-        // Dispatch without blocking this worker: take an execution slot, run the
-        // command, then release the slot. The worker polls again immediately.
-        void (async () => {
-          // Dialog control must reach Chrome even when every normal slot is occupied.
-          const usesSlot = !isBrowserDialogCommand(command?.method)
-          if (usesSlot) await acquireCommandSlot()
-          if (cancelledCommandIds.delete(command.id) || signal.aborted) {
-            if (usesSlot) releaseCommandSlot()
-            return
-          }
-          const commandController = new AbortController()
-          const abortCommand = () => commandController.abort(signal.reason ?? new Error('Browser session ended'))
-          signal.addEventListener('abort', abortCommand, { once: true })
-          commandControllers.set(command.id, commandController)
-          try {
-            await handleBrowserRequest(session, command, signal, commandController.signal)
-          } catch {
-            // handleBrowserRequest already reports failures to the host.
-          } finally {
-            signal.removeEventListener('abort', abortCommand)
-            commandControllers.delete(command.id)
-            cancelledCommandIds.delete(command.id)
-            completedCommandIds.add(command.id)
-            if (completedCommandIds.size > 512) completedCommandIds.delete(completedCommandIds.values().next().value)
-            if (usesSlot) releaseCommandSlot()
-          }
-        })()
+        // Dispatch without blocking this worker. receiveBrowserCommand acks,
+        // dedupes, takes a slot when needed, executes, and schedules delivery.
+        void receiveBrowserCommand(session, command, { transport: 'poll' }).catch(error => {
+          recordDiagnostic('command-error', {
+            operationId: isRecord(command) && typeof command.id === 'string' ? command.id : undefined,
+            method: isRecord(command) && typeof command.method === 'string' ? command.method : undefined,
+            detail: safeErrorText(error),
+          })
+        })
       }
     } catch (error) {
       if (signal.aborted || activeSession?.sessionToken !== session.sessionToken) break
@@ -2050,47 +3231,341 @@ async function pollWorker(session, signal) {
   }
 }
 
-async function handleBrowserRequest(session, command, signal, commandSignal) {
-  if (!isRecord(command) || typeof command.id !== 'string' || typeof command.method !== 'string'
-    || !isRecord(command.params ?? {})) {
+function completeIncomingCommand(id, method) {
+  commandRegistry.set(id, { state: 'done', method, at: Date.now() })
+  completedCommandIds.add(id)
+  if (completedCommandIds.size > 512) completedCommandIds.delete(completedCommandIds.values().next().value)
+  cancelledCommandIds.delete(id)
+  if (commandRegistry.size > 1024) {
+    for (const [key, value] of commandRegistry) {
+      if (value.state === 'done') { commandRegistry.delete(key); break }
+    }
+  }
+}
+
+function handleCancelledCommandIds(ids, source = 'poll') {
+  for (const id of Array.isArray(ids) ? ids : []) {
+    if (typeof id !== 'string' || id === '') continue
+    if (completedCommandIds.has(id)) continue
+    const controller = commandControllers.get(id)
+    if (controller !== undefined) {
+      try { controller.abort(operationCancelledError()) } catch {}
+    } else {
+      cancelledCommandIds.add(id)
+      if (cancelledCommandIds.size > 512) cancelledCommandIds.delete(cancelledCommandIds.values().next().value)
+    }
+    recordDiagnostic('cancel-received', { operationId: id, detail: source })
+  }
+}
+
+async function reportInvalidBrowserCommand(session, command, transport) {
+  const id = isRecord(command) && typeof command.id === 'string' ? command.id : 'invalid'
+  const error = { message: 'DSH sent an invalid browser command' }
+  if (transport === 'websocket' && wsReady && wsPeer !== undefined) {
+    try {
+      if (wsPeer.sendJson({ type: 'result', id, ok: false, error })) return
+    } catch {}
+  }
+  try {
     await postJson(session.origin, RESPONSE_PATH, {
       sessionToken: session.sessionToken,
-      id: typeof command?.id === 'string' ? command.id : 'invalid',
+      id,
       ok: false,
-      error: { message: 'DSH sent an invalid browser command' },
-    }, signal).catch(() => {})
+      error,
+    }, sessionSignalFor(session), DELIVERY_TIMEOUT_MS)
+  } catch {
+    // Best effort: an invalid command cannot be stored in the ledger.
+  }
+}
+
+function classifyBrowserOperationFailure(error, commandSignal) {
+  const code = error?.code ?? commandSignal?.reason?.code
+  if (code === 'operation-cancelled') return 'cancelled'
+  if (code === 'operation-timeout' || code === 'debugger-command-timeout' || code === 'operation-interrupted') {
+    return 'interrupted'
+  }
+  if (commandSignal?.aborted) {
+    const reasonCode = commandSignal.reason?.code
+    if (reasonCode === 'operation-cancelled') return 'cancelled'
+    if (reasonCode === 'operation-interrupted') return 'interrupted'
+  }
+  return 'failed'
+}
+
+async function markBrowserOperationCancelled(ledger, id, method) {
+  if (ledger === undefined) return
+  const at = Date.now()
+  await updateOperationRecord(ledger, id, record => operationStageRecord(record, 'cancelled', {
+    state: 'cancelled',
+    error: { message: CANCELLED_BY_DSH_MESSAGE },
+    completedAt: at,
+    resultDropped: true,
+    delivery: {
+      ...(isRecord(record.delivery) ? record.delivery : { attempts: 0 }),
+      state: 'unavailable',
+      nextAttemptAt: undefined,
+    },
+  }, at))
+  recordDiagnostic('execute-error', {
+    operationId: id,
+    method,
+    detail: 'cancelled before execution',
+  })
+}
+
+async function markBrowserOperationInterrupted(ledger, id, method, error) {
+  if (ledger === undefined) return
+  const at = Date.now()
+  const message = error instanceof Error ? error.message : String(error)
+  await updateOperationRecord(ledger, id, record => operationStageRecord(record, 'interrupted', {
+    state: 'interrupted',
+    error: { message },
+    completedAt: at,
+    delivery: {
+      ...(isRecord(record.delivery) ? record.delivery : { attempts: 0 }),
+      state: 'pending',
+      nextAttemptAt: undefined,
+    },
+  }, at))
+  recordDiagnostic('execute-error', { operationId: id, method, detail: 'interrupted before execution: ' + safeErrorText(error) })
+  requestOutboxDelivery(id)
+}
+
+async function receiveBrowserCommand(session, command, options = {}) {
+  const transport = options.transport === 'websocket' ? 'websocket' : 'poll'
+  // Ack on receipt: over WS immediately, or in the next poll body.
+  if (isRecord(command) && typeof command.id === 'string') acknowledgeIncomingCommand(command.id, transport)
+  if (!isRecord(command) || typeof command.id !== 'string' || typeof command.method !== 'string'
+    || !isRecord(command.params ?? {})) {
+    await reportInvalidBrowserCommand(session, command, transport)
     return
   }
-  const dragTabId = command.method === 'page.drag' && Number.isSafeInteger(command.params?.tabId)
+  const id = command.id
+  const method = command.method
+  // Dedupe duplicates already seen in this worker (and terminal ids from the
+  // previous worker before the ledger record is read).
+  if (commandRegistry.has(id) || completedCommandIds.has(id)) {
+    recordDiagnostic('duplicate-skipped', { operationId: id, method, detail: transport })
+    await ensureDuplicateDelivery(id)
+    return
+  }
+  commandRegistry.set(id, { state: 'received', method, at: Date.now() })
+  try {
+    let ledger = await ensureStartupRecovery().catch(() => undefined)
+    if (ledger === undefined) ledger = await ensureLedger().catch(() => undefined)
+    if (ledger !== undefined) {
+      const existing = await ledger.get(id).catch(error => {
+        recordDiagnostic('ledger-error', { operationId: id, detail: 'get: ' + safeErrorText(error) })
+        return undefined
+      })
+      if (existing !== undefined) {
+        completeIncomingCommand(id, method)
+        recordDiagnostic('duplicate-skipped', { operationId: id, method, detail: 'ledger-' + transport })
+        await ensureDuplicateDelivery(id)
+        return
+      }
+      const tabId = Number.isSafeInteger(command.params?.tabId) ? command.params.tabId : undefined
+      const timeoutMs = Number.isFinite(command.timeoutMs) && command.timeoutMs > 0 ? command.timeoutMs : undefined
+      await ledger.create({ id, method, tabId, timeoutMs }).catch(error => {
+        recordDiagnostic('ledger-error', { operationId: id, detail: 'create: ' + safeErrorText(error) })
+      })
+    }
+    recordDiagnostic('command-received', { operationId: id, method, detail: transport + (ledger === undefined ? ' (memory only)' : '') })
+
+    if (cancelledCommandIds.delete(id)) {
+      await markBrowserOperationCancelled(ledger, id, method)
+      completeIncomingCommand(id, method)
+      return
+    }
+    const sessionSignal = sessionSignalFor(session)
+    if (sessionSignal.aborted) {
+      const reason = sessionSignal.reason instanceof Error ? sessionSignal.reason : operationInterruptedError()
+      await markBrowserOperationInterrupted(ledger, id, method, reason)
+      completeIncomingCommand(id, method)
+      return
+    }
+
+    // Dialog control and recovery commands bypass the 32-command semaphore.
+    const bypassSlot = isQueueBypassCommand(method)
+    let slotHeld = false
+    if (!bypassSlot) {
+      await acquireCommandSlot()
+      slotHeld = true
+    }
+    if (cancelledCommandIds.delete(id)) {
+      if (slotHeld) { releaseCommandSlot(); slotHeld = false }
+      await markBrowserOperationCancelled(ledger, id, method)
+      completeIncomingCommand(id, method)
+      return
+    }
+    if (sessionSignal.aborted) {
+      if (slotHeld) { releaseCommandSlot(); slotHeld = false }
+      const reason = sessionSignal.reason instanceof Error ? sessionSignal.reason : operationInterruptedError()
+      await markBrowserOperationInterrupted(ledger, id, method, reason)
+      completeIncomingCommand(id, method)
+      return
+    }
+
+    const commandController = new AbortController()
+    commandControllers.set(id, commandController)
+    const abortFromSession = () => {
+      const reason = sessionSignal.reason instanceof Error ? sessionSignal.reason : operationInterruptedError()
+      try { commandController.abort(reason) } catch {}
+    }
+    sessionSignal.addEventListener('abort', abortFromSession, { once: true })
+    try {
+      await handleBrowserRequest(session, command, sessionSignal, commandController.signal, { transport, ledger })
+    } catch (error) {
+      recordDiagnostic('command-error', { operationId: id, method, detail: safeErrorText(error) })
+    } finally {
+      sessionSignal.removeEventListener('abort', abortFromSession)
+      if (commandControllers.get(id) === commandController) commandControllers.delete(id)
+      if (slotHeld) releaseCommandSlot()
+      completeIncomingCommand(id, method)
+    }
+  } catch (error) {
+    recordDiagnostic('command-error', { operationId: id, method, detail: safeErrorText(error) })
+    completeIncomingCommand(id, method)
+  }
+}
+
+async function handleBrowserRequest(session, command, signal, commandSignal, meta = {}) {
+  if (!isRecord(command) || typeof command.id !== 'string' || typeof command.method !== 'string'
+    || !isRecord(command.params ?? {})) {
+    await reportInvalidBrowserCommand(session, command, meta.transport)
+    return
+  }
+  const id = command.id
+  const method = command.method
+  const dragTabId = method === 'page.drag' && Number.isSafeInteger(command.params?.tabId)
     ? command.params.tabId
     : undefined
-  const dragTraceId = dragTabId === undefined ? undefined : command.id
+  const dragTraceId = dragTabId === undefined ? undefined : id
   if (dragTraceId !== undefined) {
     dragTraceByTab.set(dragTabId, dragTraceId)
     logDragTrace(dragTraceId, 'command-received')
   }
+  let ledger = meta.ledger
+  if (ledger === undefined) {
+    ledger = await ensureStartupRecovery().catch(() => undefined)
+    if (ledger === undefined) ledger = await ensureLedger().catch(() => undefined)
+  }
+  if (ledger === undefined) {
+    // The durable ledger could not be opened: keep the legacy direct path.
+    try {
+      if (dragTraceId !== undefined) logDragTrace(dragTraceId, 'operation-start')
+      const result = await executeBrowserOperation(method, command.params ?? {}, commandSignal, {
+        operationId: id,
+        timeoutMs: command.timeoutMs,
+      })
+      if (dragTraceId !== undefined) logDragTrace(dragTraceId, 'operation-finished')
+      await postJson(session.origin, RESPONSE_PATH, {
+        sessionToken: session.sessionToken,
+        id,
+        ok: true,
+        result,
+      }, signal, responseTimeoutMs(method, result))
+    } catch (error) {
+      if (dragTraceId !== undefined) logDragTrace(dragTraceId, 'operation-or-response-error', {
+        error: String(error instanceof Error ? error.message : error).slice(0, 200),
+      })
+      await postJson(session.origin, RESPONSE_PATH, {
+        sessionToken: session.sessionToken,
+        id,
+        ok: false,
+        error: { message: error instanceof Error ? error.message : String(error) },
+      }, signal).catch(() => {})
+    } finally {
+      if (dragTraceId !== undefined) {
+        if (dragTraceByTab.get(dragTabId) === dragTraceId) dragTraceByTab.delete(dragTabId)
+        logDragTrace(dragTraceId, 'command-finished')
+      }
+    }
+    return
+  }
+  await ledger.create({
+    id,
+    method,
+    tabId: Number.isSafeInteger(command.params?.tabId) ? command.params.tabId : undefined,
+    timeoutMs: Number.isFinite(command.timeoutMs) && command.timeoutMs > 0 ? command.timeoutMs : undefined,
+  }).catch(() => {})
+  const startedAt = Date.now()
+  await updateOperationRecord(ledger, id, record => operationStageRecord(record, 'running', {
+    state: 'running',
+    startedAt: record.startedAt ?? startedAt,
+    error: undefined,
+    completedAt: undefined,
+  }, startedAt))
+  recordDiagnostic('execute-start', { operationId: id, method })
+  let result
+  let failure
   try {
     if (dragTraceId !== undefined) logDragTrace(dragTraceId, 'operation-start')
-    const result = await executeBrowserOperation(command.method, command.params ?? {}, commandSignal)
+    result = await executeBrowserOperation(method, command.params ?? {}, commandSignal, {
+      operationId: id,
+      timeoutMs: command.timeoutMs,
+      transport: meta.transport,
+    })
     if (dragTraceId !== undefined) logDragTrace(dragTraceId, 'operation-finished')
-    if (dragTraceId !== undefined) logDragTrace(dragTraceId, 'response-post-start')
-    await postJson(session.origin, RESPONSE_PATH, {
-      sessionToken: session.sessionToken,
-      id: command.id,
-      ok: true,
-      result,
-    }, signal, responseTimeoutMs(command.method, result))
-    if (dragTraceId !== undefined) logDragTrace(dragTraceId, 'response-post-finished')
   } catch (error) {
+    failure = error
     if (dragTraceId !== undefined) logDragTrace(dragTraceId, 'operation-or-response-error', {
       error: String(error instanceof Error ? error.message : error).slice(0, 200),
     })
-    await postJson(session.origin, RESPONSE_PATH, {
-      sessionToken: session.sessionToken,
-      id: command.id,
-      ok: false,
-      error: { message: error instanceof Error ? error.message : String(error) },
-    }, signal).catch(() => {})
+  }
+  try {
+    if (failure === undefined) {
+      const completedAt = Date.now()
+      await updateOperationRecord(ledger, id, record => operationStageRecord(record, 'completed', {
+        state: 'completed',
+        result,
+        error: undefined,
+        completedAt,
+        delivery: {
+          ...(isRecord(record.delivery) ? record.delivery : { attempts: 0 }),
+          state: 'pending',
+          nextAttemptAt: undefined,
+          lastError: undefined,
+        },
+      }, completedAt))
+      recordDiagnostic('execute-finish', { operationId: id, method })
+      // Delivery happens in the outbox, so a slow DSH response never turns a
+      // completed action into a failed one.
+      requestOutboxDelivery(id)
+    } else {
+      const completedAt = Date.now()
+      const classification = classifyBrowserOperationFailure(failure, commandSignal)
+      const message = failure instanceof Error ? failure.message : String(failure)
+      if (classification === 'cancelled') {
+        await updateOperationRecord(ledger, id, record => operationStageRecord(record, 'cancelled', {
+          state: 'cancelled',
+          error: { message },
+          completedAt,
+          resultDropped: true,
+          delivery: {
+            ...(isRecord(record.delivery) ? record.delivery : { attempts: 0 }),
+            state: 'unavailable',
+            nextAttemptAt: undefined,
+          },
+        }, completedAt))
+        recordDiagnostic('execute-error', { operationId: id, method, detail: 'cancelled: ' + safeErrorText(failure) })
+      } else {
+        const state = classification === 'interrupted' ? 'interrupted' : 'failed'
+        await updateOperationRecord(ledger, id, record => operationStageRecord(record, state, {
+          state,
+          error: { message },
+          completedAt,
+          delivery: {
+            ...(isRecord(record.delivery) ? record.delivery : { attempts: 0 }),
+            state: 'pending',
+            nextAttemptAt: undefined,
+            lastError: undefined,
+          },
+        }, completedAt))
+        recordDiagnostic('execute-error', { operationId: id, method, detail: state + ': ' + safeErrorText(failure) })
+        requestOutboxDelivery(id)
+      }
+    }
   } finally {
     if (dragTraceId !== undefined) {
       if (dragTraceByTab.get(dragTabId) === dragTraceId) dragTraceByTab.delete(dragTabId)
@@ -2183,12 +3658,19 @@ async function attemptAutoReconnect() {
 async function clearSession(session, options = {}) {
   if (activeSession?.sessionToken !== session.sessionToken) return
   activeSession = undefined
-  completedCommandIds.clear()
-  cancelledCommandIds.clear()
-  pollController?.abort(new Error('Chrome browser session ended'))
+  const sessionError = operationInterruptedError(SESSION_ENDED_INTERRUPTED_MESSAGE)
+  abortSessionOperations(sessionError)
+  releaseAllTabOperations(sessionError)
+  releaseTablessOperations(sessionError)
+  stopWebSocketTransport('session-ended')
+  stopPollLoop('Chrome browser session ended')
+  pauseOutboxForSession()
+  clearInMemoryCommandState()
   stopKeepalive()
   await detachAllDebuggerTargets()
   await chrome.storage.session.remove(SESSION_KEY)
+  // The ledger and pending deliveries survive an unexpected session loss so
+  // they can be delivered after reconnect.
   if (options.autoReconnect !== false) {
     const settings = await readConnectionSettings().catch(() => undefined)
     if (settings?.autoConnect === true && PAIRING_CODE_PATTERN.test(settings.pairingCode)) {
@@ -2199,15 +3681,21 @@ async function clearSession(session, options = {}) {
   }
 }
 
-async function disconnect() {
+async function disconnect(options = {}) {
+  const preserveLedger = options.preserveLedger === true
   const session = activeSession
   const previousPoll = pollTask
   activeSession = undefined
-  completedCommandIds.clear()
-  cancelledCommandIds.clear()
-  pollController?.abort(new Error('Disconnected by user'))
+  const sessionError = operationInterruptedError(SESSION_ENDED_INTERRUPTED_MESSAGE)
+  abortSessionOperations(sessionError)
+  releaseAllTabOperations(sessionError)
+  releaseTablessOperations(sessionError)
+  stopWebSocketTransport('disconnected')
+  stopPollLoop('Disconnected by user')
+  pauseOutboxForSession()
+  clearInMemoryCommandState()
   stopKeepalive()
-  pollController = undefined
+  if (!preserveLedger) await clearOutboxAndLedger()
   await detachAllDebuggerTargets()
   await chrome.storage.session.remove(SESSION_KEY)
   if (session !== undefined) {
@@ -2220,11 +3708,21 @@ async function disconnect() {
 async function restoreSession() {
   if (restoreTask !== undefined) return restoreTask
   restoreTask = chrome.storage.session.get(SESSION_KEY).then(async value => {
-    const session = value[SESSION_KEY]
-    if (isRecord(session) && typeof session.origin === 'string' && typeof session.sessionToken === 'string') {
-      activeSession = session
+    const stored = value[SESSION_KEY]
+    if (isRecord(stored) && typeof stored.origin === 'string' && typeof stored.sessionToken === 'string') {
+      const previousToken = activeSession?.sessionToken
+      const sessionChanged = activeSession === undefined || previousToken !== stored.sessionToken
+      activeSession = {
+        ...stored,
+        features: Array.isArray(stored.features) ? stored.features.filter(feature => typeof feature === 'string') : [],
+      }
       startKeepalive()
-      if (pollTask === undefined) startPollLoop(session)
+      if (!wsReady && pollTask === undefined) startPollLoop(activeSession)
+      if (sessionChanged) {
+        setTransportMode(wsReady ? 'websocket' : 'poll')
+        void kickOutbox({ reason: 'session-restored' })
+      }
+      maybeStartWebSocket(activeSession)
       return
     }
     stopKeepalive()
@@ -2242,6 +3740,24 @@ async function restoreSession() {
     restoreTask = undefined
   })
   return restoreTask
+}
+
+/** Open the durable ledger, recover stale operations, and rearm the outbox alarm. */
+async function initializeReliability() {
+  if (reliabilityInitTask !== undefined) return reliabilityInitTask
+  reliabilityInitTask = (async () => {
+    await ensureStartupRecovery().catch(() => undefined)
+    await ensureOutboxAlarm()
+    try {
+      await restoreSession()
+    } catch (error) {
+      recordDiagnostic('startup-error', { detail: 'restoreSession: ' + safeErrorText(error) })
+    }
+    if (activeSession !== undefined) maybeStartWebSocket(activeSession)
+  })().catch(error => {
+    recordDiagnostic('startup-error', { detail: safeErrorText(error) })
+  })
+  return reliabilityInitTask
 }
 
 function normalizeSequenceCommand(params, defaultDelayMs = DEFAULT_BEHAVIOR_SETTINGS.sequenceDelayMs) {
@@ -2778,48 +4294,292 @@ async function runBrowserDialogCommand(method, params, signal) {
   return { tabId, status: accept ? 'accepted' : 'dismissed' }
 }
 
-function executeBrowserOperation(method, params, signal) {
+function nextOperationEntryId() {
+  tabOperationEntrySeq += 1
+  return 'local-' + String(tabOperationEntrySeq)
+}
+
+function createOperationEntry(tabId, method, params, externalSignal, options = {}) {
+  const operationId = typeof options.operationId === 'string' && options.operationId !== '' ? options.operationId : undefined
+  return {
+    id: operationId ?? nextOperationEntryId(),
+    operationId,
+    method,
+    tabId,
+    params,
+    externalSignal,
+    controller: new AbortController(),
+    timer: undefined,
+    watchdogMs: commandWatchdogMs(method, options.timeoutMs),
+    state: 'queued',
+    stateRef: undefined,
+    callerSettled: false,
+    released: false,
+    dialogInterrupted: false,
+    callerResolve: undefined,
+    callerReject: undefined,
+    externalAbortListener: undefined,
+    underlying: undefined,
+    startedAt: undefined,
+  }
+}
+
+function armEntryWatchdog(entry) {
+  if (entry.timer !== undefined) return
+  entry.timer = startReliabilityTimer(() => {
+    entry.timer = undefined
+    onEntryWatchdogTimeout(entry)
+  }, entry.watchdogMs)
+}
+
+function clearEntryTimer(entry) {
+  if (entry.timer === undefined) return
+  stopReliabilityTimer(entry.timer)
+  entry.timer = undefined
+}
+
+function attachEntryExternalSignal(entry) {
+  const signal = entry.externalSignal
+  if (signal === undefined || signal === null) return
+  const onAbort = () => {
+    const reason = signal.reason instanceof Error ? signal.reason : operationInterruptedError()
+    handleEntryExternalAbort(entry, reason)
+  }
+  entry.externalAbortListener = onAbort
+  signal.addEventListener('abort', onAbort, { once: true })
+}
+
+function detachEntryExternalSignal(entry) {
+  if (entry.externalAbortListener !== undefined && entry.externalSignal !== undefined) {
+    entry.externalSignal.removeEventListener('abort', entry.externalAbortListener)
+  }
+  entry.externalAbortListener = undefined
+}
+
+function finishEntryCaller(entry, result, error) {
+  if (entry.callerSettled) return false
+  entry.callerSettled = true
+  const resolve = entry.callerResolve
+  const reject = entry.callerReject
+  entry.callerResolve = undefined
+  entry.callerReject = undefined
+  if (resolve === undefined || reject === undefined) return false
+  if (error !== undefined) reject(error)
+  else resolve(result)
+  return true
+}
+
+function removeQueuedEntry(state, entry) {
+  if (state === undefined) return
+  const index = state.queue.indexOf(entry)
+  if (index >= 0) state.queue.splice(index, 1)
+}
+
+function handleEntryExternalAbort(entry, reason) {
+  if (entry.state === 'done' || entry.released) return
+  if (entry.state === 'queued') {
+    removeQueuedEntry(entry.stateRef, entry)
+    clearEntryTimer(entry)
+    detachEntryExternalSignal(entry)
+    entry.state = 'done'
+    finishEntryCaller(entry, undefined, reason)
+    return
+  }
+  // Running: abort the underlying operation and reject the caller now so a
+  // stuck CDP promise cannot hold the request. The watchdog stays armed until
+  // the underlying call settles or releases the tab queue.
+  try { entry.controller.abort(reason) } catch {}
+  if (!entry.callerSettled) finishEntryCaller(entry, undefined, reason)
+}
+
+function startNextTabOperation(state, tabId) {
+  if (state.released || state.active !== null || tabOperationStates.get(tabId) !== state) return
+  while (state.active === null && state.queue.length > 0) {
+    const entry = state.queue.shift()
+    if (entry.released || entry.state === 'done') continue
+    if (entry.externalSignal?.aborted) {
+      const reason = entry.externalSignal.reason instanceof Error ? entry.externalSignal.reason : operationInterruptedError()
+      clearEntryTimer(entry)
+      detachEntryExternalSignal(entry)
+      entry.state = 'done'
+      finishEntryCaller(entry, undefined, reason)
+      continue
+    }
+    const pending = browserDialogs.get(tabId)
+    if (pending !== undefined) {
+      clearEntryTimer(entry)
+      detachEntryExternalSignal(entry)
+      entry.state = 'done'
+      finishEntryCaller(entry, { blockedByDialog: pending.info.id })
+      continue
+    }
+    runTabOperationEntry(state, tabId, entry)
+  }
+  if (state.active === null && state.queue.length === 0 && tabOperationStates.get(tabId) === state) {
+    tabOperationStates.delete(tabId)
+  }
+}
+
+function runTabOperationEntry(state, tabId, entry) {
+  entry.state = 'running'
+  entry.startedAt = Date.now()
+  state.active = entry
+  const operationSignal = entry.externalSignal !== undefined && entry.externalSignal !== null
+    ? AbortSignal.any([entry.externalSignal, entry.controller.signal])
+    : entry.controller.signal
+  activeTabOperations.set(tabId, {
+    signal: operationSignal,
+    entry,
+    onDialog(id) {
+      if (entry.callerSettled) return
+      clearEntryTimer(entry)
+      entry.dialogInterrupted = true
+      finishEntryCaller(entry, { blockedByDialog: id })
+      entry.controller.abort(new Error('A browser dialog interrupted this action'))
+    },
+  })
+  entry.underlying = executeBrowserOperationNow(entry.method, entry.params, operationSignal).then(
+    result => settleTabOperationEntry(entry, { result }),
+    error => settleTabOperationEntry(entry, { error }),
+  )
+}
+
+function settleTabOperationEntry(entry, outcome) {
+  clearEntryTimer(entry)
+  detachEntryExternalSignal(entry)
+  entry.underlying = undefined
+  const state = entry.stateRef
+  const tabId = entry.tabId
+  if (entry.state === 'running' && state !== undefined && tabOperationStates.get(tabId) === state) {
+    if (state.active === entry) state.active = null
+    const activeOperation = activeTabOperations.get(tabId)
+    if (activeOperation?.entry === entry) activeTabOperations.delete(tabId)
+  }
+  if (entry.released || entry.state === 'done') {
+    entry.state = 'done'
+    return
+  }
+  const callerAlreadySettled = entry.callerSettled
+  entry.state = 'done'
+  if (outcome.error !== undefined) {
+    if (!callerAlreadySettled) finishEntryCaller(entry, undefined, outcome.error)
+  } else if (!callerAlreadySettled) {
+    finishEntryCaller(entry, outcome.result)
+  }
+  // A stuck underlying call from a released entry never touches a newer state.
+  if (state !== undefined && !state.released && tabOperationStates.get(tabId) === state) {
+    startNextTabOperation(state, tabId)
+  }
+}
+
+function onEntryWatchdogTimeout(entry) {
+  if (entry.released || entry.state === 'done') return
+  const error = operationTimeoutError(entry.operationId, entry.watchdogMs)
+  recordDiagnostic('watchdog-timeout', {
+    operationId: entry.operationId,
+    method: entry.method,
+    detail: (entry.state === 'queued' ? 'queued' : 'running') + '; ' + String(entry.watchdogMs) + ' ms',
+  })
+  if (entry.state === 'queued') {
+    removeQueuedEntry(entry.stateRef, entry)
+    clearEntryTimer(entry)
+    detachEntryExternalSignal(entry)
+    entry.state = 'done'
+    finishEntryCaller(entry, undefined, error)
+    return
+  }
+  const tabId = entry.tabId
+  if (tabId !== undefined) {
+    const state = entry.stateRef
+    if (state !== undefined && tabOperationStates.get(tabId) === state) {
+      releaseTabOperationEntries(
+        tabId,
+        releasedEntry => releasedEntry === entry
+          ? error
+          : operationTimeoutError(releasedEntry.operationId, releasedEntry.watchdogMs),
+        { event: 'watchdog-timeout', detail: 'tab ' + String(tabId) },
+      )
+      void detachDebuggerTargetForTab(tabId, { reason: 'watchdog' }).catch(() => {})
+    } else {
+      releaseTabOperationEntry(entry, error)
+    }
+    return
+  }
+  tablessOperationEntries.delete(entry)
+  releaseTabOperationEntry(entry, error)
+}
+
+function startTablessOperation(method, params, signal, options = {}) {
+  const entry = createOperationEntry(undefined, method, params, signal, options)
+  const promise = new Promise((resolve, reject) => {
+    entry.callerResolve = resolve
+    entry.callerReject = reject
+  })
+  entry.state = 'running'
+  entry.startedAt = Date.now()
+  tablessOperationEntries.add(entry)
+  armEntryWatchdog(entry)
+  attachEntryExternalSignal(entry)
+  const operationSignal = signal !== undefined && signal !== null
+    ? AbortSignal.any([signal, entry.controller.signal])
+    : entry.controller.signal
+  entry.underlying = executeBrowserOperationNow(method, params, operationSignal).then(
+    result => settleTablessOperationEntry(entry, { result }),
+    error => settleTablessOperationEntry(entry, { error }),
+  )
+  return promise
+}
+
+function settleTablessOperationEntry(entry, outcome) {
+  clearEntryTimer(entry)
+  detachEntryExternalSignal(entry)
+  entry.underlying = undefined
+  tablessOperationEntries.delete(entry)
+  if (entry.released || entry.state === 'done') {
+    entry.state = 'done'
+    return
+  }
+  const callerAlreadySettled = entry.callerSettled
+  entry.state = 'done'
+  if (outcome.error !== undefined) {
+    if (!callerAlreadySettled) finishEntryCaller(entry, undefined, outcome.error)
+  } else if (!callerAlreadySettled) {
+    finishEntryCaller(entry, outcome.result)
+  }
+}
+
+function enqueueTabOperation(tabId, method, params, signal, options = {}) {
+  let state = tabOperationStates.get(tabId)
+  if (state === undefined || state.released) {
+    state = { generation: ++tabOperationEntrySeq, active: null, queue: [], released: false }
+    tabOperationStates.set(tabId, state)
+  }
+  const entry = createOperationEntry(tabId, method, params, signal, options)
+  entry.stateRef = state
+  const promise = new Promise((resolve, reject) => {
+    entry.callerResolve = resolve
+    entry.callerReject = reject
+  })
+  state.queue.push(entry)
+  armEntryWatchdog(entry)
+  attachEntryExternalSignal(entry)
+  startNextTabOperation(state, tabId)
+  return promise
+}
+
+function executeBrowserOperation(method, params, signal, options = {}) {
+  if (isRecoveryCommand(method)) return runRecoveryCommand(method, params, signal)
   if (isBrowserDialogCommand(method)) return runBrowserDialogCommand(method, params, signal)
   const tabId = Number.isSafeInteger(params?.tabId) ? params.tabId : undefined
-  if (tabId === undefined) return executeBrowserOperationNow(method, params, signal)
-
+  if (signal?.aborted) return Promise.reject(signal.reason ?? operationInterruptedError())
+  if (tabId === undefined) return startTablessOperation(method, params, signal, options)
   const pending = browserDialogs.get(tabId)
   if (pending) return Promise.resolve({ blockedByDialog: pending.info.id })
-
-  let reportDialog
-  const interrupted = new Promise(resolve => { reportDialog = resolve })
-  const previous = tabOperationTails.get(tabId) ?? Promise.resolve()
-  const current = previous.then(async () => {
-    signal?.throwIfAborted()
-    const pending = browserDialogs.get(tabId)
-    if (pending) return { blockedByDialog: pending.info.id }
-
-    const controller = new AbortController()
-    const operationSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
-    activeTabOperations.set(tabId, {
-      signal: operationSignal,
-      onDialog(id) {
-        reportDialog({ blockedByDialog: id })
-        controller.abort(new Error('A browser dialog interrupted this action'))
-      },
-    })
-    try {
-      return await executeBrowserOperationNow(method, params, operationSignal)
-    } finally {
-      activeTabOperations.delete(tabId)
-    }
-  })
-  // Let DSH ask the user while Chrome finishes the call that opened the dialog.
-  // Keep ordinary same-tab operations serialized until that call settles.
-  const tail = current.then(() => {}, () => {})
-  tabOperationTails.set(tabId, tail)
-  void tail.then(() => {
-    if (tabOperationTails.get(tabId) === tail) tabOperationTails.delete(tabId)
-  })
-  return Promise.race([current, interrupted])
+  return enqueueTabOperation(tabId, method, params, signal, options)
 }
 
 async function executeBrowserOperationNow(method, params, signal) {
+  if (isRecoveryCommand(method)) return runRecoveryCommand(method, params, signal)
   const policy = await getDomainFilter()
   signal?.throwIfAborted()
   if (policy.mode === 'off' || !Number.isSafeInteger(params.tabId)) {
@@ -2886,6 +4646,16 @@ async function activateTab(tabId) {
 }
 
 async function dispatchBrowserOperation(method, params, signal, policy) {
+  if (method === 'browser.operationStatus' || method === 'browser.operationList'
+    || method === 'browser.operationDiagnostics' || method === 'browser.resetTab') {
+    return runRecoveryCommand(method, params, signal)
+  }
+  // Shortcut discovery is a read-only catalog lookup. It needs no tab, so it
+  // must not take the automatic workbook activation path below.
+  if (method === 'page.googleSheets' && params?.action === 'shortcuts') {
+    return await dispatchGoogleSheets(params, signal)
+  }
+  if (method === 'page.workbookShortcuts') return await dispatchWorkbookShortcuts(params, signal)
   if (typeof method === 'string' && (method.startsWith('page.workbook') || method === 'page.googleSheets')) {
     // Every workbook command targets a dedicated Excel Online or Google Sheets
     // tab. Activate it before validation/resolution and before any UI work so
@@ -3532,6 +5302,15 @@ async function dispatchBrowserOperation(method, params, signal, policy) {
       if (!isRecord(payload)) throw new Error('The frame returned no element watch result')
       if (typeof payload.error === 'string') throw new Error(PAGE_ERROR_PREFIX + payload.error)
       return { tabId, frameId, action, ...(watchId === undefined ? {} : { watchId }), ...payload }
+    }
+    case 'page.workbookResize': {
+      return await dispatchWorkbookResize(params, signal)
+    }
+    case 'page.workbookFill': {
+      return await dispatchWorkbookFill(params, signal, policy)
+    }
+    case 'page.workbookShortcut': {
+      return await dispatchWorkbookShortcut(params, signal)
     }
     case 'page.workbookProbe': {
       const tabId = requireTabId(params.tabId)
@@ -4934,6 +6713,71 @@ async function enableTabDialogEvents(tabId, signal) {
   signal?.throwIfAborted()
 }
 
+async function detachDebuggerTargetQuietly(target) {
+  try {
+    if (typeof chrome !== 'undefined' && typeof chrome.debugger?.detach === 'function') {
+      await chrome.debugger.detach(target)
+    }
+  } catch {
+    // The target may already be gone.
+  }
+}
+
+/**
+ * Bound chrome.debugger.attach so a hung attach cannot hold the tab queue.
+ * If the attach resolves after the timeout/abort, detach it so no debugger
+ * attachment leaks.
+ */
+function attachDebuggerTarget(target, signal) {
+  return new Promise((resolve, reject) => {
+    let settled = false
+    let timer
+    let abortListener
+    const cleanup = () => {
+      if (timer !== undefined) { stopReliabilityTimer(timer); timer = undefined }
+      if (abortListener !== undefined && signal !== undefined) signal.removeEventListener('abort', abortListener)
+      abortListener = undefined
+    }
+    const finish = (error, value) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      if (error !== undefined) reject(error)
+      else resolve(value)
+    }
+    const onAbort = () => {
+      const reason = signal?.reason instanceof Error ? signal.reason : operationInterruptedError()
+      finish(reason)
+    }
+    if (signal?.aborted) {
+      onAbort()
+      return
+    }
+    if (signal !== undefined) {
+      abortListener = onAbort
+      signal.addEventListener('abort', abortListener, { once: true })
+    }
+    timer = startReliabilityTimer(() => {
+      finish(debuggerCommandTimeoutError('chrome.debugger.attach', DEBUGGER_ATTACH_TIMEOUT_MS))
+    }, DEBUGGER_ATTACH_TIMEOUT_MS)
+    let attachPromise
+    try {
+      attachPromise = chrome.debugger.attach(target, '1.3')
+    } catch (error) {
+      finish(error)
+      return
+    }
+    Promise.resolve(attachPromise).then(value => {
+      if (settled) {
+        // The attach finished after a timeout/abort: do not leak the attachment.
+        if (activeDebuggerTargets.get(target.tabId) !== target) void detachDebuggerTargetQuietly(target)
+        return
+      }
+      finish(undefined, value)
+    }, error => finish(error))
+  })
+}
+
 async function withDebugger(tabIdValue, operation) {
   const tabId = requireTabId(tabIdValue)
   const signal = activeTabOperations.get(tabId)?.signal
@@ -4946,10 +6790,26 @@ async function withDebugger(tabIdValue, operation) {
   }
   const target = { tabId }
   debuggerTargetsNeedingFreshCoordinates.add(target)
-  const attachStartedAt = performance.now()
+  const hasPerf = typeof performance !== 'undefined' && typeof performance.now === 'function'
+  const attachStartedAt = hasPerf ? performance.now() : Date.now()
   if (traceId !== undefined) logDragTrace(traceId, 'debugger-attach-start')
-  await chrome.debugger.attach(target, '1.3')
-  if (traceId !== undefined) logDragTrace(traceId, 'debugger-attach-finished', { elapsedMs: Math.round(performance.now() - attachStartedAt) })
+  await attachDebuggerTarget(target, signal)
+  if (traceId !== undefined) {
+    logDragTrace(traceId, 'debugger-attach-finished', {
+      elapsedMs: Math.round((hasPerf ? performance.now() : Date.now()) - attachStartedAt),
+    })
+  }
+  try {
+    signal?.throwIfAborted()
+  } catch (error) {
+    await detachDebuggerTargetQuietly(target)
+    throw error
+  }
+  const concurrentlyAttached = activeDebuggerTargets.get(tabId)
+  if (concurrentlyAttached !== undefined) {
+    await detachDebuggerTargetQuietly(target)
+    return operation(concurrentlyAttached)
+  }
   activeDebuggerTargets.set(tabId, target)
   try {
     await debuggerCommand(target, 'Page.enable')
@@ -4959,10 +6819,19 @@ async function withDebugger(tabIdValue, operation) {
       activeDebuggerTargets.delete(tabId)
       browserDialogs.delete(tabId)
     }
-    await chrome.debugger.detach(target).catch(() => {})
+    await detachDebuggerTargetQuietly(target)
     throw error
   }
-  signal?.throwIfAborted()
+  try {
+    signal?.throwIfAborted()
+  } catch (error) {
+    if (activeDebuggerTargets.get(tabId) === target) {
+      activeDebuggerTargets.delete(tabId)
+      browserDialogs.delete(tabId)
+      await detachDebuggerTargetQuietly(target)
+    }
+    throw error
+  }
   return operation(target)
 }
 
@@ -5999,12 +7868,395 @@ async function dispatchGoogleSheetsClipboard(tabId, action, params, expectedShee
   return result
 }
 
+async function dispatchGoogleSheetsShortcut(tabId, params, signal) {
+  const resolution = resolveGoogleSheetsShortcut({
+    shortcut: params.shortcut,
+    keys: params.keys,
+    category: params.category,
+    sequence: params.sequence,
+    allowCompatible: params.allowCompatible === true,
+    allowContext: params.allowContext === true,
+    confirm: params.confirm === true,
+  })
+  let state = await inspectGoogleSheetsState(tabId)
+  if (state.dialogVisible) throwGoogleSheetsDialog(state)
+  const activeSheet = requireGoogleSheetsSheet(state, params.sheetName)
+  const stateError = googleSheetsShortcutStateError(resolution, state)
+  if (stateError !== null) throw new Error(stateError)
+  const before = {
+    sheetName: state.activeSheetName ?? activeSheet,
+    address: state.nameBox ?? null,
+    editing: state.editing === true,
+    dialogVisible: state.dialogVisible === true,
+    nameBoxFocused: state.nameBoxFocused === true,
+    activeElementId: state.activeElementId ?? null,
+  }
+  const chords = resolution.normalizedChords
+  await withDebugger(tabId, async target => {
+    for (let index = 0; index < chords.length; index += 1) {
+      signal?.throwIfAborted()
+      const parsed = parseKeyChord(chords[index])
+      if (parsed === undefined) throw new Error('Unsupported Google Sheets shortcut chord: ' + chords[index])
+      // Shortcut chords are commands, not typed text. Omitting text keeps
+      // Shift+Space (row selection), single-letter shortcuts, and function keys
+      // from inserting characters while Chrome still receives the real key.
+      await pressKey(target, { ...parsed, text: undefined }, { rawKeyDown: true })
+      if (index < chords.length - 1) {
+        await delay(GOOGLE_SHEETS_SHORTCUT_CHORD_DELAY_MS, signal ?? new AbortController().signal)
+      }
+    }
+  })
+  await delay(GOOGLE_SHEETS_SHORTCUT_SETTLE_MS, signal ?? new AbortController().signal)
+  let after = null
+  try {
+    after = await inspectGoogleSheetsState(tabId)
+  } catch {}
+  const warnings = resolution.warnings.concat(googleSheetsShortcutAfterWarnings(resolution, after))
+  return {
+    tabId,
+    frameId: 0,
+    provider: 'google-sheets',
+    sheetName: activeSheet,
+    shortcut: {
+      ...resolution.action,
+      keys: resolution.keys,
+      sequenceIndex: resolution.sequenceIndex,
+      compatible: resolution.compatible,
+      preferred: resolution.preferred,
+      matchedBy: resolution.matchedBy,
+    },
+    pressed: true,
+    chords: chords.slice(),
+    warnings,
+    before,
+    after: after === null ? null : {
+      sheetName: after.activeSheetName ?? null,
+      address: after.nameBox ?? null,
+      editing: after.editing === true,
+      dialogVisible: after.dialogVisible === true,
+      nameBoxFocused: after.nameBoxFocused === true,
+      formulaFocused: after.formulaFocused === true,
+      activeElementId: after.activeElementId ?? null,
+    },
+    verification: 'state-read',
+  }
+}
+
+async function dispatchWorkbookShortcuts(params, signal) {
+  signal?.throwIfAborted()
+  if (!isRecord(params)) throw new Error('Excel shortcut parameters are required')
+  if (params.tabId !== undefined || params.frameId !== undefined) {
+    throw new Error('tabId and frameId do not apply to the shortcuts action')
+  }
+  if (params.query !== undefined && (typeof params.query !== 'string' || params.query.trim() === ''
+    || params.query.length > 100 || /[\u0000-\u001f\u007f]/u.test(params.query))) {
+    throw new Error('query must be 1 to 100 characters of single-line text')
+  }
+  if (params.category !== undefined && (typeof params.category !== 'string' || params.category.trim() === ''
+    || params.category.length > 60 || /[\u0000-\u001f\u007f]/u.test(params.category))) {
+    throw new Error('category must be 1 to 60 characters of single-line text')
+  }
+  if (params.limit !== undefined && (!Number.isSafeInteger(params.limit) || params.limit < 1 || params.limit > 50)) {
+    throw new Error('limit must be an integer between 1 and 50')
+  }
+  return listExcelShortcuts({ query: params.query, category: params.category, limit: params.limit })
+}
+
+function excelModifierDescriptor(name) {
+  if (name === 'Alt') return { key: 'Alt', code: 'AltLeft', virtualKey: 18, bit: 1 }
+  if (name === 'Ctrl') return { key: 'Control', code: 'ControlLeft', virtualKey: 17, bit: 2 }
+  if (name === 'Meta') return { key: 'Meta', code: 'MetaLeft', virtualKey: 91, bit: 4 }
+  if (name === 'Shift') return { key: 'Shift', code: 'ShiftLeft', virtualKey: 16, bit: 8 }
+  throw new Error('Unsupported Excel shortcut modifier: ' + String(name))
+}
+
+function planExcelShortcutStep(descriptor) {
+  if (!isRecord(descriptor) || typeof descriptor.kind !== 'string') {
+    throw new Error('The Excel shortcut step plan is invalid')
+  }
+  if (descriptor.kind === 'modifier') {
+    // A bare keytip modifier (Alt, Ctrl, Shift, Meta) must be pressed as a real
+    // modifier: its own keydown event carries the modifier bit (for example
+    // altKey: true). Excel does not enter Key Tips mode for altKey: false.
+    return { kind: 'modifier', modifier: excelModifierDescriptor(descriptor.name) }
+  }
+  if (descriptor.kind === 'modifier-chord') {
+    if (!Array.isArray(descriptor.modifiers) || descriptor.modifiers.length === 0) {
+      throw new Error('The Excel shortcut modifier step is invalid')
+    }
+    return { kind: 'modifier-chord', modifiers: descriptor.modifiers.map(excelModifierDescriptor) }
+  }
+  if (descriptor.kind === 'chord') {
+    const parsed = parseKeyChord(descriptor.canonical)
+    if (parsed === undefined) {
+      throw new Error('Unsupported Excel shortcut step: ' + String(descriptor.canonical ?? 'unknown'))
+    }
+    // Keep parsed.text on the plan step: keytip letters need it for their char
+    // event; rawKeyDown chords ignore text because dispatchKey only adds text
+    // for keyDown events.
+    return { kind: 'chord', key: parsed }
+  }
+  throw new Error('Unsupported Excel shortcut step kind: ' + descriptor.kind)
+}
+
+/** Hold a pure modifier chord (for example Alt+Windows) and release it in reverse. */
+async function pressModifierChord(target, modifiers) {
+  const pressed = []
+  let held = 0
+  try {
+    for (const modifier of modifiers) {
+      held |= modifier.bit
+      await dispatchKey(target, 'rawKeyDown', {
+        key: modifier.key, code: modifier.code, vk: modifier.virtualKey,
+      }, held)
+      pressed.push(modifier)
+    }
+  } finally {
+    while (pressed.length > 0) {
+      const modifier = pressed.pop()
+      held &= ~modifier.bit
+      await dispatchKey(target, 'keyUp', {
+        key: modifier.key, code: modifier.code, vk: modifier.virtualKey,
+      }, held).catch(() => {})
+    }
+  }
+}
+
+/**
+ * Send one keytip letter (after a bare modifier or modifier chord) with a real
+ * char event. Excel consumes keytip letters on keypress/char, not on keydown
+ * alone; a rawKeyDown-only letter is ignored and leaves Key Tips active.
+ */
+async function pressKeytipStep(target, key, signal) {
+  // Printable key descriptors (CHAR_KEYS) carry no text field; derive the char
+  // from the key itself for keytip letters such as w or h. Named keys and
+  // modifier chords stay raw.
+  const singleCharacterKey = Array.from(String(key.key)).length === 1
+  const text = typeof key.text === 'string' && key.text !== ''
+    ? key.text
+    : (singleCharacterKey ? key.key : '')
+  if (Array.from(text).length !== 1 || (key.modifiers & ~8) !== 0) {
+    await pressKey(target, { ...key, text: undefined }, { rawKeyDown: true })
+    return
+  }
+  await dispatchKey(target, 'rawKeyDown', { key: key.key, code: key.code, vk: key.virtualKey }, key.modifiers)
+  try {
+    signal?.throwIfAborted()
+    await debuggerCommand(target, 'Input.dispatchKeyEvent', {
+      type: 'char', key: key.key, code: key.code, modifiers: key.modifiers,
+      text, unmodifiedText: text,
+    })
+  } finally {
+    await dispatchKey(target, 'keyUp', { key: key.key, code: key.code, vk: key.virtualKey }, key.modifiers).catch(() => {})
+  }
+}
+
+function summarizeExcelShortcutState(state) {
+  if (!isRecord(state)) return null
+  return {
+    sheetName: typeof state.activeSheetName === 'string' ? state.activeSheetName : null,
+    address: typeof state.address === 'string' ? state.address : null,
+    editing: state.editing === true,
+    dialogVisible: state.dialogVisible === true,
+    ...(typeof state.dialogTitle === 'string' && state.dialogTitle !== '' ? { dialogTitle: state.dialogTitle } : {}),
+    nameBoxFocused: state.focused === true,
+    activeElementId: typeof state.activeElementId === 'string' ? state.activeElementId : null,
+    documentFocused: state.documentFocused === true,
+  }
+}
+
+async function dispatchWorkbookShortcut(params, signal) {
+  if (!isRecord(params)) throw new Error('Excel shortcut parameters are required')
+  const tabId = requireTabId(params.tabId)
+  const requestedFrameId = params.frameId === undefined ? undefined : requireFrameId(params.frameId)
+  if (params.sheetName !== undefined
+    && (typeof params.sheetName !== 'string' || params.sheetName.length < 1 || params.sheetName.length > 31)) {
+    throw new Error('sheetName must be a non-empty Excel sheet name of at most 31 characters')
+  }
+  for (const key of ['allowCommon', 'allowContext', 'confirm']) {
+    if (params[key] !== undefined && typeof params[key] !== 'boolean') throw new Error(key + ' must be a boolean')
+  }
+  const resolution = resolveExcelShortcut({
+    shortcut: params.shortcut,
+    keys: params.keys,
+    category: params.category,
+    sequence: params.sequence,
+    allowCommon: params.allowCommon,
+    allowContext: params.allowContext === true,
+    confirm: params.confirm === true,
+  })
+  const workbook = await resolveWorkbookFrame(tabId, requestedFrameId)
+  if (workbook.state.provider !== 'excel-online') {
+    throw new Error('This tool works on Excel Online. For Google Sheets use dsh_browser_google_sheets actions shortcuts and shortcut.')
+  }
+  const frameId = workbook.frameId
+  let state = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['inspect'], 'MAIN')
+  if (!isRecord(state) || state.recognized !== true) throw new Error('The Excel workbook frame is no longer available')
+  const activeSheetName = state.activeSheetName
+  if (typeof activeSheetName !== 'string' || activeSheetName === '') {
+    throw new Error('The active Excel sheet name is unavailable')
+  }
+  if (params.sheetName !== undefined && params.sheetName.toLowerCase() !== activeSheetName.toLowerCase()) {
+    throw new Error('The requested sheet does not match the active Excel sheet; sheet switching is not supported')
+  }
+  const stateError = excelShortcutStateError(resolution, state)
+  if (stateError !== null) throw new Error(stateError)
+  const before = summarizeExcelShortcutState(state)
+  let focusRestored = false
+  let focusCleared = false
+  if (resolution.context !== 'formula' && resolution.context !== 'dialog') {
+    if (state.focused === true || state.activeElementId !== EXCEL_GRID_KEYBOARD_ID) {
+      // If focus was on the ribbon, menu, or another non-grid control, Excel can
+      // retain Key Tips or menu mode. Escape must reach that active ribbon mode
+      // BEFORE the grid steals DOM focus; once focus is on the grid, Escape no
+      // longer clears the Key Tips handler and the next Alt+letter can type a
+      // literal character into the cell. Send Escape first, then focus the grid.
+      const hadNonGridFocus = state.focused !== true && state.activeElementId !== null
+        && state.activeElementId !== EXCEL_GRID_KEYBOARD_ID
+      // Key Tips need a two-phase Escape: one while the ribbon still owns focus,
+      // and one after the grid sink takes focus. A single Escape in either order
+      // can leave Excel's keytip mode active, so the next Alt+letter only toggles
+      // mode off and types the letter into the cell. Short pauses let each phase
+      // settle before the next key event.
+      if (hadNonGridFocus) {
+        await withDebugger(tabId, async target => {
+          signal?.throwIfAborted()
+          await pressKey(target, KEYS.Escape)
+        })
+        focusCleared = true
+        await delay(300, signal ?? new AbortController().signal)
+      }
+      let focused = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['focus-grid'], 'MAIN')
+      if (!isRecord(focused) || typeof focused.error === 'string') {
+        throw new Error(PAGE_ERROR_PREFIX + String(focused?.error ?? 'The Excel grid keyboard focus could not be restored'))
+      }
+      if (!sameExcelSheetName(focused.activeSheetName, activeSheetName)) {
+        throw new Error('The active sheet changed before the shortcut could be sent')
+      }
+      if (focused.editing === true) {
+        throw new Error('Excel is editing a cell. Commit or cancel the edit before sending this shortcut.')
+      }
+      if (focused.dialogVisible === true) {
+        throw new Error('Excel shows a dialog; handle or dismiss it before sending a shortcut.')
+      }
+      if (focused.activeElementId !== EXCEL_GRID_KEYBOARD_ID) {
+        throw new Error('The Excel grid did not take keyboard focus')
+      }
+      if (hadNonGridFocus) {
+        await withDebugger(tabId, async target => {
+          signal?.throwIfAborted()
+          await pressKey(target, KEYS.Escape)
+        })
+        await delay(300, signal ?? new AbortController().signal)
+        focused = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['inspect'], 'MAIN')
+        if (!isRecord(focused) || focused.recognized !== true) {
+          throw new Error('The Excel workbook frame is no longer available after clearing the ribbon mode')
+        }
+        if (!sameExcelSheetName(focused.activeSheetName, activeSheetName)) {
+          throw new Error('The active sheet changed before the shortcut could be sent')
+        }
+        if (focused.editing === true) {
+          throw new Error('Excel is editing a cell. Commit or cancel the edit before sending this shortcut.')
+        }
+        if (focused.dialogVisible === true) {
+          throw new Error('Excel shows a dialog; handle or dismiss it before sending a shortcut.')
+        }
+        if (focused.activeElementId !== EXCEL_GRID_KEYBOARD_ID) {
+          throw new Error('The Excel grid did not take keyboard focus after clearing the ribbon mode')
+        }
+      }
+      focusRestored = true
+      state = focused
+    }
+  }
+  if (state.documentFocused === false) {
+    throw new Error('The Excel tab does not have document focus; activate the tab and try again.')
+  }
+  // Validate every step before sending any key so a bad later step cannot leave
+  // a partial keytip or chord sequence behind. Once a bare modifier or modifier
+  // chord opens Key Tips, following letter steps are keytip letters and need a
+  // char event; held chords elsewhere stay raw key commands.
+  let keytipMode = false
+  const plan = resolution.steps.map((step, index) => {
+    const planned = planExcelShortcutStep(resolution.stepDescriptors[index])
+    if (planned.kind === 'modifier' || planned.kind === 'modifier-chord') {
+      keytipMode = true
+      return planned
+    }
+    return { ...planned, keytip: keytipMode }
+  })
+  await withDebugger(tabId, async target => {
+    signal?.throwIfAborted()
+    await delay(40, signal ?? new AbortController().signal)
+    for (let index = 0; index < plan.length; index += 1) {
+      signal?.throwIfAborted()
+      const step = plan[index]
+      if (step.kind === 'modifier') await pressModifierChord(target, [step.modifier])
+      else if (step.kind === 'modifier-chord') await pressModifierChord(target, step.modifiers)
+      else if (step.keytip === true) await pressKeytipStep(target, step.key, signal)
+      else await pressKey(target, step.key, { rawKeyDown: true })
+      if (index < plan.length - 1) {
+        await delay(EXCEL_SHORTCUT_STEP_DELAY_MS, signal ?? new AbortController().signal)
+      }
+    }
+  })
+  await delay(EXCEL_SHORTCUT_SETTLE_MS, signal ?? new AbortController().signal)
+  let after = null
+  try {
+    after = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['inspect'], 'MAIN')
+  } catch {}
+  const warnings = resolution.warnings.concat(excelShortcutAfterWarnings(resolution, after))
+  return {
+    tabId,
+    frameId,
+    provider: 'excel-online',
+    sheetName: activeSheetName,
+    shortcut: {
+      ...resolution.action,
+      keys: resolution.keys,
+      sequenceIndex: resolution.sequenceIndex,
+      status: resolution.status,
+      common: resolution.common,
+      preferred: resolution.preferred,
+      windowsKey: resolution.windowsKey,
+      matchedBy: resolution.matchedBy,
+    },
+    pressed: true,
+    steps: resolution.steps.slice(),
+    focusRestored,
+    focusCleared,
+    warnings,
+    before,
+    after: summarizeExcelShortcutState(after),
+    selectionVerification: 'name-box-active-cell-only',
+    verification: 'state-read',
+  }
+}
+
 async function dispatchGoogleSheets(params, signal) {
   if (!isRecord(params)) throw new Error('Google Sheets parameters are required')
   const action = params.action
-  const actions = ['status', 'navigate', 'edit', 'copy', 'cut', 'paste', 'cancel', 'values', 'search_area', 'probe', 'file']
+  const actions = ['status', 'navigate', 'edit', 'copy', 'cut', 'paste', 'cancel', 'values', 'search_area', 'probe', 'file', 'shortcuts', 'shortcut']
   if (typeof action !== 'string' || !actions.includes(action)) {
     throw new Error('action must be one of ' + actions.join(', '))
+  }
+  if (action === 'shortcuts') {
+    if (params.query !== undefined && (typeof params.query !== 'string' || params.query.trim() === ''
+      || params.query.length > 100 || /[\u0000-\u001f\u007f]/u.test(params.query))) {
+      throw new Error('query must be 1 to 100 characters of single-line text')
+    }
+    if (params.category !== undefined && (typeof params.category !== 'string' || params.category.trim() === ''
+      || params.category.length > 60 || /[\u0000-\u001f\u007f]/u.test(params.category))) {
+      throw new Error('category must be 1 to 60 characters of single-line text')
+    }
+    if (params.limit !== undefined && (!Number.isSafeInteger(params.limit) || params.limit < 1 || params.limit > 50)) {
+      throw new Error('limit must be an integer between 1 and 50')
+    }
+    if (params.tabId !== undefined) requireTabId(params.tabId)
+    return {
+      provider: 'google-sheets',
+      ...listGoogleSheetsShortcuts({ query: params.query, category: params.category, limit: params.limit }),
+    }
   }
   const tabId = requireTabId(params.tabId)
   if (params.sheetName !== undefined
@@ -6012,6 +8264,8 @@ async function dispatchGoogleSheets(params, signal) {
     throw new Error('sheetName must be a non-empty Google Sheets sheet name of at most 100 characters')
   }
   await requireGoogleSheetsMainFrame(tabId)
+
+  if (action === 'shortcut') return await dispatchGoogleSheetsShortcut(tabId, params, signal)
 
   if (action === 'status') {
     const state = await inspectGoogleSheetsState(tabId)
@@ -6028,7 +8282,7 @@ async function dispatchGoogleSheets(params, signal) {
       },
       capabilities: {
         status: true, navigate: true, edit: true, copy: true, cut: true, paste: true, cancel: true,
-        values: true, searchArea: true, probe: true, file: true,
+        values: true, searchArea: true, probe: true, file: true, shortcuts: true, shortcut: true,
       },
     }
   }
@@ -6099,6 +8353,1349 @@ async function dispatchGoogleSheets(params, signal) {
     return await dispatchGoogleSheetsRead(action, tabId, params, expectedSheet, signal)
   }
   throw new Error('Unsupported Google Sheets action')
+}
+
+function workbookResizeProviderLabel(provider) {
+  return provider === 'google-sheets' ? 'Google Sheets' : 'Excel Online'
+}
+
+function workbookResizeMissingBoundaryError(provider, axis, index) {
+  return new Error('Could not find the ' + axis + ' ' + String(index) + ' boundary in the visible '
+    + workbookResizeProviderLabel(provider) + ' header area. Only boundaries visible from the top-left with no scroll, frozen panes, hidden headers, or right-to-left layout are supported.')
+}
+
+async function sendWorkbookResizeMouseMove(target, point, pressed) {
+  await debuggerCommand(target, 'Input.dispatchMouseEvent', {
+    type: 'mouseMoved', x: point.x, y: point.y,
+    button: pressed === true ? 'left' : 'none', buttons: pressed === true ? 1 : 0, modifiers: 0,
+  })
+}
+
+async function sendWorkbookResizeMousePress(target, point, clickCount) {
+  await debuggerCommand(target, 'Input.dispatchMouseEvent', {
+    type: 'mousePressed', x: point.x, y: point.y, button: 'left', buttons: 1,
+    clickCount: clickCount ?? 1, modifiers: 0,
+  })
+}
+
+async function sendWorkbookResizeMouseRelease(target, point, clickCount) {
+  await debuggerCommand(target, 'Input.dispatchMouseEvent', {
+    type: 'mouseReleased', x: point.x, y: point.y, button: 'left', buttons: 0,
+    clickCount: clickCount ?? 1, modifiers: 0,
+  })
+}
+
+async function dragWorkbookResizeBoundary(target, start, end, deltaPx, signal) {
+  const steps = workbookResizeDragSteps(deltaPx)
+  const wait = ms => delay(ms, signal ?? new AbortController().signal)
+  let pressed = false
+  let current = start
+  try {
+    await sendWorkbookResizeMouseMove(target, start, false)
+    await wait(WORKBOOK_RESIZE_PRESS_DELAY_MS)
+    await sendWorkbookResizeMousePress(target, start, 1)
+    pressed = true
+    await wait(WORKBOOK_RESIZE_PRESS_DELAY_MS)
+    for (let step = 1; step <= steps; step++) {
+      signal?.throwIfAborted()
+      const progress = step / steps
+      current = {
+        x: start.x + (end.x - start.x) * progress,
+        y: start.y + (end.y - start.y) * progress,
+      }
+      await sendWorkbookResizeMouseMove(target, current, true)
+      await wait(WORKBOOK_RESIZE_STEP_DELAY_MS)
+    }
+    await sendWorkbookResizeMouseRelease(target, end, 1)
+    pressed = false
+  } finally {
+    if (pressed) await sendWorkbookResizeMouseRelease(target, current, 1).catch(() => {})
+  }
+}
+
+async function doubleClickWorkbookResizeBoundary(target, point, signal) {
+  const wait = ms => delay(ms, signal ?? new AbortController().signal)
+  let pressed = false
+  try {
+    await sendWorkbookResizeMouseMove(target, point, false)
+    await wait(WORKBOOK_RESIZE_PRESS_DELAY_MS)
+    await sendWorkbookResizeMousePress(target, point, 1)
+    pressed = true
+    await wait(24)
+    await sendWorkbookResizeMouseRelease(target, point, 1)
+    pressed = false
+    await wait(80)
+    await sendWorkbookResizeMousePress(target, point, 2)
+    pressed = true
+    await wait(24)
+    await sendWorkbookResizeMouseRelease(target, point, 2)
+    pressed = false
+  } finally {
+    if (pressed) await sendWorkbookResizeMouseRelease(target, point, 1).catch(() => {})
+  }
+}
+
+async function readWorkbookResizeActivity(tabId, frameId, provider) {
+  const payload = provider === 'google-sheets'
+    ? await runInFrame(tabId, 0, frameGoogleSheetsResizePayload, ['activity'], 'MAIN')
+    : await runInFrame(tabId, frameId, frameWorkbookResizePayload, ['activity'], 'MAIN')
+  return isRecord(payload) && payload.active === true
+}
+
+async function waitForWorkbookResizeIdle(tabId, frameId, provider, signal) {
+  const deadline = Date.now() + WORKBOOK_RESIZE_ACTIVITY_TIMEOUT_MS
+  while (Date.now() < deadline) {
+    signal?.throwIfAborted()
+    if (!(await readWorkbookResizeActivity(tabId, frameId, provider))) return true
+    await delay(WORKBOOK_RESIZE_ACTIVITY_POLL_MS, signal ?? new AbortController().signal)
+  }
+  return false
+}
+
+async function readGoogleSheetsResizeLayout(tabId) {
+  const layout = await runInFrame(tabId, 0, frameGoogleSheetsResizePayload, ['context'], 'MAIN')
+  if (!isRecord(layout) || layout.recognized !== true) {
+    throw new Error('The Google Sheets header area is unavailable for resizing')
+  }
+  if (layout.direction === 'rtl') {
+    throw new Error('Google Sheets column and row resizing is not supported in right-to-left layouts')
+  }
+  return layout
+}
+
+async function readExcelResizeLayout(tabId, frameId) {
+  const layout = await runInFrame(tabId, frameId, frameWorkbookResizePayload, ['context'], 'MAIN')
+  if (!isRecord(layout) || layout.recognized !== true) {
+    throw new Error('The Excel Online header area is unavailable for resizing')
+  }
+  if (layout.direction === 'rtl') {
+    throw new Error('Excel Online column and row resizing is not supported in right-to-left layouts')
+  }
+  return layout
+}
+
+async function findGoogleSheetsResizeBoundary(tabId, target, axis, index, signal) {
+  const layout = await readGoogleSheetsResizeLayout(tabId)
+  const plan = workbookResizeScanPlan('google-sheets', axis, layout)
+  if (plan === null) throw new Error('Could not locate the Google Sheets column and row header bands')
+  const orientation = axis === 'column' ? 'vertical' : 'horizontal'
+  let groupCount = 0
+  let inGroup = false
+  for (let position = plan.from; position <= plan.to; position += plan.step) {
+    signal?.throwIfAborted()
+    const point = workbookResizeScanPoint(plan, position)
+    await sendWorkbookResizeMouseMove(target, point, false)
+    await delay(WORKBOOK_RESIZE_HOVER_DELAY_MS, signal ?? new AbortController().signal)
+    const overlay = await runInFrame(tabId, 0, frameGoogleSheetsResizePayload, ['overlay', orientation], 'MAIN')
+    const match = googleResizeOverlayMatch(overlay, axis, point)
+    if (match !== null) {
+      if (!inGroup) {
+        groupCount += 1
+        inGroup = true
+        if (groupCount === index) return { positionPx: match.positionPx, startPoint: match.startPoint, layout }
+      }
+    } else {
+      inGroup = false
+    }
+  }
+  return null
+}
+
+async function findWorkbookFrameOffset(tabId, frameId) {
+  if (frameId === 0) return { x: 0, y: 0 }
+  let offset = { x: 0, y: 0 }
+  try {
+    const frames = await chrome.webNavigation.getAllFrames({ tabId })
+    if (!Array.isArray(frames)) return offset
+    const byId = new Map(frames.map(frame => [frame.frameId, frame]))
+    const visited = new Set()
+    let current = byId.get(frameId)
+    while (current !== undefined && current.frameId !== 0 && !visited.has(current.frameId)) {
+      visited.add(current.frameId)
+      const parentId = current.parentFrameId
+      if (!Number.isSafeInteger(parentId)) break
+      const iframeRect = await runInFrame(tabId, parentId, function () {
+        const visible = Array.from(document.querySelectorAll('iframe')).map(element => {
+          const bounds = element.getBoundingClientRect()
+          const style = getComputedStyle(element)
+          return {
+            x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height,
+            visible: bounds.width > 100 && bounds.height > 100
+              && style.display !== 'none' && style.visibility !== 'hidden',
+          }
+        }).filter(item => item.visible)
+        visible.sort((left, right) => (right.width * right.height) - (left.width * left.height))
+        return visible[0] ?? null
+      }, [], 'ISOLATED')
+      if (!isRecord(iframeRect) || !Number.isFinite(iframeRect.x) || !Number.isFinite(iframeRect.y)) break
+      offset = { x: offset.x + iframeRect.x, y: offset.y + iframeRect.y }
+      current = byId.get(parentId)
+    }
+  } catch {
+    return offset
+  }
+  return offset
+}
+
+async function probeExcelResizeCursor(tabId, frameId, target, offset, localPoint, signal) {
+  await sendWorkbookResizeMouseMove(target, { x: localPoint.x + offset.x, y: localPoint.y + offset.y }, false)
+  await delay(WORKBOOK_RESIZE_HOVER_DELAY_MS, signal ?? new AbortController().signal)
+  const probe = await runInFrame(tabId, frameId, frameWorkbookResizePayload,
+    ['cursor', { x: localPoint.x, y: localPoint.y }], 'MAIN')
+  if (!isRecord(probe) || probe.recognized !== true) return null
+  return typeof probe.cursor === 'string' ? probe.cursor : null
+}
+
+async function refineExcelResizeCursorZone(tabId, frameId, target, offset, plan, hitPoint, expectedCursor, signal) {
+  const hitPosition = plan.stepAxis === 'x' ? hitPoint.x : hitPoint.y
+  let minimum = hitPosition
+  let maximum = hitPosition
+  for (let delta = 1; delta <= 16; delta++) {
+    const position = hitPosition - delta
+    if (position < 0) break
+    const point = workbookResizeScanPoint(plan, position)
+    const cursor = await probeExcelResizeCursor(tabId, frameId, target, offset, point, signal)
+    if (cursor !== expectedCursor) break
+    minimum = position
+  }
+  for (let delta = 1; delta <= 16; delta++) {
+    const point = workbookResizeScanPoint(plan, hitPosition + delta)
+    const cursor = await probeExcelResizeCursor(tabId, frameId, target, offset, point, signal)
+    if (cursor !== expectedCursor) break
+    maximum = hitPosition + delta
+  }
+  const center = (minimum + maximum) / 2
+  return { positionPx: center, startPoint: workbookResizeScanPoint(plan, center) }
+}
+
+async function findExcelResizeBoundary(tabId, frameId, target, axis, index, offset, signal) {
+  const layout = await readExcelResizeLayout(tabId, frameId)
+  const plan = workbookResizeScanPlan('excel-online', axis, layout)
+  if (plan === null) throw new Error('Could not locate the Excel Online column and row header bands')
+  const expectedCursor = excelResizeCursorName(axis)
+  let groupCount = 0
+  let inGroup = false
+  for (let position = plan.from; position <= plan.to; position += plan.step) {
+    signal?.throwIfAborted()
+    const point = workbookResizeScanPoint(plan, position)
+    const cursor = await probeExcelResizeCursor(tabId, frameId, target, offset, point, signal)
+    if (cursor === expectedCursor) {
+      if (!inGroup) {
+        groupCount += 1
+        inGroup = true
+        if (groupCount === index) {
+          const zone = await refineExcelResizeCursorZone(tabId, frameId, target, offset, plan, point, expectedCursor, signal)
+          return { positionPx: zone.positionPx, startPoint: zone.startPoint, layout }
+        }
+      }
+    } else {
+      inGroup = false
+    }
+  }
+  return null
+}
+
+async function settleAndVerifyWorkbookResize(options) {
+  const {
+    tabId, frameId, provider, action, axis, index, deltaPx, expectedSheetName, selectionAddress,
+    selectionCount = 1, selectedRange = null, before, readAfter, validateAfter, signal,
+  } = options
+  const idle = await waitForWorkbookResizeIdle(tabId, frameId, provider, signal)
+  if (!idle) {
+    throw new Error('The spreadsheet did not finish the resize gesture; the resize overlay is still active. Check the sheet before retrying.')
+  }
+  await delay(WORKBOOK_RESIZE_RELEASE_SETTLE_MS, signal ?? new AbortController().signal)
+  await validateAfter()
+  let after = await readAfter()
+  let verification = verifyResizeBoundary({
+    action, beforePx: before.positionPx, afterPx: after?.positionPx ?? null, deltaPx, selectionCount,
+  })
+  if (after === null || verification.verified !== true) {
+    await delay(WORKBOOK_RESIZE_VERIFY_RETRY_DELAY_MS, signal ?? new AbortController().signal)
+    await validateAfter()
+    after = await readAfter()
+    verification = verifyResizeBoundary({
+      action, beforePx: before.positionPx, afterPx: after?.positionPx ?? null, deltaPx, selectionCount,
+    })
+  }
+  return {
+    tabId, frameId, provider, sheetName: expectedSheetName, action, axis, index,
+    ...(action === 'resize' ? { deltaPx } : {}),
+    selection: selectionAddress,
+    ...(selectionCount > 1 ? { selectionCount, selectedRange } : {}),
+    beforePx: verification.beforePx,
+    afterPx: verification.afterPx,
+    movedPx: verification.movedPx,
+    ...(action === 'resize'
+      ? { expectedAfterPx: verification.expectedAfterPx ?? null, deltaMatched: verification.deltaMatched === true }
+      : {}),
+    verified: verification.verified,
+    verification: verification.verification,
+  }
+}
+
+async function performGoogleSheetsResize(options) {
+  const { tabId, target, action, params, expectedSheetName, selectionAddress, selectionCount, selectedRange, signal } = options
+  const before = await findGoogleSheetsResizeBoundary(tabId, target, params.axis, params.index, signal)
+  if (before === null) throw workbookResizeMissingBoundaryError('google-sheets', params.axis, params.index)
+  const startPoint = before.startPoint
+  if (!workbookResizePointInViewport(startPoint, before.layout.viewport)) {
+    throw new Error('The Google Sheets resize boundary is outside the visible viewport')
+  }
+  await sendWorkbookResizeMouseMove(target, startPoint, false)
+  await delay(WORKBOOK_RESIZE_HOVER_DELAY_MS, signal ?? new AbortController().signal)
+  const orientation = params.axis === 'column' ? 'vertical' : 'horizontal'
+  const overlay = await runInFrame(tabId, 0, frameGoogleSheetsResizePayload, ['overlay', orientation], 'MAIN')
+  if (googleResizeOverlayMatch(overlay, params.axis, startPoint) === null) {
+    throw new Error('The Google Sheets resize handle disappeared before the gesture started; retry the resize')
+  }
+  if (action === 'resize') {
+    const endPoint = workbookResizeEndPoint(startPoint, params.axis, params.deltaPx)
+    if (!workbookResizePointInViewport(endPoint, before.layout.viewport)) {
+      throw new Error('The requested deltaPx would move past the visible spreadsheet viewport; use a smaller delta or scroll the target into view')
+    }
+    await dragWorkbookResizeBoundary(target, startPoint, endPoint, params.deltaPx, signal)
+  } else {
+    await doubleClickWorkbookResizeBoundary(target, startPoint, signal)
+  }
+  return await settleAndVerifyWorkbookResize({
+    tabId, frameId: 0, provider: 'google-sheets', action, axis: params.axis, index: params.index,
+    deltaPx: params.deltaPx, expectedSheetName, selectionAddress, selectionCount, selectedRange, before,
+    readAfter: async () => {
+      try {
+        return await findGoogleSheetsResizeBoundary(tabId, target, params.axis, params.index, signal)
+      } catch {
+        return null
+      }
+    },
+    validateAfter: async () => {
+      const state = await inspectGoogleSheetsState(tabId)
+      if (state.dialogVisible === true) throwGoogleSheetsDialog(state)
+      if (typeof state.activeSheetName === 'string'
+        && !sameGoogleSheetsSheetName(state.activeSheetName, expectedSheetName)) {
+        throw new Error('The active Google Sheets sheet changed during the resize')
+      }
+    },
+    signal,
+  })
+}
+
+async function performExcelWorkbookResize(options) {
+  const { tabId, frameId, target, action, params, expectedSheetName, selectionAddress, selectionCount, selectedRange, signal } = options
+  const offset = await findWorkbookFrameOffset(tabId, frameId)
+  const topViewport = await viewportSize(target)
+  const before = await findExcelResizeBoundary(tabId, frameId, target, params.axis, params.index, offset, signal)
+  if (before === null) throw workbookResizeMissingBoundaryError('excel-online', params.axis, params.index)
+  const localStart = before.startPoint
+  const topStart = { x: localStart.x + offset.x, y: localStart.y + offset.y }
+  if (!workbookResizePointInViewport(localStart, before.layout.viewport)
+    || !workbookResizePointInViewport(topStart, topViewport)) {
+    throw new Error('The Excel Online resize boundary is outside the visible viewport')
+  }
+  const expectedCursor = excelResizeCursorName(params.axis)
+  const cursor = await probeExcelResizeCursor(tabId, frameId, target, offset, localStart, signal)
+  if (cursor !== expectedCursor) {
+    throw new Error('The Excel Online resize boundary no longer shows a resize cursor before the gesture; retry the resize')
+  }
+  if (action === 'resize') {
+    const localEnd = workbookResizeEndPoint(localStart, params.axis, params.deltaPx)
+    const topEnd = { x: localEnd.x + offset.x, y: localEnd.y + offset.y }
+    if (!workbookResizePointInViewport(localEnd, before.layout.viewport)
+      || !workbookResizePointInViewport(topEnd, topViewport)) {
+      throw new Error('The requested deltaPx would move past the visible spreadsheet viewport; use a smaller delta or scroll the target into view')
+    }
+    await dragWorkbookResizeBoundary(target, topStart, topEnd, params.deltaPx, signal)
+  } else {
+    await doubleClickWorkbookResizeBoundary(target, topStart, signal)
+  }
+  return await settleAndVerifyWorkbookResize({
+    tabId, frameId, provider: 'excel-online', action, axis: params.axis, index: params.index,
+    deltaPx: params.deltaPx, expectedSheetName, selectionAddress, selectionCount, selectedRange, before,
+    readAfter: async () => {
+      try {
+        return await findExcelResizeBoundary(tabId, frameId, target, params.axis, params.index, offset, signal)
+      } catch {
+        return null
+      }
+    },
+    validateAfter: async () => {
+      const dialogs = await inspectWorkbookClipboardDialogs(tabId, frameId)
+      if (dialogs.length > 0) throw workbookClipboardDialogError(dialogs)
+    },
+    signal,
+  })
+}
+
+async function dispatchWorkbookResize(params, signal) {
+  const problem = workbookResizeParamProblem(params)
+  if (problem !== null) throw new Error(problem)
+  const tabId = requireTabId(params.tabId)
+  const provider = params.provider
+  const action = params.action === undefined ? 'resize' : params.action
+  const requestedFrameId = params.frameId === undefined ? undefined : requireFrameId(params.frameId)
+  const workbook = await resolveWorkbookFrame(tabId, requestedFrameId)
+  if (workbook.state.provider !== provider) {
+    throw new Error('provider "' + provider + '" does not match the active workbook provider ("'
+      + String(workbook.state.provider) + '")')
+  }
+  const frameId = workbook.frameId
+  let expectedSheetName
+  let selectionAddress = null
+  if (provider === 'google-sheets') {
+    const ensured = await ensureWorkbookFillSheet(
+      tabId, 0, provider, { x: 0, y: 0 }, params.sheetName, signal, 'resizing')
+    const state = ensured.state
+    expectedSheetName = ensured.sheetName
+    selectionAddress = typeof state.nameBox === 'string' ? state.nameBox : null
+  } else {
+    const offset = await findWorkbookFrameOffset(tabId, frameId)
+    const ensured = await ensureWorkbookFillSheet(
+      tabId, frameId, provider, offset, params.sheetName, signal, 'resizing')
+    const state = ensured.state
+    expectedSheetName = ensured.sheetName
+    selectionAddress = typeof state.address === 'string' ? state.address : null
+  }
+  const selectionInfo = resizeSelectionInfo(selectionAddress)
+  if (selectionInfo.issue !== null) throw new Error(selectionInfo.issue + ' Select a single cell before resizing.')
+  let selectionCount = 1
+  let selectedRange = null
+  if (selectionInfo.type === 'columns' || selectionInfo.type === 'rows') {
+    const selectedAxis = selectionInfo.type === 'columns' ? 'column' : 'row'
+    if (params.axis !== selectedAxis) {
+      throw new Error('Whole ' + selectionInfo.type + ' are highlighted; set axis to "' + selectedAxis
+        + '" or select single cells instead.')
+    }
+    if (selectionInfo.startIndex !== null && params.index !== selectionInfo.endIndex) {
+      throw new Error('Whole ' + selectionInfo.type + ' are highlighted; set index to '
+        + String(selectionInfo.endIndex) + ' (the last highlighted ' + selectedAxis
+        + ') so the trailing boundary resizes them together.')
+    }
+    if (selectionInfo.startIndex === null && params.index < selectionInfo.count) {
+      throw new Error('The highlighted ' + selectionInfo.type + ' group is too wide for index '
+        + String(params.index) + '; set index to the last highlighted ' + selectedAxis
+        + ' so the trailing boundary resizes them together.')
+    }
+    const startIndex = selectionInfo.startIndex !== null
+      ? selectionInfo.startIndex
+      : params.index - selectionInfo.count + 1
+    const endIndex = selectionInfo.startIndex !== null ? selectionInfo.endIndex : params.index
+    selectionCount = selectionInfo.count
+    selectedRange = selectionInfo.type === 'columns'
+      ? fillColumnName(startIndex) + ':' + fillColumnName(endIndex)
+      : String(startIndex) + ':' + String(endIndex)
+  }
+  signal?.throwIfAborted()
+  if (provider === 'google-sheets') {
+    return await withDebugger(tabId, async target => await performGoogleSheetsResize({
+      tabId, target, action, params, expectedSheetName, selectionAddress, selectionCount, selectedRange, signal,
+    }))
+  }
+  return await withDebugger(tabId, async target => await performExcelWorkbookResize({
+    tabId, frameId, target, action, params, expectedSheetName, selectionAddress, selectionCount, selectedRange, signal,
+  }))
+}
+
+// ---------------------------------------------------------------------------
+// Spreadsheet fill-handle tool (page.workbookFill). One cross-provider flow:
+// select the source range, prime and measure the fill handle with trusted
+// pointer input, drag or double-click it, handle Excel's Auto Fill Options,
+// then verify with clipboard TSV snapshots. Google and Excel keep separate
+// selection, clipboard, and popup helpers; the orchestration lives below.
+// ---------------------------------------------------------------------------
+
+function workbookFillProviderLabel(provider) {
+  return provider === 'google-sheets' ? 'Google Sheets' : 'Excel Online'
+}
+
+function pointInsideWorkbookFillViewport(point, viewport) {
+  return Number.isFinite(point?.x) && Number.isFinite(point?.y)
+    && Number.isFinite(viewport?.width) && Number.isFinite(viewport?.height)
+    && point.x >= 0 && point.y >= 0 && point.x < viewport.width && point.y < viewport.height
+}
+
+async function readWorkbookFillTopViewport(tabId) {
+  return await withDebugger(tabId, async target => await viewportSize(target))
+}
+
+async function clickWorkbookFillTopPoint(tabId, point, signal) {
+  // Reuse the browser's ordinary click path (virtual cursor arrival, then the
+  // real mouse move/press/release). This is the path proven to activate Excel's
+  // Fluent UI buttons and worksheet tabs; a hand-rolled paced click did not open
+  // the Auto Fill Options menu even at the correct coordinates.
+  await withDebugger(tabId, async target => {
+    signal?.throwIfAborted()
+    await dispatchClickAt(target, tabId, point.x, point.y)
+  })
+  await delay(120, signal ?? new AbortController().signal)
+}
+
+async function clickWorkbookFillLocalPoint(tabId, offset, localPoint, signal) {
+  await clickWorkbookFillTopPoint(tabId, { x: localPoint.x + offset.x, y: localPoint.y + offset.y }, signal)
+}
+
+async function pressWorkbookFillEscape(tabId, signal) {
+  await withDebugger(tabId, async target => {
+    signal?.throwIfAborted()
+    await delay(60, signal ?? new AbortController().signal)
+    await pressKey(target, KEYS.Escape)
+  })
+  await delay(120, signal ?? new AbortController().signal)
+}
+
+async function clearWorkbookFillCopyMarquee(tabId, signal) {
+  try {
+    await pressWorkbookFillEscape(tabId, signal)
+  } catch {
+    // Best effort: verification already has the copied values in memory.
+  }
+}
+
+async function activateGoogleFillSheet(tabId, sheetName, signal) {
+  const payload = await runInFrame(tabId, 0, frameGoogleSheetsFillPayload, ['sheet-tab', { sheetName }], 'MAIN')
+  if (!isRecord(payload) || payload.recognized !== true) throw new Error('The Google Sheets sheet tabs are unavailable')
+  const match = payload.match
+  if (!isRecord(match)) {
+    throw new Error('The requested Google Sheets sheet tab is not visible; only visible tabs can be activated')
+  }
+  if (match.active === true) return
+  if (match.hit !== true || !isRecord(match.center)) {
+    throw new Error('The requested Google Sheets sheet tab is covered or outside the viewport')
+  }
+  await clickWorkbookFillTopPoint(tabId, match.center, signal)
+  const deadline = Date.now() + WORKBOOK_FILL_SHEET_SWITCH_TIMEOUT_MS
+  while (Date.now() < deadline) {
+    signal?.throwIfAborted()
+    const state = await inspectGoogleSheetsState(tabId)
+    if (state.dialogVisible === true) throwGoogleSheetsDialog(state)
+    if (sameGoogleSheetsSheetName(state.activeSheetName, sheetName)) {
+      await delay(250, signal ?? new AbortController().signal)
+      return
+    }
+    await delay(WORKBOOK_FILL_SHEET_SWITCH_POLL_MS, signal ?? new AbortController().signal)
+  }
+  throw new Error('Google Sheets did not activate sheet "' + sheetName + '"; the sheet tab may be out of view or still loading')
+}
+
+async function activateExcelFillSheet(tabId, frameId, sheetName, offset, signal) {
+  const payload = await runInFrame(tabId, frameId, frameWorkbookFillPayload, ['sheet-tab', { sheetName }], 'MAIN')
+  if (!isRecord(payload) || payload.recognized !== true) throw new Error('The Excel worksheet tabs are unavailable')
+  const match = payload.match
+  if (!isRecord(match)) {
+    throw new Error('The requested Excel worksheet tab is not visible; only visible tabs can be activated')
+  }
+  if (match.active === true) return
+  if (match.hit !== true || !isRecord(match.center)) {
+    throw new Error('The requested Excel worksheet tab is covered or outside the viewport')
+  }
+  await clickWorkbookFillLocalPoint(tabId, offset, match.center, signal)
+  const deadline = Date.now() + WORKBOOK_FILL_SHEET_SWITCH_TIMEOUT_MS
+  while (Date.now() < deadline) {
+    signal?.throwIfAborted()
+    const visual = await runInFrame(tabId, frameId, frameWorkbookFillPayload, ['sheet-tab', { sheetName }], 'MAIN')
+    const active = isRecord(visual) && isRecord(visual.match) && visual.match.active === true
+    if (active) {
+      const state = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['inspect'], 'MAIN')
+      if (isRecord(state) && sameExcelSheetName(state.activeSheetName, sheetName)
+        && state.nameBoxReady === true && state.editing !== true) {
+        const dialogs = await inspectWorkbookClipboardDialogs(tabId, frameId)
+        if (dialogs.length > 0) throw workbookClipboardDialogError(dialogs)
+        await delay(200, signal ?? new AbortController().signal)
+        return
+      }
+    }
+    await delay(WORKBOOK_FILL_SHEET_SWITCH_POLL_MS, signal ?? new AbortController().signal)
+  }
+  throw new Error('Excel did not activate worksheet "' + sheetName + '"; the sheet tab may be out of view or still loading')
+}
+
+async function readWorkbookFillState(tabId, frameId, provider, operation = 'filling') {
+  if (provider === 'google-sheets') {
+    const state = await inspectGoogleSheetsState(tabId)
+    if (state.dialogVisible === true) throwGoogleSheetsDialog(state)
+    if (state.editing === true) throw new Error('Google Sheets is currently editing a cell. Commit or cancel the edit before ' + operation + '.')
+    if (typeof state.activeSheetName !== 'string' || state.activeSheetName === '') {
+      throw new Error('The active Google Sheets sheet name is unavailable')
+    }
+    return state
+  }
+  const state = await runInFrame(tabId, frameId, frameWorkbookNavigationPayload, ['inspect'], 'MAIN')
+  if (!isRecord(state) || state.recognized !== true) throw new Error('The Excel workbook frame is unavailable')
+  if (state.editing === true) throw workbookNavigationEditError(state)
+  if (typeof state.activeSheetName !== 'string' || state.activeSheetName === '') {
+    throw new Error('The active Excel sheet name is unavailable')
+  }
+  const dialogs = await inspectWorkbookClipboardDialogs(tabId, frameId)
+  if (dialogs.length > 0) throw workbookClipboardDialogError(dialogs)
+  return state
+}
+
+// Shared by fill and resize: read the active workbook state, optionally activate
+// a visible sheet tab, then confirm the requested sheet is active.
+async function ensureWorkbookFillSheet(tabId, frameId, provider, offset, requestedSheetName, signal, operation = 'filling') {
+  const sameSheet = provider === 'google-sheets' ? sameGoogleSheetsSheetName : sameExcelSheetName
+  let state = await readWorkbookFillState(tabId, frameId, provider, operation)
+  if (requestedSheetName !== undefined && !sameSheet(state.activeSheetName, requestedSheetName)) {
+    if (provider === 'google-sheets') await activateGoogleFillSheet(tabId, requestedSheetName, signal)
+    else await activateExcelFillSheet(tabId, frameId, requestedSheetName, offset, signal)
+    state = await readWorkbookFillState(tabId, frameId, provider, operation)
+    if (!sameSheet(state.activeSheetName, requestedSheetName)) {
+      throw new Error('The active sheet changed before the operation could start')
+    }
+  }
+  return { state, sheetName: state.activeSheetName }
+}
+
+async function readGoogleSheetsFillHandle(tabId) {
+  const payload = await runInFrame(tabId, 0, frameGoogleSheetsFillPayload, ['handle'], 'MAIN')
+  if (!isRecord(payload) || payload.recognized !== true) {
+    throw new Error('The Google Sheets fill handle is unavailable in the top-level frame')
+  }
+  if (payload.direction === 'rtl') throw new Error('Google Sheets fill is not supported in right-to-left layouts')
+  return payload
+}
+
+async function readExcelFillHandle(tabId, frameId) {
+  const payload = await runInFrame(tabId, frameId, frameWorkbookFillPayload, ['handle'], 'MAIN')
+  if (!isRecord(payload) || payload.recognized !== true) {
+    throw new Error('The Excel Online fill handle is unavailable in the editor frame')
+  }
+  if (payload.direction === 'rtl') throw new Error('Excel Online fill is not supported in right-to-left layouts')
+  return payload
+}
+
+function googleFillHandlePoint(payload) {
+  if (!isRecord(payload) || payload.recognized !== true) return null
+  const cover = payload.cover
+  if (!isRecord(cover) || cover.width < 6 || cover.height < 6 || !isRecord(payload.center)) return null
+  const point = { x: payload.center.x, y: payload.center.y }
+  if (!pointInsideWorkbookFillViewport(point, payload.viewport)) return null
+  return {
+    pointTop: point,
+    pointLocal: point,
+    viewport: payload.viewport,
+    handle: cover,
+    hit: payload.hit,
+    payload,
+  }
+}
+
+function excelFillHandlePoint(payload, offset, topViewport) {
+  if (!isRecord(payload) || payload.recognized !== true) return null
+  const handle = payload.handle
+  if (!isRecord(handle) || handle.width < 4 || handle.height < 4 || !isRecord(payload.center)) return null
+  const localPoint = { x: payload.center.x, y: payload.center.y }
+  if (!pointInsideWorkbookFillViewport(localPoint, payload.viewport)) return null
+  const topPoint = { x: localPoint.x + offset.x, y: localPoint.y + offset.y }
+  if (!pointInsideWorkbookFillViewport(topPoint, topViewport)) return null
+  return {
+    pointTop: topPoint,
+    pointLocal: localPoint,
+    viewport: payload.viewport,
+    topViewport,
+    handle,
+    hit: payload.hit,
+    payload,
+  }
+}
+
+async function hoverGoogleFillHandle(tabId, signal) {
+  const initial = await readGoogleSheetsFillHandle(tabId)
+  const first = googleFillHandlePoint(initial)
+  if (first === null) {
+    throw new Error('The Google Sheets fill handle is unavailable or clipped for the selected source range; merged or unusual selections are not supported')
+  }
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    await withDebugger(tabId, async target => {
+      signal?.throwIfAborted()
+      await sendWorkbookResizeMouseMove(target, first.pointTop, false)
+    })
+    await delay(WORKBOOK_FILL_HOVER_SETTLE_MS, signal ?? new AbortController().signal)
+    const current = await readGoogleSheetsFillHandle(tabId)
+    const point = googleFillHandlePoint(current)
+    if (point !== null && point.hit?.isHandle === true) return point
+  }
+  throw new Error('The Google Sheets fill handle could not be hovered or hit-tested; keep the source range visible and retry')
+}
+
+async function hoverExcelFillHandle(tabId, frameId, offset, topViewport, signal) {
+  const initial = await readExcelFillHandle(tabId, frameId)
+  const first = excelFillHandlePoint(initial, offset, topViewport)
+  if (first === null) {
+    throw new Error('The Excel Online fill handle is unavailable, clipped, or outside the viewport for the selected source range')
+  }
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    await withDebugger(tabId, async target => {
+      signal?.throwIfAborted()
+      await sendWorkbookResizeMouseMove(target, first.pointTop, false)
+    })
+    await delay(WORKBOOK_FILL_HOVER_SETTLE_MS, signal ?? new AbortController().signal)
+    const current = await readExcelFillHandle(tabId, frameId)
+    const point = excelFillHandlePoint(current, offset, topViewport)
+    if (point !== null && point.hit?.isHandle === true) return point
+  }
+  throw new Error('The Excel Online fill handle could not be hovered or hit-tested; keep the source range visible and retry')
+}
+
+function verifyExcelFillSelection(navigation, requested) {
+  if (!isRecord(navigation) || navigation.confirmed !== true) {
+    throw new Error(PAGE_ERROR_PREFIX + 'Workbook fill could not select ' + requested.normalized + ': '
+      + String(navigation?.reason ?? 'the selection was not confirmed'))
+  }
+  if (requested.isRange) {
+    if (navigation.selection?.range !== requested.normalized) {
+      throw new Error('Excel selected a different range than requested; merged or expanded selections are not supported for fill')
+    }
+  } else if (normalizeExcelAddress(navigation.selection?.address) !== requested.anchor) {
+    throw new Error('Excel selected a different cell than requested; merged or expanded selections are not supported for fill')
+  }
+}
+
+async function selectGoogleFillRange(tabId, range, expectedSheetName, signal) {
+  const requested = parseWorkbookFillAddress(range)
+  if (requested === null) throw new Error('The fill range is not a bounded A1 address')
+  const selected = await selectGoogleSheetsRange(tabId, requested.normalized, expectedSheetName, signal)
+  if (!isRecord(selected) || !isRecord(selected.selection) || selected.selection.normalized !== requested.normalized) {
+    throw new Error('Google Sheets selected a different range than requested; merged or expanded selections are not supported for fill')
+  }
+  return selected
+}
+
+async function selectExcelFillRange(tabId, frameId, range, expectedSheetName, signal, policy) {
+  const requested = parseWorkbookFillAddress(range)
+  if (requested === null) throw new Error('The fill range is not a bounded A1 address')
+  const navigation = await selectWorkbookCellWithRetry(tabId, frameId, requested.normalized, expectedSheetName, signal, policy)
+  verifyExcelFillSelection(navigation, requested)
+  return navigation
+}
+
+async function selectWorkbookFillRange(tabId, frameId, provider, range, expectedSheetName, signal, policy) {
+  if (provider === 'google-sheets') return await selectGoogleFillRange(tabId, range, expectedSheetName, signal)
+  return await selectExcelFillRange(tabId, frameId, range, expectedSheetName, signal, policy)
+}
+
+async function readGoogleFillMatrix(tabId, range, expectedSheetName, signal) {
+  const area = requireGoogleSheetsArea(range, WORKBOOK_FILL_MAX_CELLS, true)
+  const result = await readGoogleSheetsArea(tabId, area, expectedSheetName, signal)
+  const rows = []
+  for (let row = 0; row < area.rowCount; row++) {
+    rows.push(result.cells.slice(row * area.columnCount, (row + 1) * area.columnCount))
+  }
+  await clearWorkbookFillCopyMarquee(tabId, signal)
+  return rows
+}
+
+async function readExcelFillClipboardText(tabId, originalText, signal) {
+  const started = Date.now()
+  let lastText = null
+  while (Date.now() - started < WORKBOOK_FILL_CLIPBOARD_TIMEOUT_MS) {
+    signal?.throwIfAborted()
+    try {
+      const clip = await readClipboardFromTab(tabId)
+      lastText = typeof clip.text === 'string' ? clip.text : ''
+    } catch {
+      await delay(WORKBOOK_FILL_CLIPBOARD_POLL_MS, signal ?? new AbortController().signal)
+      continue
+    }
+    if (/retrieving data/iu.test(lastText)) {
+      await delay(200, signal ?? new AbortController().signal)
+      continue
+    }
+    if (lastText !== originalText) return lastText
+    if (Date.now() - started >= 500) return lastText
+    await delay(WORKBOOK_FILL_CLIPBOARD_POLL_MS, signal ?? new AbortController().signal)
+  }
+  throw new Error('Excel copied the selected range but the clipboard text could not be read; check Clipboard access and retry')
+}
+
+async function readExcelFillMatrix(tabId, frameId, range, expectedSheetName, signal, policy) {
+  const requested = parseWorkbookFillAddress(range)
+  if (requested === null) throw new Error('The verification range is not a bounded A1 address')
+  let originalText
+  try {
+    const clip = await readClipboardFromTab(tabId)
+    if (!isRecord(clip) || typeof clip.text !== 'string') throw new Error('The clipboard could not be read')
+    originalText = clip.text
+  } catch (error) {
+    throw new Error('Could not read the current clipboard before verifying filled cells: ' + String(error?.message ?? error))
+  }
+  let failure = null
+  let matrix = null
+  try {
+    const navigation = await selectWorkbookCellWithRetry(
+      tabId, frameId, requested.normalized, expectedSheetName, signal, policy)
+    verifyExcelFillSelection(navigation, requested)
+    await focusWorkbookClipboardGrid(tabId, frameId, expectedSheetName)
+    const dialogs = await inspectWorkbookClipboardDialogs(tabId, frameId)
+    if (dialogs.length > 0) throw workbookClipboardDialogError(dialogs)
+    await sendWorkbookClipboardShortcut(tabId, 'copy', signal)
+    const confirmation = await confirmWorkbookClipboardWrite(tabId, frameId, signal)
+    if (confirmation.verified === false) {
+      throw new Error('Excel did not write the selected range to the clipboard; the fill could not be verified')
+    }
+    const text = await readExcelFillClipboardText(tabId, originalText, signal)
+    const rows = text === '' ? [] : parseTsv(text)
+    matrix = normalizeFillMatrix(rows, requested)
+  } catch (error) {
+    failure = error
+  }
+  await clearWorkbookFillCopyMarquee(tabId, signal)
+  let restoreFailure = null
+  try {
+    await clipboardOperation('write', originalText)
+  } catch (error) {
+    restoreFailure = error
+  }
+  if (failure !== null) {
+    if (restoreFailure !== null) {
+      throw new Error(String(failure?.message ?? failure) + ' The original clipboard also could not be restored.')
+    }
+    throw failure
+  }
+  if (restoreFailure !== null) {
+    throw new Error('Filled cells were read but the original clipboard could not be restored; copy the desired content again if needed.')
+  }
+  return matrix
+}
+
+async function readWorkbookFillMatrix(tabId, frameId, provider, range, expectedSheetName, signal, policy) {
+  if (provider === 'google-sheets') return await readGoogleFillMatrix(tabId, range, expectedSheetName, signal)
+  return await readExcelFillMatrix(tabId, frameId, range, expectedSheetName, signal, policy)
+}
+
+async function readExcelFillPopupPayload(tabId, frameId) {
+  const payload = await runInFrame(tabId, frameId, frameWorkbookFillPayload, ['popup'], 'MAIN')
+  if (!isRecord(payload) || payload.recognized !== true) throw new Error('The Excel Auto Fill Options popup is unavailable')
+  return payload
+}
+
+async function waitForExcelFillPopup(tabId, frameId, signal, timeoutMs) {
+  const deadline = Date.now() + timeoutMs
+  let previousCenter = null
+  while (Date.now() < deadline) {
+    signal?.throwIfAborted()
+    const payload = await readExcelFillPopupPayload(tabId, frameId)
+    const center = payload.buttonCenter
+    if (isRecord(payload.button) && isRecord(center)
+      && pointInsideWorkbookFillViewport(center, payload.viewport)) {
+      // Require the same positioned center on two consecutive polls so React
+      // has finished moving the callout away from its hidden template origin.
+      if (previousCenter !== null && pointDistance(previousCenter, center) <= 1) return payload
+      previousCenter = center
+    } else {
+      previousCenter = null
+    }
+    await delay(WORKBOOK_FILL_POPUP_POLL_MS, signal ?? new AbortController().signal)
+  }
+  return null
+}
+
+async function dismissExcelFillPopup(tabId, frameId, signal) {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const payload = await readExcelFillPopupPayload(tabId, frameId).catch(() => null)
+    if (payload === null || (!isRecord(payload.button) && payload.menuOpen !== true)) return true
+    await pressWorkbookFillEscape(tabId, signal)
+    await delay(160, signal ?? new AbortController().signal)
+  }
+  const payload = await readExcelFillPopupPayload(tabId, frameId).catch(() => null)
+  return payload === null || (!isRecord(payload.button) && payload.menuOpen !== true)
+}
+
+async function handleExcelFillPopupAfterDrag(tabId, frameId, offset, seriesMode, signal) {
+  const popup = await waitForExcelFillPopup(tabId, frameId, signal, WORKBOOK_FILL_POPUP_TIMEOUT_MS)
+  if (popup === null) {
+    if (seriesMode === 'default') {
+      return {
+        popup: { appeared: false },
+        warnings: ['Excel Auto Fill Options did not appear after the drag; the default fill, if any, remains in place.'],
+      }
+    }
+    throw new Error('Excel Auto Fill Options did not appear after the drag; the requested seriesMode was not applied')
+  }
+  if (seriesMode === 'default') {
+    const dismissed = await dismissExcelFillPopup(tabId, frameId, signal)
+    return {
+      popup: { appeared: true, chosen: null },
+      warnings: dismissed ? [] : ['The Excel Auto Fill Options popup could not be dismissed; press Escape in Chrome if it remains visible.'],
+    }
+  }
+  const label = seriesMode === 'copy' ? 'Copy Cells' : 'Fill Series'
+  try {
+    // Fluent UI shows the button before it is ready to receive the click;
+    // clicking during that window dismisses the popup instead of opening the
+    // menu. Wait out the entrance, then read the position again immediately
+    // before clicking so the pointer lands on the live button.
+    await delay(WORKBOOK_FILL_POPUP_CLICK_SETTLE_MS, signal ?? new AbortController().signal)
+    const refreshed = await readExcelFillPopupPayload(tabId, frameId).catch(() => null)
+    const livePopup = refreshed !== null && isRecord(refreshed.button) && isRecord(refreshed.buttonCenter)
+      ? refreshed
+      : popup
+    if (!isRecord(livePopup.buttonCenter)) throw new Error('The Excel Auto Fill Options button is not clickable')
+    const clickPoint = { x: livePopup.buttonCenter.x + offset.x, y: livePopup.buttonCenter.y + offset.y }
+    await clickWorkbookFillLocalPoint(tabId, offset, livePopup.buttonCenter, signal)
+    const deadline = Date.now() + WORKBOOK_FILL_POPUP_MENU_TIMEOUT_MS
+    let menu = null
+    let previousItemCenter = null
+    let lastMenuState = 'no menu payload'
+    while (Date.now() < deadline) {
+      signal?.throwIfAborted()
+      const current = await readExcelFillPopupPayload(tabId, frameId)
+      const candidate = current.menuOpen === true && Array.isArray(current.items)
+        ? (current.items.find(entry => entry.label === label)
+          ?? current.items.find(entry => entry.label.includes(label)))
+        : null
+      lastMenuState = 'menuOpen=' + String(current.menuOpen) + ' items=' + String(Array.isArray(current.items) ? current.items.length : 0)
+      if (candidate !== null && candidate !== undefined && isRecord(candidate.center)
+        && pointInsideWorkbookFillViewport(candidate.center, current.viewport)) {
+        if (previousItemCenter !== null && pointDistance(previousItemCenter, candidate.center) <= 1) {
+          menu = current
+          break
+        }
+        previousItemCenter = candidate.center
+      } else {
+        previousItemCenter = null
+      }
+      await delay(WORKBOOK_FILL_POPUP_POLL_MS, signal ?? new AbortController().signal)
+    }
+    if (menu === null) {
+      throw new Error('Excel did not open the Auto Fill Options menu after clicking (' + Math.round(clickPoint.x) + ', '
+        + Math.round(clickPoint.y) + ') at popup center (' + Math.round(livePopup.buttonCenter.x) + ', '
+        + Math.round(livePopup.buttonCenter.y) + ') with offset (' + Math.round(offset.x) + ', ' + Math.round(offset.y)
+        + '); ' + lastMenuState)
+    }
+    await delay(WORKBOOK_FILL_POPUP_MENU_SETTLE_MS, signal ?? new AbortController().signal)
+    const menuNow = await readExcelFillPopupPayload(tabId, frameId).catch(() => null)
+    const finalMenu = menuNow !== null && menuNow.menuOpen === true && Array.isArray(menuNow.items)
+      ? menuNow
+      : menu
+    const available = finalMenu.items.map(item => item.label).filter(label => typeof label === 'string')
+    const item = finalMenu.items.find(entry => entry.label === label)
+      ?? finalMenu.items.find(entry => entry.label.includes(label))
+    if (!isRecord(item) || !isRecord(item.center)) {
+      throw new Error('Excel Auto Fill Options does not offer a clickable "' + label + '" (available: ' + available.join(', ') + ')')
+    }
+    await clickWorkbookFillLocalPoint(tabId, offset, item.center, signal)
+    await delay(500, signal ?? new AbortController().signal)
+    return { popup: { appeared: true, available, chosen: label }, warnings: [] }
+  } finally {
+    await dismissExcelFillPopup(tabId, frameId, signal).catch(() => {})
+  }
+}
+
+async function dragWorkbookFillHandle(tabId, startTop, endTop, signal) {
+  let pressed = false
+  let current = startTop
+  try {
+    await withDebugger(tabId, async target => {
+      signal?.throwIfAborted()
+      await sendWorkbookResizeMouseMove(target, startTop, false)
+      await delay(WORKBOOK_FILL_PRESS_DELAY_MS, signal ?? new AbortController().signal)
+      await sendWorkbookResizeMousePress(target, startTop, 1)
+      pressed = true
+      await delay(WORKBOOK_FILL_PRESS_DELAY_MS, signal ?? new AbortController().signal)
+      for (let step = 1; step <= WORKBOOK_FILL_STEP_COUNT; step++) {
+        signal?.throwIfAborted()
+        const progress = step / WORKBOOK_FILL_STEP_COUNT
+        current = {
+          x: startTop.x + (endTop.x - startTop.x) * progress,
+          y: startTop.y + (endTop.y - startTop.y) * progress,
+        }
+        await sendWorkbookResizeMouseMove(target, current, true)
+        await delay(WORKBOOK_FILL_STEP_DELAY_MS, signal ?? new AbortController().signal)
+      }
+      await sendWorkbookResizeMouseRelease(target, endTop, 1)
+      pressed = false
+    })
+  } finally {
+    if (pressed) {
+      await withDebugger(tabId, async target => {
+        await sendWorkbookResizeMouseRelease(target, current, 1)
+      }).catch(() => {})
+    }
+  }
+}
+
+async function doubleClickWorkbookFillHandle(tabId, pointTop, signal) {
+  let pressed = false
+  let count = 1
+  try {
+    await withDebugger(tabId, async target => {
+      signal?.throwIfAborted()
+      await sendWorkbookResizeMouseMove(target, pointTop, false)
+      await delay(WORKBOOK_FILL_PRESS_DELAY_MS, signal ?? new AbortController().signal)
+      await sendWorkbookResizeMousePress(target, pointTop, 1)
+      pressed = true
+      count = 1
+      await delay(60, signal ?? new AbortController().signal)
+      await sendWorkbookResizeMouseRelease(target, pointTop, 1)
+      pressed = false
+      await delay(80, signal ?? new AbortController().signal)
+      await sendWorkbookResizeMousePress(target, pointTop, 2)
+      pressed = true
+      count = 2
+      await delay(60, signal ?? new AbortController().signal)
+      await sendWorkbookResizeMouseRelease(target, pointTop, 2)
+      pressed = false
+    })
+  } finally {
+    if (pressed) {
+      await withDebugger(tabId, async target => {
+        await sendWorkbookResizeMouseRelease(target, pointTop, count)
+      }).catch(() => {})
+    }
+  }
+}
+
+async function hoverWorkbookFillHandle(tabId, frameId, provider, offset, topViewport, signal) {
+  if (provider === 'google-sheets') return await hoverGoogleFillHandle(tabId, signal)
+  return await hoverExcelFillHandle(tabId, frameId, offset, topViewport, signal)
+}
+
+async function readWorkbookFillHandlePoint(tabId, frameId, provider, offset, topViewport) {
+  if (provider === 'google-sheets') {
+    const payload = await readGoogleSheetsFillHandle(tabId)
+    return googleFillHandlePoint(payload)
+  }
+  const payload = await readExcelFillHandle(tabId, frameId)
+  return excelFillHandlePoint(payload, offset, topViewport)
+}
+
+function pointDistance(left, right) {
+  return Math.hypot(left.x - right.x, left.y - right.y)
+}
+
+async function measureWorkbookFillDragTarget(options) {
+  const { tabId, frameId, provider, plan, expectedSheetName, offset, topViewport, signal, policy } = options
+  await selectWorkbookFillRange(tabId, frameId, provider, plan.sourceRange, expectedSheetName, signal, policy)
+  let sourceHandle = await hoverWorkbookFillHandle(tabId, frameId, provider, offset, topViewport, signal)
+  let initialPoint = sourceHandle.pointTop
+  try {
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      signal?.throwIfAborted()
+      await selectWorkbookFillRange(tabId, frameId, provider, plan.tempRange, expectedSheetName, signal, policy)
+      const tempPoint = await readWorkbookFillHandlePoint(tabId, frameId, provider, offset, topViewport)
+      if (tempPoint === null) {
+        throw new Error('Could not measure the destination fill handle; the destination may be outside the visible viewport or clipped')
+      }
+      let targetTop
+      if (provider === 'google-sheets') {
+        targetTop = tempPoint.pointTop
+        if (!pointInsideWorkbookFillViewport(targetTop, tempPoint.viewport)) {
+          throw new Error('The destination is outside the current visible Google Sheets viewport; auto-scroll is not supported for fill drags, so bring the destination into view and retry')
+        }
+      } else {
+        const targetLocal = excelFillTargetPoint(tempPoint.pointLocal, plan.direction)
+        targetTop = { x: targetLocal.x + offset.x, y: targetLocal.y + offset.y }
+        if (!pointInsideWorkbookFillViewport(targetLocal, tempPoint.viewport)
+          || !pointInsideWorkbookFillViewport(targetTop, topViewport)) {
+          throw new Error('The destination is outside the current visible Excel Online viewport; auto-scroll is not supported for fill drags, so bring the destination into view and retry')
+        }
+      }
+      await selectWorkbookFillRange(tabId, frameId, provider, plan.sourceRange, expectedSheetName, signal, policy)
+      sourceHandle = await hoverWorkbookFillHandle(tabId, frameId, provider, offset, topViewport, signal)
+      const drift = pointDistance(sourceHandle.pointTop, initialPoint)
+      if (drift <= 2) return { sourceHandle, sourcePoint: sourceHandle.pointTop, targetPoint: targetTop }
+      initialPoint = sourceHandle.pointTop
+    }
+    throw new Error('The spreadsheet scrolled while measuring the destination; keep the source and destination visible together and retry')
+  } catch (error) {
+    await selectWorkbookFillRange(tabId, frameId, provider, plan.sourceRange, expectedSheetName, signal, policy).catch(() => {})
+    throw error
+  }
+}
+
+function boundWorkbookFillValues(matrix) {
+  if (!Array.isArray(matrix)) return { values: null, truncated: false }
+  const values = []
+  let remaining = WORKBOOK_FILL_MAX_RESULT_VALUES
+  let truncated = false
+  for (const row of matrix) {
+    if (remaining <= 0) {
+      truncated = true
+      break
+    }
+    if (!Array.isArray(row)) continue
+    if (row.length > remaining) {
+      values.push(row.slice(0, remaining))
+      remaining = 0
+      truncated = true
+      continue
+    }
+    values.push(row.slice())
+    remaining -= row.length
+  }
+  return { values, truncated }
+}
+
+function fillDownBelowRect(plan) {
+  if (plan.source.endRow >= plan.windowRect.endRow) return null
+  return {
+    startRow: plan.source.endRow + 1,
+    startColumn: plan.source.startColumn,
+    endRow: plan.windowRect.endRow,
+    endColumn: plan.source.endColumn,
+  }
+}
+
+function fillReadbackErrorText(error) {
+  const text = String(error?.message ?? error)
+  return text.startsWith(PAGE_ERROR_PREFIX) ? text : 'Fill verification failed: ' + text
+}
+
+async function restoreBestEffortFillSelection(tabId, frameId, provider, range, expectedSheetName, signal, policy) {
+  if (typeof range !== 'string' || range === '') return
+  try {
+    await selectWorkbookFillRange(tabId, frameId, provider, range, expectedSheetName, signal, policy)
+  } catch {
+    // The fill result and its verification are already established.
+  }
+}
+
+async function verifyWorkbookFillDrag(options) {
+  const {
+    tabId, frameId, provider, plan, expectedSheetName, preMatrix, offset, topViewport, signal, policy,
+    popup, warnings, seriesModeApplied,
+  } = options
+  let postMatrix = null
+  let readbackError = null
+  let destinationChanged = false
+  let destinationHasData = false
+  let sourceHasData = false
+  let verification = 'readback-failed'
+  let verified = false
+
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    signal?.throwIfAborted()
+    postMatrix = null
+    readbackError = null
+    try {
+      postMatrix = await readWorkbookFillMatrix(
+        tabId, frameId, provider, plan.resultRange, expectedSheetName, signal, policy)
+    } catch (error) {
+      readbackError = error
+      postMatrix = null
+    }
+    if (postMatrix !== null) {
+      const preSource = extractFillMatrix(preMatrix, plan.resultRect, plan.source)
+      const preDestination = extractFillMatrix(preMatrix, plan.resultRect, plan.destinationRect)
+      const postDestination = extractFillMatrix(postMatrix, plan.resultRect, plan.destinationRect)
+      sourceHasData = fillMatrixHasData(preSource)
+      destinationHasData = fillMatrixHasData(postDestination)
+      destinationChanged = !fillMatricesEqual(preDestination, postDestination)
+      verified = !sourceHasData || destinationChanged
+      verification = !sourceHasData ? 'source-empty' : (destinationChanged ? 'destination-changed' : 'destination-unchanged')
+      if (verified || attempt === 2) break
+    } else if (attempt === 2) {
+      break
+    }
+    await delay(WORKBOOK_FILL_VERIFY_RETRY_DELAY_MS, signal ?? new AbortController().signal)
+  }
+
+  const resultWarnings = Array.isArray(warnings) ? warnings.slice() : []
+  if (readbackError !== null && postMatrix === null) {
+    resultWarnings.push(fillReadbackErrorText(readbackError))
+    return {
+      tabId, frameId, provider, sheetName: expectedSheetName, action: 'drag',
+      sourceRange: plan.sourceRange, destinationRange: plan.destinationRange, direction: plan.direction,
+      seriesMode: plan.seriesMode,
+      ...(seriesModeApplied === undefined ? {} : { seriesModeApplied }),
+      actualRange: plan.resultRange,
+      verified: false,
+      verification: 'readback-failed',
+      changed: false,
+      values: null,
+      ...(popup === undefined ? {} : { popup }),
+      ...(resultWarnings.length === 0 ? {} : { warnings: resultWarnings }),
+    }
+  }
+  if (!sourceHasData) {
+    resultWarnings.push('The source range is empty in displayed values, so no filled values were expected.')
+  } else if (!destinationChanged) {
+    resultWarnings.push('The destination values did not change after the fill; inspect the sheet before retrying.')
+  }
+  const bounded = boundWorkbookFillValues(postMatrix)
+  if (bounded.truncated) resultWarnings.push('The returned values matrix was truncated; inspect the sheet for the full range.')
+  await restoreBestEffortFillSelection(tabId, frameId, provider, plan.resultRange, expectedSheetName, signal, policy)
+  return {
+    tabId, frameId, provider, sheetName: expectedSheetName, action: 'drag',
+    sourceRange: plan.sourceRange, destinationRange: plan.destinationRange, direction: plan.direction,
+    seriesMode: plan.seriesMode,
+    ...(seriesModeApplied === undefined ? {} : { seriesModeApplied }),
+    actualRange: plan.resultRange,
+    verified,
+    verification,
+    changed: destinationChanged,
+    values: bounded.values,
+    ...(bounded.truncated ? { valuesTruncated: true } : {}),
+    ...(popup === undefined ? {} : { popup }),
+    ...(resultWarnings.length === 0 ? {} : { warnings: resultWarnings }),
+  }
+}
+
+async function verifyWorkbookFillDown(options) {
+  const { tabId, frameId, provider, plan, expectedSheetName, preMatrix, signal, policy, warnings } = options
+  let postMatrix = null
+  let readbackError = null
+  let changes = []
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    signal?.throwIfAborted()
+    postMatrix = null
+    readbackError = null
+    try {
+      postMatrix = await readWorkbookFillMatrix(
+        tabId, frameId, provider, plan.windowRange, expectedSheetName, signal, policy)
+    } catch (error) {
+      readbackError = error
+      postMatrix = null
+    }
+    if (postMatrix !== null) {
+      changes = changedFillCells(preMatrix, postMatrix, plan.windowRect, plan.source)
+      if (changes.length > 0 || attempt === 2) break
+    } else if (attempt === 2) {
+      break
+    }
+    await delay(WORKBOOK_FILL_VERIFY_RETRY_DELAY_MS, signal ?? new AbortController().signal)
+  }
+  const resultWarnings = Array.isArray(warnings) ? warnings.slice() : []
+  if (readbackError !== null && postMatrix === null) {
+    resultWarnings.push(fillReadbackErrorText(readbackError))
+    await restoreBestEffortFillSelection(tabId, frameId, provider, plan.sourceRange, expectedSheetName, signal, policy)
+    return {
+      tabId, frameId, provider, sheetName: expectedSheetName, action: 'fill_down',
+      sourceRange: plan.sourceRange, seriesMode: 'default',
+      actualRange: null,
+      verified: false,
+      verification: 'readback-failed',
+      changedCellCount: 0,
+      values: null,
+      ...(resultWarnings.length === 0 ? {} : { warnings: resultWarnings }),
+    }
+  }
+  if (changes.length === 0) {
+    resultWarnings.push('No filled cells were detected below the source. The adjacent data may already be filled or the double-click may not have reached the fill handle.')
+    await restoreBestEffortFillSelection(tabId, frameId, provider, plan.sourceRange, expectedSheetName, signal, policy)
+    return {
+      tabId, frameId, provider, sheetName: expectedSheetName, action: 'fill_down',
+      sourceRange: plan.sourceRange, seriesMode: 'default',
+      actualRange: null,
+      verified: false,
+      verification: 'no-filled-cells-detected',
+      changedCellCount: 0,
+      values: null,
+      ...(resultWarnings.length === 0 ? {} : { warnings: resultWarnings }),
+    }
+  }
+  const actualRect = fillRangeForChanges(plan.source, changes)
+  const actualRange = fillAddressForRect(actualRect)
+  const actualValues = extractFillMatrix(postMatrix, plan.windowRect, actualRect)
+  const extentMayContinue = actualRect.endRow === plan.windowRect.endRow
+    && plan.windowRect.endRow < WORKBOOK_FILL_MAX_ROW_INDEX
+  const verified = !extentMayContinue
+  const verification = extentMayContinue ? 'extent-may-exceed-verification-window' : 'cells-filled'
+  if (extentMayContinue) {
+    resultWarnings.push('The filled cells reach the last row of the verification window; the fill may extend further than the reported range.')
+  }
+  const bounded = boundWorkbookFillValues(actualValues)
+  if (bounded.truncated) resultWarnings.push('The returned values matrix was truncated; inspect the sheet for the full range.')
+  await restoreBestEffortFillSelection(tabId, frameId, provider, actualRange, expectedSheetName, signal, policy)
+  return {
+    tabId, frameId, provider, sheetName: expectedSheetName, action: 'fill_down',
+    sourceRange: plan.sourceRange, seriesMode: 'default',
+    actualRange,
+    verified,
+    verification,
+    changedCellCount: changes.length,
+    values: bounded.values,
+    ...(bounded.truncated ? { valuesTruncated: true } : {}),
+    ...(resultWarnings.length === 0 ? {} : { warnings: resultWarnings }),
+  }
+}
+
+async function dispatchWorkbookFill(params, signal, policy) {
+  const problem = workbookFillParamProblem(params)
+  if (problem !== null) throw new Error(problem)
+  const plan = workbookFillPlan(params)
+  const tabId = requireTabId(params.tabId)
+  const provider = params.provider
+  const requestedFrameId = params.frameId === undefined ? undefined : requireFrameId(params.frameId)
+  if (!(await clipboardAccessAllowed())) {
+    throw new Error('Spreadsheet fill verification uses the clipboard. Enable Clipboard access in the extension Settings page after acknowledging the risks, then retry.')
+  }
+  const workbook = await resolveWorkbookFrame(tabId, requestedFrameId)
+  if (workbook.state.provider !== provider) {
+    throw new Error('provider "' + provider + '" does not match the active workbook provider ("'
+      + String(workbook.state.provider) + '")')
+  }
+  const frameId = workbook.frameId
+  const offset = provider === 'excel-online' ? await findWorkbookFrameOffset(tabId, frameId) : { x: 0, y: 0 }
+  const { sheetName } = await ensureWorkbookFillSheet(tabId, frameId, provider, offset, params.sheetName, signal)
+  signal?.throwIfAborted()
+  const topViewport = provider === 'excel-online' ? await readWorkbookFillTopViewport(tabId) : null
+  let xOffset = offset
+  let topBounds = topViewport
+
+  try {
+    const preRange = plan.action === 'drag' ? plan.resultRange : plan.windowRange
+    const preMatrix = await readWorkbookFillMatrix(
+      tabId, frameId, provider, preRange, sheetName, signal, policy)
+
+    if (plan.action === 'drag') {
+      const preDestination = extractFillMatrix(preMatrix, plan.resultRect, plan.destinationRect)
+      if (!plan.overwrite && fillMatrixHasData(preDestination)) {
+        throw new Error('The destination range ' + plan.destinationRange
+          + ' contains non-empty cells. Pass overwrite: true to allow the fill to replace them.')
+      }
+    } else {
+      const belowRect = fillDownBelowRect(plan)
+      const preBelow = belowRect === null ? null : extractFillMatrix(preMatrix, plan.windowRect, belowRect)
+      if (!plan.overwrite && fillMatrixHasData(preBelow)) {
+        throw new Error('Some cells below the source in ' + plan.sourceRange
+          + ' contain data. Pass overwrite: true to allow the fill to replace them, or move the source to an empty area.')
+      }
+    }
+
+    if (plan.action === 'drag') {
+      const measured = await measureWorkbookFillDragTarget({
+        tabId, frameId, provider, plan, expectedSheetName: sheetName,
+        offset: xOffset, topViewport: topBounds, signal, policy,
+      })
+      await dragWorkbookFillHandle(tabId, measured.sourcePoint, measured.targetPoint, signal)
+      let popup
+      let warnings = []
+      let seriesModeApplied = 'default'
+      if (provider === 'excel-online') {
+        const popupOutcome = await handleExcelFillPopupAfterDrag(
+          tabId, frameId, xOffset, plan.seriesMode, signal)
+        popup = popupOutcome.popup
+        warnings = popupOutcome.warnings ?? []
+        if (popup?.chosen) seriesModeApplied = plan.seriesMode
+        await delay(300, signal ?? new AbortController().signal)
+      } else {
+        await delay(WORKBOOK_FILL_SETTLE_MS, signal ?? new AbortController().signal)
+      }
+      return await verifyWorkbookFillDrag({
+        tabId, frameId, provider, plan, expectedSheetName: sheetName, preMatrix,
+        offset: xOffset, topViewport: topBounds, signal, policy, popup, warnings, seriesModeApplied,
+      })
+    }
+
+    await selectWorkbookFillRange(tabId, frameId, provider, plan.sourceRange, sheetName, signal, policy)
+    const handle = await hoverWorkbookFillHandle(tabId, frameId, provider, xOffset, topBounds, signal)
+    await doubleClickWorkbookFillHandle(tabId, handle.pointTop, signal)
+    if (provider === 'excel-online') {
+      const stray = await waitForExcelFillPopup(tabId, frameId, signal, 500).catch(() => null)
+      if (stray !== null) await dismissExcelFillPopup(tabId, frameId, signal).catch(() => {})
+      await delay(WORKBOOK_FILL_SETTLE_MS, signal ?? new AbortController().signal)
+    } else {
+      await delay(WORKBOOK_FILL_SETTLE_MS, signal ?? new AbortController().signal)
+    }
+    return await verifyWorkbookFillDown({
+      tabId, frameId, provider, plan, expectedSheetName: sheetName, preMatrix, signal, policy,
+    })
+  } finally {
+    if (provider === 'excel-online') {
+      await dismissExcelFillPopup(tabId, frameId, new AbortController().signal).catch(() => {})
+    }
+  }
 }
 
 async function resolveWorkbookFrame(tabId, requestedFrameId) {
@@ -10423,13 +14020,26 @@ function frameWorkbookNavigationPayload(action, expectedSheetName, expectedAddre
     if (googleSheets) {
       const activeTabs = document.querySelectorAll('.docs-sheet-active-tab .docs-sheet-tab-name')
       if (activeTabs.length === 1) activeSheetName = activeTabs[0].textContent.trim() || null
-    } else if (context !== null) {
-      try {
-        const workbookContext = JSON.parse(context.value)
-        if (typeof workbookContext?.ActiveSheetName === 'string' && workbookContext.ActiveSheetName !== '') {
-          activeSheetName = workbookContext.ActiveSheetName
+    } else {
+      // Excel's workbookContext ActiveSheetName can stay on the previous sheet
+      // after switching tabs. Prefer the selected worksheet tab, whose label is
+      // live, and fall back to the workbook context when the tab is unavailable.
+      const selectedTab = document.querySelector('[aria-label^="Worksheet "][aria-selected="true"]')
+      if (selectedTab !== null) {
+        const label = selectedTab.getAttribute('aria-label')
+        if (typeof label === 'string' && label.startsWith('Worksheet ')) {
+          const name = label.slice('Worksheet '.length).trim()
+          if (name !== '') activeSheetName = name
         }
-      } catch {}
+      }
+      if (activeSheetName === null && context !== null) {
+        try {
+          const workbookContext = JSON.parse(context.value)
+          if (typeof workbookContext?.ActiveSheetName === 'string' && workbookContext.ActiveSheetName !== '') {
+            activeSheetName = workbookContext.ActiveSheetName
+          }
+        } catch {}
+      }
     }
     const active = document.activeElement
     const documentFocused = document.hasFocus()
@@ -10454,6 +14064,23 @@ function frameWorkbookNavigationPayload(action, expectedSheetName, expectedAddre
       const style = getComputedStyle(element)
       return style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) !== 0
     }
+    // Excel dialogs, including Keyboard Shortcuts, are role="dialog" surfaces.
+    // Guard querySelectorAll so lightweight state tests with partial DOM fakes
+    // can still exercise the rest of this payload.
+    const dialog = typeof document.querySelectorAll === 'function'
+      ? [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], .fui-DialogSurface')]
+        .filter(isVisible)[0] ?? null
+      : null
+    const dialogTitle = dialog === null ? null : (() => {
+      const label = dialog.getAttribute?.('aria-label')
+      if (typeof label === 'string' && label.trim() !== '') return label.trim().slice(0, 120)
+      const heading = typeof dialog.querySelector === 'function'
+        ? dialog.querySelector('h1, h2, h3, [role="heading"]')
+        : null
+      const text = heading?.textContent?.trim()
+      return typeof text === 'string' && text !== '' ? text.slice(0, 120) : null
+    })()
+    const dialogText = dialog === null ? null : String(dialog.textContent ?? '').trim().slice(0, 300)
     const describeButton = selector => {
       const button = document.querySelector(selector)
       if (button === null) return null
@@ -10529,6 +14156,9 @@ function frameWorkbookNavigationPayload(action, expectedSheetName, expectedAddre
       editButtons,
       formulaFocused: formulaEditorFocused,
       formulaText: formulaEditor === null ? null : formulaEditor.textContent,
+      dialogVisible: dialog !== null,
+      dialogTitle,
+      dialogText,
     }
   }
 
@@ -14067,22 +17697,55 @@ async function getDownloadStatus(downloadId) {
   }
 }
 
-async function debuggerCommand(target, method, params = {}) {
+async function debuggerCommand(target, method, params = {}, timeoutMs = DEBUGGER_COMMAND_TIMEOUT_MS) {
   const traceId = dragTraceByTab.get(target.tabId)
-  if (traceId === undefined) return chrome.debugger.sendCommand(target, method, params)
-  const startedAt = performance.now()
-  logDragTrace(traceId, 'cdp-command-start', { method })
+  const hasPerf = typeof performance !== 'undefined' && typeof performance.now === 'function'
+  const startedAt = hasPerf ? performance.now() : Date.now()
+  if (traceId !== undefined) logDragTrace(traceId, 'cdp-command-start', { method })
+  let timer
+  let timedOut = false
   try {
-    const result = await chrome.debugger.sendCommand(target, method, params)
-    logDragTrace(traceId, 'cdp-command-finished', { method, elapsedMs: Math.round(performance.now() - startedAt) })
+    const sendPromise = chrome.debugger.sendCommand(target, method, params)
+    let result
+    if (isReliabilityTimerAvailable() && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      result = await new Promise((resolve, reject) => {
+        timer = startReliabilityTimer(() => {
+          timedOut = true
+          reject(debuggerCommandTimeoutError(method, timeoutMs))
+        }, timeoutMs)
+        Promise.resolve(sendPromise).then(
+          value => { stopReliabilityTimer(timer); timer = undefined; resolve(value) },
+          error => { stopReliabilityTimer(timer); timer = undefined; reject(error) },
+        )
+      })
+    } else {
+      result = await sendPromise
+    }
+    if (traceId !== undefined) {
+      logDragTrace(traceId, 'cdp-command-finished', {
+        method,
+        elapsedMs: Math.round((hasPerf ? performance.now() : Date.now()) - startedAt),
+      })
+    }
     return result
   } catch (error) {
-    logDragTrace(traceId, 'cdp-command-error', {
-      method,
-      elapsedMs: Math.round(performance.now() - startedAt),
-      error: String(error instanceof Error ? error.message : error).slice(0, 200),
-    })
+    if (timedOut && method === 'Runtime.evaluate') {
+      // The expression outlived its budget; ask Chrome to stop running it.
+      try {
+        const cleanup = chrome.debugger.sendCommand(target, 'Runtime.terminateExecution', {})
+        Promise.resolve(cleanup).catch(() => {})
+      } catch {}
+    }
+    if (traceId !== undefined) {
+      logDragTrace(traceId, 'cdp-command-error', {
+        method,
+        elapsedMs: Math.round((hasPerf ? performance.now() : Date.now()) - startedAt),
+        error: String(error instanceof Error ? error.message : error).slice(0, 200),
+      })
+    }
     throw error
+  } finally {
+    if (timer !== undefined) { stopReliabilityTimer(timer); timer = undefined }
   }
 }
 
@@ -14147,6 +17810,10 @@ chrome.alarms.onAlarm.addListener(alarm => {
     void expireCaptureCleanups().catch(() => {})
     return
   }
+  if (alarm.name === OUTBOX_ALARM) {
+    void kickOutbox({ reason: 'alarm', onlyDue: true }).catch(() => {})
+    return
+  }
   if (alarm.name === RECONNECT_ALARM) {
     void restoreSession().then(() => attemptAutoReconnect()).catch(() => {})
     return
@@ -14184,9 +17851,67 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true
   }
   if (message?.type === 'status') {
-    void restoreSession().then(() => {
-      sendResponse({ connected: activeSession !== undefined, origin: activeSession?.origin })
-    })
+    void (async () => {
+      try {
+        await restoreSession()
+        let operations = { active: 0, pendingDelivery: 0, total: 0 }
+        try {
+          operations = (await operationStatusSummary()).operations
+        } catch (error) {
+          recordDiagnostic('status-error', { detail: safeErrorText(error) })
+        }
+        sendResponse({
+          connected: activeSession !== undefined,
+          origin: activeSession?.origin,
+          transport: transportName(),
+          operations,
+        })
+      } catch (error) {
+        sendResponse({
+          connected: activeSession !== undefined,
+          origin: activeSession?.origin,
+          transport: transportName(),
+          operations: { active: 0, pendingDelivery: 0, total: 0 },
+          error: error instanceof Error ? error.message : String(error),
+        })
+      }
+    })()
+    return true
+  }
+  if (message?.type === 'DSH_RECOVERY_STATE') {
+    void (async () => {
+      try {
+        await restoreSession().catch(() => {})
+        sendResponse(await recoveryStateSnapshot())
+      } catch (error) {
+        sendResponse({ ok: false, error: error instanceof Error ? error.message : String(error) })
+      }
+    })()
+    return true
+  }
+  if (message?.type === 'DSH_RECOVERY_RETRY') {
+    void (async () => {
+      try {
+        const pending = await kickOutbox({ reason: 'manual', immediate: true })
+        sendResponse({ ok: true, pending })
+      } catch (error) {
+        sendResponse({ ok: false, error: error instanceof Error ? error.message : String(error) })
+      }
+    })()
+    return true
+  }
+  if (message?.type === 'DSH_RECOVERY_RESET_TAB') {
+    void (async () => {
+      try {
+        if (!Number.isSafeInteger(message.tabId) || message.tabId < 0) {
+          throw new Error('A valid Chrome tabId is required')
+        }
+        const result = await resetTab(message.tabId)
+        sendResponse({ ok: true, ...result })
+      } catch (error) {
+        sendResponse({ ok: false, error: error instanceof Error ? error.message : String(error) })
+      }
+    })()
     return true
   }
   if (message?.type === 'disconnect') {
@@ -14235,6 +17960,12 @@ chrome.webRequest.onBeforeRedirect.addListener(details => {
 }, { urls: ['http://*/*', 'https://*/*'], types: ['main_frame'] })
 
 chrome.tabs.onRemoved.addListener(tabId => {
+  releaseTabOperationEntries(
+    tabId,
+    operationInterruptedError(TAB_CLOSED_INTERRUPTED_MESSAGE),
+    { preserveActiveMethod: 'tabs.close', event: 'tab-close', detail: 'tab ' + tabId },
+  )
+  recordDiagnostic('tab-close', { detail: 'tab ' + tabId })
   void chrome.storage.session.remove([noteDraftKey(tabId), noteViewKey(tabId)]).catch(() => {})
   void clearNoteRedirectOnNavigation(tabId).catch(() => {})
   overlayTabs.delete(tabId)
@@ -14248,7 +17979,19 @@ chrome.debugger.onEvent.addListener(recordCaptureEvent)
 chrome.debugger.onEvent.addListener(recordFrameChildEvent)
 chrome.debugger.onDetach.addListener(source => {
   if (Number.isInteger(source.tabId)) {
-    activeDebuggerTargets.delete(source.tabId)
+    const tabId = source.tabId
+    const tracked = activeDebuggerTargets.get(tabId)
+    if (tracked !== undefined) {
+      activeDebuggerTargets.delete(tabId)
+      releaseTabOperationEntries(
+        tabId,
+        operationInterruptedError(DEBUGGER_DETACHED_INTERRUPTED_MESSAGE),
+        { preserveActiveMethod: 'tabs.close', event: 'tab-detach', detail: 'tab ' + tabId },
+      )
+      recordDiagnostic('tab-detach', {
+        detail: 'tab ' + tabId + (source.reason ? ' (' + safeErrorText(source.reason) + ')' : ''),
+      })
+    }
     browserDialogs.delete(source.tabId)
     captureSessions.delete(source.tabId)
     clearTabFrameState(source.tabId)
@@ -14263,4 +18006,4 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status === 'loading' || changeInfo.url !== undefined) overlayTabs.delete(tabId)
 })
 
-void restoreSession()
+void initializeReliability()

@@ -66,6 +66,36 @@ describe('key chord case hint', () => {
       'The uppercase letter C adds Shift to this chord, so "Control+C" is sent as Control+Shift+C. Use "Control+c" unless Shift is intended.')
   })
 
+  it('supports F-keys, Insert, arrow aliases, and sends Shift+Space without text', () => {
+    const space = parseKeyChord('Space')
+    assert.equal(space.text, ' ')
+    const shiftedSpace = parseKeyChord('Shift+Space')
+    assert.equal(shiftedSpace.modifiers, 8)
+    assert.equal(shiftedSpace.code, 'Space')
+    assert.equal(shiftedSpace.text, undefined)
+    for (let index = 1; index <= 12; index += 1) {
+      const key = parseKeyChord('F' + String(index))
+      assert.equal(key.code, 'F' + String(index))
+      assert.equal(key.virtualKey, 111 + index)
+      assert.equal(key.text, undefined)
+    }
+    assert.equal(parseKeyChord('Ctrl+Insert').code, 'Insert')
+    assert.equal(parseKeyChord('Shift+Insert').modifiers, 8)
+    assert.equal(parseKeyChord('Alt+Shift+→').code, 'ArrowRight')
+    assert.equal(parseKeyChord('Ctrl+Shift+=').modifiers, 10)
+    assert.equal(parseKeyChord('Ctrl+Alt+-').key, '-')
+    assert.equal(parseKeyChord('Ctrl+Shift+`').code, 'Backquote')
+    const numpadAdd = parseKeyChord('Ctrl+NumpadAdd')
+    assert.equal(numpadAdd.code, 'NumpadAdd')
+    assert.equal(numpadAdd.virtualKey, 107)
+    assert.equal(numpadAdd.modifiers, 2)
+    assert.equal(numpadAdd.text, undefined)
+    const numpadSubtract = parseKeyChord('Ctrl+Alt+NumpadSubtract')
+    assert.equal(numpadSubtract.code, 'NumpadSubtract')
+    assert.equal(numpadSubtract.virtualKey, 109)
+    assert.equal(numpadSubtract.modifiers, 3)
+  })
+
   it('stays quiet for lowercase chords, explicit Shift, plain capitals, and non-letter keys', () => {
     for (const chord of [
       'Ctrl+c', 'Ctrl+v', 'Ctrl+a', 'Ctrl+Shift+C', 'Control+Shift+ArrowRight',
@@ -102,6 +132,8 @@ describe('key chord case hint', () => {
     assert.match(skillSource, /an uppercase letter adds Shift, so `Ctrl\+C` is sent as Ctrl\+Shift\+C and does not copy/u)
     assert.match(skillSource, /press `dsh_browser_keypress` with `Ctrl\+c` \(lowercase c; `Ctrl\+C` adds Shift and is not copy\)/u)
     assert.match(skillSource, /press `dsh_browser_keypress` with `Ctrl\+v` \(lowercase v\)/u)
+    assert.match(libSource, /F1 through F12 and Insert are supported/u)
+    assert.match(skillSource, /`F1`–`F12` and `Insert` are supported/u)
   })
 
   it('documents that spreadsheet grids may need a real click before copy and paste chords', () => {

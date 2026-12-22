@@ -104,6 +104,57 @@ async function call(context, path, { method = 'POST', host = TRUSTED_HOST, origi
   return { status, headers, json: text === '' ? undefined : JSON.parse(text) }
 }
 
+/**
+ * Virtual clock for VM fixtures that execute extension code scheduling timers.
+ * Timers fire in deadline order after the current microtasks settle, and the
+ * clock only advances to a timer's due time. A long watchdog therefore fires
+ * only when the simulated operation really waits that long, not immediately.
+ */
+function createVirtualClock() {
+  let now = 0
+  let nextId = 1
+  let pumping = false
+  const timers = new Map()
+  const pump = () => {
+    if (timers.size === 0) {
+      pumping = false
+      return
+    }
+    let next
+    for (const timer of timers.values()) {
+      if (next === undefined || timer.at < next.at || (timer.at === next.at && timer.id < next.id)) next = timer
+    }
+    timers.delete(next.id)
+    now = Math.max(now, next.at)
+    try {
+      next.callback()
+    } finally {
+      if (timers.size > 0) setTimeout(pump, 0)
+      else pumping = false
+    }
+  }
+  return {
+    now: () => now,
+    setTimeout(callback, ms) {
+      const id = nextId++
+      const at = now + Math.max(0, Number(ms) || 0)
+      timers.set(id, { id, at, callback })
+      if (!pumping) {
+        pumping = true
+        setTimeout(pump, 0)
+      }
+      return {
+        id,
+        unref() { return this },
+      }
+    },
+    clearTimeout(timer) {
+      const id = timer !== null && typeof timer === 'object' ? timer.id : timer
+      timers.delete(id)
+    },
+  }
+}
+
 async function pairingCode(context) {
   return (await context.credentials.readRecord(PAIRING_KEY)).key
 }
@@ -644,7 +695,7 @@ it('accepts the snapshot link options on a worker sequence step', { timeout: 2_0
 async function dropdownFixture({ searchable = false, replaceOnHover = false, commit = true, native = false, duplicate = false, disabled = false } = {}) {
   const nodes = new Map()
   const clicks = []
-  let now = 0
+  const clock = createVirtualClock()
   const document = {
     activeElement: null,
     getElementById: id => nodes.get(id) ?? null,
@@ -709,8 +760,9 @@ async function dropdownFixture({ searchable = false, replaceOnHover = false, com
   const context = createContext({
     SENSITIVE_QUERY_KEY,
     AbortController, AbortSignal, crypto, performance, clearTimeout, Event,
-    Date: class extends Date { static now() { return now } },
-    setTimeout(callback, ms) { return setTimeout(() => { now += ms; callback() }, 0) },
+    Date: class extends Date { static now() { return clock.now() } },
+    setTimeout: (callback, ms) => clock.setTimeout(callback, ms),
+    clearTimeout: timer => clock.clearTimeout(timer),
     document, window: { innerWidth: 800, innerHeight: 600 },
     HTMLInputElement: Input, HTMLSelectElement: Select, HTMLTextAreaElement: class {},
     ShadowRoot: class {}, getComputedStyle: () => ({ pointerEvents: 'auto' }),
@@ -836,7 +888,7 @@ async function paginationFixture(pages, { links = false, stall = false, replaceN
   const origin = 'https://reports.example'
   let pageIndex = 0
   let clickCount = 0
-  let now = 0
+  const clock = createVirtualClock()
   let readyAt = 0
   const currentUrl = () => origin + '/invoices' + (links ? '?page=' + (pageIndex + 1) : '')
   const anchor = {
@@ -849,7 +901,7 @@ async function paginationFixture(pages, { links = false, stall = false, replaceN
     clickCount += 1
     if (!stall) {
       pageIndex += 1
-      readyAt = now + 450
+      readyAt = clock.now() + 450
     }
   }
   class Element {
@@ -875,7 +927,7 @@ async function paginationFixture(pages, { links = false, stall = false, replaceN
   let visibleNext = next
   class Table {
     checkVisibility() { return true }
-    closest(query) { return query === '[aria-busy="true"]' && now < readyAt ? this : null }
+    closest(query) { return query === '[aria-busy="true"]' && clock.now() < readyAt ? this : null }
     get rows() {
       const row = (values, parent, tagName) => ({
         parentElement: { tagName: parent }, checkVisibility: () => true,
@@ -904,8 +956,9 @@ async function paginationFixture(pages, { links = false, stall = false, replaceN
   const context = createContext({
     SENSITIVE_QUERY_KEY,
     AbortController, AbortSignal, URL, performance, clearTimeout, document,
-    Date: class extends Date { static now() { return now } },
-    setTimeout(callback, ms) { return setTimeout(() => { now += ms; callback() }, 0) },
+    Date: class extends Date { static now() { return clock.now() } },
+    setTimeout: (callback, ms) => clock.setTimeout(callback, ms),
+    clearTimeout: timer => clock.clearTimeout(timer),
     location: { origin, get href() { return currentUrl() } },
     window: { innerWidth: 800, innerHeight: 600 },
     HTMLTableElement: Table, HTMLElement: Element, HTMLButtonElement: Button, HTMLInputElement: class {}, ShadowRoot: class {},

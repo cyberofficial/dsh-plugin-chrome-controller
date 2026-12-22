@@ -10,6 +10,13 @@ const poiFeedback = document.querySelector('#poi-feedback')
 const poiModeButton = document.querySelector('#poi-mode')
 const pagePoisButton = document.querySelector('#page-pois')
 const allPoisButton = document.querySelector('#all-pois')
+const recoveryTransport = document.querySelector('#recovery-transport')
+const recoveryActiveCount = document.querySelector('#recovery-active')
+const recoveryPendingCount = document.querySelector('#recovery-pending')
+const recoveryTotalCount = document.querySelector('#recovery-total')
+const recoveryRetryButton = document.querySelector('#recovery-retry')
+const recoveryResetButton = document.querySelector('#recovery-reset')
+const recoveryFeedback = document.querySelector('#recovery-feedback')
 
 function sendMessage(message) {
   return new Promise((resolve, reject) => {
@@ -28,14 +35,206 @@ function showStatus(text, connectedState = false, state = connectedState ? 'conn
   disconnectButton.hidden = !connectedState
 }
 
+function errorMessage(error) {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function connectionText(connected, transport) {
+  if (connected !== true) return 'Not connected'
+  if (transport === 'websocket') return 'Connected via WebSocket'
+  if (transport === 'poll') return 'Connected via polling'
+  return 'Connected to DSH Web'
+}
+
+function transportText(connected, transport) {
+  if (connected !== true) return 'Transport: none'
+  if (transport === 'websocket') return 'Transport: WebSocket'
+  if (transport === 'poll') return 'Transport: polling'
+  return 'Transport: unknown'
+}
+
+let activeTabId
+let recoveryBusy = false
+let recoveryAvailable = false
+let currentConnection = { connected: false, transport: undefined }
+
+function countValue(value) {
+  if (Number.isInteger(value)) return value
+  if (Array.isArray(value)) return value.length
+  return undefined
+}
+
+function setRecoveryFeedback(text, state = 'info') {
+  if (typeof text !== 'string' || text === '') {
+    recoveryFeedback.textContent = ''
+    recoveryFeedback.hidden = true
+    delete recoveryFeedback.dataset.state
+    return
+  }
+  recoveryFeedback.textContent = text
+  recoveryFeedback.dataset.state = state
+  recoveryFeedback.hidden = false
+}
+
+function clearRecoveryCounts() {
+  recoveryActiveCount.textContent = '—'
+  recoveryPendingCount.textContent = '—'
+  recoveryTotalCount.textContent = '—'
+}
+
+function renderRecoveryState(state) {
+  const connected = state?.connected === true
+  const active = Array.isArray(state?.active) ? state.active : []
+  const pending = Array.isArray(state?.pendingDelivery) ? state.pendingDelivery : []
+  const total = countValue(state?.totalStored)
+  recoveryTransport.textContent = transportText(connected, state?.transport)
+  recoveryTransport.dataset.connected = connected ? 'true' : 'false'
+  recoveryActiveCount.textContent = String(active.length)
+  recoveryPendingCount.textContent = String(pending.length)
+  recoveryTotalCount.textContent = String(total ?? active.length + pending.length)
+}
+
+function updateRecoveryButtons() {
+  recoveryRetryButton.disabled = recoveryBusy || !recoveryAvailable
+  recoveryResetButton.disabled = recoveryBusy || !recoveryAvailable || activeTabId === undefined
+  recoveryResetButton.title = activeTabId === undefined
+    ? 'No active tab to reset'
+    : 'Abort stuck operations on the active tab and detach its debugger'
+}
+
+async function getActiveTabId() {
+  try {
+    const tabs = await chrome.tabs.query({ active: true, currentWindow: true })
+    const tab = Array.isArray(tabs) ? tabs[0] : undefined
+    return Number.isSafeInteger(tab?.id) && tab.id >= 0 ? tab.id : undefined
+  } catch {
+    return undefined
+  }
+}
+
+async function refreshRecovery() {
+  try {
+    const result = await sendMessage({ type: 'DSH_RECOVERY_STATE' })
+    if (result?.ok === true) {
+      recoveryAvailable = true
+      renderRecoveryState(result)
+      setRecoveryFeedback('')
+      return result
+    }
+    if (result?.ok === false) {
+      recoveryAvailable = true
+      clearRecoveryCounts()
+      recoveryTransport.textContent = transportText(currentConnection.connected, currentConnection.transport)
+      recoveryTransport.dataset.connected = currentConnection.connected ? 'true' : 'false'
+      setRecoveryFeedback('Recovery state unavailable: ' + String(result.error ?? 'unknown error'), 'error')
+      return result
+    }
+    throw new Error('Recovery state is unavailable')
+  } catch (error) {
+    recoveryAvailable = false
+    clearRecoveryCounts()
+    recoveryTransport.textContent = 'Transport: unavailable'
+    delete recoveryTransport.dataset.connected
+    setRecoveryFeedback('Recovery is unavailable: ' + errorMessage(error) + '. Reload the extension and reopen this popup.', 'error')
+    return undefined
+  } finally {
+    updateRecoveryButtons()
+  }
+}
+
+async function refreshActiveTab() {
+  activeTabId = await getActiveTabId()
+  updateRecoveryButtons()
+  return activeTabId
+}
+
 async function refreshStatus() {
   try {
     const result = await sendMessage({ type: 'status' })
-    showStatus(result?.connected ? 'Connected to DSH Web' : 'Not connected', result?.connected === true)
+    const connected = result?.connected === true
+    currentConnection = { connected, transport: result?.transport }
+    showStatus(connectionText(connected, result?.transport), connected)
+    if (typeof result?.origin === 'string') statusNode.title = result.origin
   } catch (error) {
-    showStatus(error instanceof Error ? error.message : String(error), false, 'error')
+    showStatus(errorMessage(error), false, 'error')
   }
 }
+
+async function refreshAll() {
+  await refreshStatus()
+  await refreshRecovery()
+  await refreshActiveTab()
+}
+
+async function initializeRecovery() {
+  activeTabId = undefined
+  recoveryAvailable = false
+  updateRecoveryButtons()
+  await refreshAll()
+}
+
+function formatResetFeedback(result) {
+  const released = countValue(result?.released) ?? 0
+  const aborted = countValue(result?.aborted) ?? 0
+  const warnings = Array.isArray(result?.warnings) ? result.warnings : []
+  const parts = ['Released ' + released + ' operation(s)']
+  if (aborted > 0) parts.push('aborted ' + aborted)
+  if (result?.debuggerDetached === true) parts.push('debugger detached')
+  if (warnings.length > 0) {
+    const warningText = warnings.map(value => {
+      if (typeof value === 'string') return value
+      if (value !== null && typeof value?.message === 'string') return value.message
+      return String(value)
+    }).join('; ').slice(0, 200)
+    parts.push(warnings.length + ' warning(s): ' + warningText)
+  }
+  return parts.join('; ')
+}
+
+recoveryRetryButton.addEventListener('click', async () => {
+  if (recoveryBusy) return
+  recoveryBusy = true
+  updateRecoveryButtons()
+  try {
+    const result = await sendMessage({ type: 'DSH_RECOVERY_RETRY' })
+    if (result?.ok !== true) throw new Error(result?.error ?? 'Could not retry pending results')
+    const pending = countValue(result.pending)
+    await refreshAll()
+    setRecoveryFeedback(
+      pending === undefined
+        ? 'Retry requested.'
+        : pending === 0
+          ? 'No pending results to retry.'
+          : 'Retry requested for ' + pending + ' pending result(s).',
+      'ok',
+    )
+  } catch (error) {
+    setRecoveryFeedback('Retry failed: ' + errorMessage(error), 'error')
+  } finally {
+    recoveryBusy = false
+    updateRecoveryButtons()
+  }
+})
+
+recoveryResetButton.addEventListener('click', async () => {
+  if (recoveryBusy) return
+  recoveryBusy = true
+  updateRecoveryButtons()
+  try {
+    const tabId = await getActiveTabId()
+    activeTabId = tabId
+    if (tabId === undefined) throw new Error('No active tab to reset')
+    const result = await sendMessage({ type: 'DSH_RECOVERY_RESET_TAB', tabId })
+    if (result?.ok !== true) throw new Error(result?.error ?? 'Could not reset the active tab')
+    await refreshAll()
+    setRecoveryFeedback(formatResetFeedback(result), 'ok')
+  } catch (error) {
+    setRecoveryFeedback('Reset failed: ' + errorMessage(error), 'error')
+  } finally {
+    recoveryBusy = false
+    updateRecoveryButtons()
+  }
+})
 
 connectButton.addEventListener('click', async () => {
   connectButton.disabled = true
@@ -45,8 +244,9 @@ connectButton.addEventListener('click', async () => {
     if (result?.ok !== true) throw new Error(result?.error ?? 'Connection failed (is DSH Web running at the address in Settings?)')
     showStatus('Connected to DSH Web', true)
     statusNode.title = result.origin ?? ''
+    await refreshAll()
   } catch (error) {
-    showStatus(error instanceof Error ? error.message : String(error), false, 'error')
+    showStatus(errorMessage(error), false, 'error')
   } finally {
     connectButton.disabled = false
   }
@@ -57,9 +257,10 @@ disconnectButton.addEventListener('click', async () => {
   try {
     const result = await sendMessage({ type: 'disconnect' })
     if (result?.ok !== true) throw new Error(result?.error ?? 'Disconnect failed')
+    await refreshAll()
     showStatus('Disconnected')
   } catch (error) {
-    showStatus(error instanceof Error ? error.message : String(error), true, 'error')
+    showStatus(errorMessage(error), true, 'error')
   } finally {
     disconnectButton.disabled = false
   }
@@ -666,4 +867,4 @@ if (popupParams.has('noteToken')) void initializeNoteEditor(popupParams)
 else if (popupParams.get('allNotes') === '1') void initializeAllNotes()
 else if (popupParams.has('poiToken')) void initializePoiEditor(popupParams)
 else if (popupParams.get('allPois') === '1') void initializeAllPois()
-else void refreshStatus()
+else void initializeRecovery()

@@ -52,6 +52,30 @@
         <button id="connect" type="button" hidden>Connect to DSH Web</button>
         <button id="disconnect" class="quiet-button" type="button" hidden>Disconnect</button>
       </section>
+
+      <section id="recovery-panel" class="recovery-panel" aria-labelledby="recovery-title">
+        <h2 id="recovery-title">Recovery</h2>
+        <p id="recovery-transport" role="status">Checking recovery state...</p>
+        <dl class="recovery-counts">
+          <div>
+            <dt>Active operations</dt>
+            <dd id="recovery-active">0</dd>
+          </div>
+          <div>
+            <dt>Pending results</dt>
+            <dd id="recovery-pending">0</dd>
+          </div>
+          <div>
+            <dt>Stored operations</dt>
+            <dd id="recovery-total">0</dd>
+          </div>
+        </dl>
+        <div class="recovery-actions">
+          <button id="recovery-retry" type="button" disabled>Retry pending results</button>
+          <button id="recovery-reset" type="button" disabled>Reset active tab</button>
+        </div>
+        <p id="recovery-feedback" role="status" data-state="info" hidden></p>
+      </section>
     </main>
     <main id="note-editor" hidden>
       <h1>Element note</h1>

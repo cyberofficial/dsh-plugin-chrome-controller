@@ -332,7 +332,7 @@ describe('dsh_browser_tabs open', () => {
       id: commands[0].id,
       ok: true,
       result: { tabId: 42, url: 'https://example.com/', title: '', loaded: false },
-    }), { ok: true })
+    }), { ok: true, status: 'cached' })
   })
 
   it('reports its own cancellation message when the abort reason is not an Error', async () => {

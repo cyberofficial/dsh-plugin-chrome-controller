@@ -21,7 +21,7 @@ export async function frameGoogleSheetsPayload(action, arg) {
     const activeSheetName = activeTabs.length === 1
       ? (activeTabs[0].textContent || '').trim() || null
       : null
-    const dialog = [...document.querySelectorAll('[role="alertdialog"], .modal-dialog')].find(isVisible)
+    const dialog = [...document.querySelectorAll('[role="alertdialog"], .modal-dialog, .appsElementsKeyboardShortcutsDialogRoot')].find(isVisible)
     const dialogText = dialog ? (dialog.textContent || '').trim().slice(0, 300) : null
     const nameBoxValue = nameBox instanceof HTMLInputElement ? nameBox.value : null
     const nameBoxReady = nameBox instanceof HTMLInputElement && nameBox.isConnected

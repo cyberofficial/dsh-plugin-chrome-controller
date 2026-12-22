@@ -15,6 +15,9 @@ const WORKBOOK_METHODS = [
   'page.workbookNavigate',
   'page.workbookEdit',
   'page.workbookClipboard',
+  'page.workbookResize',
+  'page.workbookFill',
+  'page.workbookShortcut',
   'page.workbookSearchArea',
   'page.workbookValues',
   'page.workbookProbe',
@@ -76,8 +79,9 @@ function loadDispatch(fake, extras = {}) {
     throw new Error('unexpected resolveWorkbookFrame call')
   })
   const delay = async ms => { fake.calls.delays.push(ms) }
-  return new Function('chrome', 'listFrames', 'resolveWorkbookFrame', 'delay', 'WORKBOOK_TAB_ACTIVATION_SETTLE_MS', body)(
-    fake.chrome, listFrames, resolveWorkbookFrame, delay, 1_500)
+  const dispatchWorkbookShortcuts = extras.dispatchWorkbookShortcuts ?? (async params => ({ provider: 'excel-online', params }))
+  return new Function('chrome', 'listFrames', 'resolveWorkbookFrame', 'delay', 'WORKBOOK_TAB_ACTIVATION_SETTLE_MS', 'dispatchWorkbookShortcuts', body)(
+    fake.chrome, listFrames, resolveWorkbookFrame, delay, 1_500, dispatchWorkbookShortcuts)
 }
 
 const statusWorkbook = {
@@ -103,6 +107,18 @@ describe('workbook tool auto-activation', () => {
       assert.equal(fake.calls.windowsUpdate.length, 0, method + ' stops when tab activation fails')
       assert.deepEqual(fake.calls.delays, [], method + ' does not wait when activation fails')
     }
+  })
+
+  it('bypasses tab activation for read-only workbook shortcut discovery', async () => {
+    const fake = makeChrome({ active: false })
+    const dispatch = loadDispatch(fake)
+    const result = await dispatch('page.workbookShortcuts', { query: 'fill' }, undefined, {})
+    assert.equal(result.provider, 'excel-online')
+    assert.deepEqual(result.params, { query: 'fill' })
+    assert.equal(fake.calls.tabsGet.length, 0)
+    assert.equal(fake.calls.tabsUpdate.length, 0)
+    assert.equal(fake.calls.windowsUpdate.length, 0)
+    assert.equal(fake.calls.delays.length, 0)
   })
 
   it('waits 1.5 seconds after activating an inactive tab before continuing', async () => {
@@ -230,8 +246,8 @@ describe('workbook auto-activation documentation and old guard removal', () => {
     assert.match(backgroundSource, /await delay\(WORKBOOK_TAB_ACTIVATION_SETTLE_MS/u)
   })
 
-  it('advertises automatic activation on all eight workbook tools', () => {
-    for (const tool of ['status', 'navigate', 'edit', 'clipboard', 'values', 'search_area', 'probe', 'file']) {
+  it('advertises automatic activation on all eleven workbook tools', () => {
+    for (const tool of ['status', 'navigate', 'edit', 'clipboard', 'resize', 'fill', 'shortcuts', 'values', 'search_area', 'probe', 'file']) {
       const marker = "name: 'dsh_browser_workbook_" + tool + "'"
       const start = libSource.indexOf(marker)
       assert.ok(start >= 0, marker + ' exists')
