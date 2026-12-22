@@ -37,11 +37,13 @@ async function waitUntil(predicate, timeoutMs = 2000, label = 'condition') {
 function fakeContext({ withUpgrade = true } = {}) {
   const routes = new Map()
   const upgradeRoutes = new Map()
+  const upgradeRouteOptions = new Map()
   const records = new Map()
   const handlers = new Map()
   const context = {
     routes,
     upgradeRoutes,
+    upgradeRouteOptions,
     webServer: {
       host: '127.0.0.1',
       register(route) {
@@ -52,7 +54,11 @@ function fakeContext({ withUpgrade = true } = {}) {
         ? {
             registerUpgrade(route) {
               upgradeRoutes.set(route.path, route.handler)
-              return () => upgradeRoutes.delete(route.path)
+              upgradeRouteOptions.set(route.path, route)
+              return () => {
+                upgradeRoutes.delete(route.path)
+                upgradeRouteOptions.delete(route.path)
+              }
             },
           }
         : {}),
@@ -361,6 +367,35 @@ async function startUpgrade(context, { origin = EXTENSION_ORIGIN, host = LOOPBAC
   }
   await handler(request, client.socket, head ?? Buffer.alloc(0))
   return client
+}
+
+function webSocketAuthRequest({
+  method = 'GET', pathname = EXTENSION_SOCKET_PATH, origin = EXTENSION_ORIGIN,
+  host = LOOPBACK_HOST, remoteAddress = '127.0.0.1',
+} = {}) {
+  return {
+    method,
+    transport: 'upgrade',
+    url: new URL('http://' + host + pathname),
+    headers: { host, ...(origin === null ? {} : { origin }) },
+    socket: { remoteAddress, destroyed: false },
+  }
+}
+
+/** Model HostConnectionService's normal listener for a loopback authority. */
+function loopbackConnectionAdmission(request, policy) {
+  const host = request.headers.host
+  if (host !== LOOPBACK_HOST) return { kind: 'deny', status: 403 }
+  if (request.headers.origin !== undefined) {
+    let origin
+    try { origin = new URL(request.headers.origin) } catch { return { kind: 'deny', status: 403 } }
+    if ((origin.protocol !== 'http:' && origin.protocol !== 'https:') || origin.host !== host) {
+      return { kind: 'deny', status: 403 }
+    }
+  }
+  return policy === 'anonymous'
+    ? { kind: 'allow' }
+    : { kind: 'deny', status: 401 }
 }
 
 async function openSocket(context, sessionToken, options = {}) {
@@ -911,6 +946,26 @@ describe('ack lease and requeue', () => {
 describe('WebSocket transport', () => {
   let bridge
   afterEach(async () => { await bridge?.close(); bridge = undefined })
+
+  it('admits the exact extension upgrade before the normal connection fence', async () => {
+    const context = fakeContext()
+    bridge = await createBridge(context)
+    const route = context.upgradeRouteOptions.get(EXTENSION_SOCKET_PATH)
+    assert.ok(route, 'upgrade route options are registered')
+    assert.equal(route.auth, 'anonymous')
+
+    const request = webSocketAuthRequest()
+    const [pluginHook] = context.handlers.get('webserver/authorize')
+    assert.ok(pluginHook, 'extension authorization hook is registered')
+    const pluginDecision = pluginHook(request, route.auth)
+    const connectionDecision = loopbackConnectionAdmission(request, route.auth)
+
+    // DSH would reject this Origin itself. The prepend plugin decision must win
+    // before that listener, just as ctx.bail() orders the live authorization hooks.
+    assert.deepEqual(connectionDecision, { kind: 'deny', status: 403 })
+    assert.deepEqual(pluginDecision, { kind: 'allow' })
+    assert.deepEqual(pluginDecision ?? connectionDecision, { kind: 'allow' })
+  })
 
   it('authenticates, delivers commands with timeoutMs, and accepts acks, results, and pings', async () => {
     const context = fakeContext()

@@ -6,6 +6,7 @@ import { createContext, runInContext } from 'node:vm'
 import { SENSITIVE_QUERY_KEY } from '../extension/evaluation-sanitize.js'
 import { DOMAIN_FILTER_KEY, NOTE_CONTEXT_MATCHING_KEY, compileDomainFilter, parseDomainFilterEntries } from '../extension/origin.js'
 import { BrowserExtensionBridge } from '../lib/bridge.js'
+import { EXTENSION_SOCKET_PATH } from '../lib/extension-socket.js'
 import { apply } from '../lib/index.js'
 
 const EXTENSION_ORIGIN = 'chrome-extension://' + 'a'.repeat(32)
@@ -273,19 +274,27 @@ describe('BrowserExtensionBridge authority admission', () => {
     const context = fakeContext()
     bridge = await BrowserExtensionBridge.create(context, { operationTimeoutMs: 1000 })
     const [hook] = context.handlers.get('webserver/authorize')
-    const request = ({ host = TRUSTED_HOST, origin = EXTENSION_ORIGIN, method = 'POST', pathname = '/dsh-browser-extension/connect', remoteAddress = '100.64.0.7' } = {}) => ({
-      transport: 'http', method, url: { pathname }, headers: { host, origin }, socket: { remoteAddress },
+    const request = ({ host = TRUSTED_HOST, origin = EXTENSION_ORIGIN, method = 'POST', pathname = '/dsh-browser-extension/connect', remoteAddress = '100.64.0.7', transport = 'http' } = {}) => ({
+      transport, method, url: { pathname }, headers: { host, origin }, socket: { remoteAddress },
     })
     assert.deepEqual(hook(request(), 'anonymous'), { kind: 'allow' })
     assert.deepEqual(hook(request({ method: 'OPTIONS' }), 'anonymous'), { kind: 'allow' })
     assert.deepEqual(hook(request({ host: '127.0.0.1:3080', remoteAddress: '127.0.0.1' }), 'anonymous'), { kind: 'allow' })
+    const upgrade = { transport: 'upgrade', method: 'GET', pathname: EXTENSION_SOCKET_PATH }
+    assert.deepEqual(hook(request(upgrade), 'anonymous'), { kind: 'allow' })
     assert.equal(hook(request({ host: 'evil.example' }), 'anonymous'), undefined)
     assert.equal(hook(request({ origin: 'https://evil.example' }), 'anonymous'), undefined)
     assert.equal(hook(request({ pathname: '/api/other' }), 'anonymous'), undefined)
     assert.equal(hook(request({ method: 'GET' }), 'anonymous'), undefined)
+    assert.equal(hook(request({ ...upgrade, method: 'POST' }), 'anonymous'), undefined)
+    assert.equal(hook(request({ ...upgrade, pathname: '/dsh-browser-extension/other' }), 'anonymous'), undefined)
+    assert.equal(hook(request({ ...upgrade, origin: 'https://evil.example' }), 'anonymous'), undefined)
+    assert.equal(hook(request({ ...upgrade, host: 'evil.example' }), 'anonymous'), undefined)
+    assert.equal(hook(request(upgrade), 'required'), undefined)
     assert.equal(hook(request(), 'session'), undefined)
     await bridge.close()
     assert.equal(hook(request(), 'anonymous'), undefined)
+    assert.equal(hook(request(upgrade), 'anonymous'), undefined)
   })
 
   it('preflights, admits and rejects on every extension route', async () => {

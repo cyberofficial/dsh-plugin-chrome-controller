@@ -14,6 +14,7 @@ import { connect as netConnect, createServer as createNetServer } from 'node:net
 import { Readable } from 'node:stream'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { afterEach, describe, it } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { createContext, runInContext } from 'node:vm'
 
 import { apply } from '../lib/index.js'
@@ -1982,7 +1983,7 @@ describe('popup Recovery UI contract', () => {
     const { execFile } = await import('node:child_process')
     const { promisify } = await import('node:util')
     const run = promisify(execFile)
-    await run(process.execPath, ['--check', new URL('popup.js', popupDir).pathname])
+    await run(process.execPath, ['--check', fileURLToPath(new URL('popup.js', popupDir))])
   })
 
   it('renders transport + counts, retries pending results, and resets the active tab', async () => {
@@ -2107,7 +2108,7 @@ describe('reliability documentation and release metadata', () => {
     const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
     const manifest = JSON.parse(await readFile(new URL('../extension/manifest.json', import.meta.url), 'utf8'))
     assert.equal(pkg.version, manifest.version, 'package.json and manifest.json versions match')
-    assert.equal(pkg.version, '0.2.2', 'target release version is 0.2.2')
+    assert.equal(pkg.version, '0.2.3', 'target release version is 0.2.3')
   })
 })
 
@@ -2168,7 +2169,7 @@ describe('extension manifest CSP for the WebSocket transport', () => {
 
   it('allows WebSocket and HTTP(S) sources for supported DSH origins while keeping script/object restrictions', async () => {
     const { manifest, policy, directives } = await manifestCsp()
-    assert.equal(manifest.version, '0.2.2')
+    assert.equal(manifest.version, '0.2.3')
     assert.equal(manifest.manifest_version, 3)
 
     const scriptSources = directives.get('script-src') ?? []
