@@ -14,6 +14,7 @@ import { connect as netConnect, createServer as createNetServer } from 'node:net
 import { Readable } from 'node:stream'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { afterEach, describe, it } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { createContext, runInContext } from 'node:vm'
 
 import { apply } from '../lib/index.js'
@@ -1982,7 +1983,7 @@ describe('popup Recovery UI contract', () => {
     const { execFile } = await import('node:child_process')
     const { promisify } = await import('node:util')
     const run = promisify(execFile)
-    await run(process.execPath, ['--check', new URL('popup.js', popupDir).pathname])
+    await run(process.execPath, ['--check', fileURLToPath(new URL('popup.js', popupDir))])
   })
 
   it('renders transport + counts, retries pending results, and resets the active tab', async () => {
