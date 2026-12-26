@@ -72,7 +72,7 @@ describe('dsh_browser_operation registration', () => {
     await withPlugin(async context => {
       const tool = context.registered.get('dsh_browser_operation')
       assert.ok(tool, 'dsh_browser_operation is registered')
-      assert.deepEqual(tool.parameters.properties.action.enum, ['status', 'list', 'wait', 'reset_tab', 'diagnostics'])
+      assert.deepEqual(tool.parameters.properties.action.enum, ['status', 'list', 'wait', 'reset_tab', 'restart_extension', 'diagnostics'])
       assert.equal(tool.parameters.properties.operationId.type, 'string')
       assert.equal(tool.parameters.properties.tabId.type, 'integer')
       assert.equal(tool.parameters.properties.timeoutMs.type, 'integer')
@@ -264,6 +264,15 @@ describe('dsh_browser_operation remote mapping', () => {
       assert.equal(resetCommand.timeoutMs, 30000)
       await respondOk(context, sessionToken, resetCommand, resetReply)
       assert.deepEqual(await resetPending, resetReply)
+
+      const restartPending = tool.execute({ action: 'restart_extension' }, exec())
+      const [restartCommand] = await nextCommands(context, sessionToken)
+      assert.equal(restartCommand.method, 'browser.restartExtension')
+      assert.deepEqual(restartCommand.params, {})
+      assert.equal(restartCommand.timeoutMs, 15000)
+      const restartReply = { ok: true, reloading: true, reloadDelayMs: 750 }
+      await respondOk(context, sessionToken, restartCommand, restartReply)
+      assert.deepEqual(await restartPending, restartReply)
     })
   })
 

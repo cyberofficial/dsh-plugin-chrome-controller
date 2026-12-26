@@ -17,7 +17,7 @@ const POPUP_IDS = [
   'note-mode', 'page-notes', 'all-notes', 'poi-feedback', 'poi-mode', 'page-pois', 'all-pois',
   'connection-panel', 'note-editor', 'all-notes-panel', 'poi-editor', 'all-pois-panel',
   'recovery-panel', 'recovery-transport', 'recovery-active', 'recovery-pending', 'recovery-total',
-  'recovery-retry', 'recovery-reset', 'recovery-feedback',
+  'recovery-retry', 'recovery-reset', 'recovery-restart', 'recovery-feedback',
 ]
 
 class FakeElement {
@@ -183,6 +183,8 @@ async function bootPopup({ background, activeTabs = [{ id: 42 }], tabsError } = 
   const chrome = {
     runtime: {
       lastError: undefined,
+      reloadCalls: [],
+      reload() { this.reloadCalls.push(true) },
       sendMessage(message, callback) {
         sent.push(clone(message))
         const handler = handlers.get(message.type)
@@ -274,6 +276,7 @@ test('popup.html adds an accessible Recovery section after the connection bar', 
   assert.match(POPUP_HTML, /<h2 id="recovery-title">Recovery<\/h2>/)
   assert.match(POPUP_HTML, /id="recovery-retry"[^>]*type="button"[^>]*disabled[^>]*>Retry pending results</)
   assert.match(POPUP_HTML, /id="recovery-reset"[^>]*type="button"[^>]*disabled[^>]*>Reset active tab</)
+  assert.match(POPUP_HTML, /id="recovery-restart"[^>]*type="button"[^>]*>Restart extension</)
   assert.match(POPUP_HTML, /id="recovery-feedback"[^>]*role="status"[^>]*hidden/)
   for (const label of ['Active operations', 'Pending results', 'Stored operations']) {
     assert.ok(POPUP_HTML.includes('<dt>' + label + '</dt>'), 'missing count label ' + label)
@@ -374,6 +377,15 @@ test('load: polling and disconnected states show the right transport', async () 
   assert.equal(offline.element('recovery-transport').textContent, 'Transport: none')
   assert.equal(offline.element('connect').hidden, false)
   assert.equal(offline.element('disconnect').hidden, true)
+})
+
+test('popup restart button reloads the extension directly without a recovery worker message', async () => {
+  const background = createBackground({ connected: true, transport: 'websocket' })
+  const popup = await bootPopup({ background })
+  assert.equal(popup.element('recovery-restart').disabled, false)
+  await popup.element('recovery-restart').click()
+  assert.equal(popup.chrome.runtime.reloadCalls.length, 1)
+  assert.equal(popup.countSent('DSH_RECOVERY_RESTART'), 0)
 })
 
 test('legacy background: old status shape works and missing recovery messages are reported clearly', async t => {

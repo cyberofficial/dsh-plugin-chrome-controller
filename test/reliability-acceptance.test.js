@@ -1617,7 +1617,7 @@ describe('dsh_browser_operation tool contract', () => {
       assert.ok(description.toLowerCase().includes(term.toLowerCase()), 'description mentions ' + term)
     }
     const props = tool.parameters.properties
-    assert.deepEqual(props.action.enum, ['status', 'list', 'wait', 'reset_tab', 'diagnostics'])
+    assert.deepEqual(props.action.enum, ['status', 'list', 'wait', 'reset_tab', 'restart_extension', 'diagnostics'])
     assert.equal(props.action.required, undefined, 'action is optional with default status')
     assert.equal(props.operationId.type, 'string')
     assert.equal(props.tabId.type, 'integer')

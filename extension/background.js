@@ -485,7 +485,11 @@ const RECOVERY_COMMAND_METHODS = new Set([
   'browser.operationList',
   'browser.operationDiagnostics',
   'browser.resetTab',
+  'browser.restartExtension',
 ])
+const EXTENSION_RESTART_WANTED_KEY = 'dshBrowserExtensionRestartWanted'
+const EXTENSION_RELOAD_DELAY_MS = 750
+let extensionReloadScheduled = false
 const STARTUP_INTERRUPTED_MESSAGE = 'The Chrome extension service worker restarted before this operation finished; the action may still have completed. Call dsh_browser_operation with action "status" and this operationId before retrying.'
 const RESET_INTERRUPTED_MESSAGE = 'The Chrome browser operation was interrupted because the tab was reset; the action may still have completed. Call dsh_browser_operation with action "status" before retrying.'
 const TAB_CLOSED_INTERRUPTED_MESSAGE = 'The Chrome browser operation was interrupted because the tab was closed.'
@@ -2329,8 +2333,47 @@ function isTrackedOperationRecord(record) {
   return isRecord(record) && typeof record.id === 'string' && !isRecoveryCommand(record.method)
 }
 
+async function restartExtensionRuntime() {
+  if (extensionReloadScheduled) {
+    return { ok: true, reloading: true, duplicate: true, reloadDelayMs: EXTENSION_RELOAD_DELAY_MS }
+  }
+  extensionReloadScheduled = true
+  recordDiagnostic('runtime-reload-requested', { detail: 'host' })
+  try {
+    await chrome.storage?.local?.set?.({ [EXTENSION_RESTART_WANTED_KEY]: true })
+  } catch {}
+  startReliabilityTimer(() => {
+    try {
+      chrome.runtime.reload()
+    } catch (error) {
+      recordDiagnostic('runtime-reload-failed', { detail: safeErrorText(error) })
+    }
+  }, EXTENSION_RELOAD_DELAY_MS)
+  return {
+    ok: true,
+    reloading: true,
+    reloadDelayMs: EXTENSION_RELOAD_DELAY_MS,
+    preserved: ['settings', 'pairing', 'ledger', 'outbox'],
+  }
+}
+
+async function consumeExtensionRestartWanted() {
+  try {
+    const stored = await chrome.storage?.local?.get?.(EXTENSION_RESTART_WANTED_KEY)
+    if (stored?.[EXTENSION_RESTART_WANTED_KEY] !== true) return
+    try {
+      await chrome.storage?.local?.remove?.(EXTENSION_RESTART_WANTED_KEY)
+    } catch {}
+    recordDiagnostic('startup-recovery', { detail: 'extension-restart' })
+    if (activeSession === undefined && reconnectWanted !== true) startConfiguredConnection()
+  } catch (error) {
+    recordDiagnostic('startup-error', { detail: 'restart-wanted: ' + safeErrorText(error) })
+  }
+}
+
 async function runRecoveryCommand(method, params, signal) {
   signal?.throwIfAborted?.()
+  if (method === 'browser.restartExtension') return restartExtensionRuntime()
   if (method === 'browser.operationDiagnostics') {
     let limit = 100
     if (params?.limit !== undefined) {
@@ -3756,6 +3799,7 @@ async function initializeReliability() {
       recordDiagnostic('startup-error', { detail: 'restoreSession: ' + safeErrorText(error) })
     }
     if (activeSession !== undefined) maybeStartWebSocket(activeSession)
+    await consumeExtensionRestartWanted()
   })().catch(error => {
     recordDiagnostic('startup-error', { detail: safeErrorText(error) })
   })

@@ -124,7 +124,7 @@ function makeLedgerAdapter(realLedger) {
 async function createHarness(options = {}) {
   const ledger = options.ledger ?? await openOperationLedger({ storage: createMemoryLedgerStorage() })
   const adapter = makeLedgerAdapter(ledger)
-  const calls = { fetch: [], attach: [], detach: [], sendCommand: [], tabsQuery: 0, tabsGet: [] }
+  const calls = { fetch: [], attach: [], detach: [], sendCommand: [], reload: [], tabsQuery: 0, tabsGet: [] }
   const tabs = options.tabs ?? [{ id: 7, windowId: 1, active: true, title: 'Example', url: 'https://example.test/' }]
   const alarms = new Map()
   let fetchHandler = options.fetch ?? (async () => jsonResponse({ ok: true, status: 'resolved' }))
@@ -141,6 +141,7 @@ async function createHarness(options = {}) {
   const chrome = {
     runtime: {
       id: 'test-extension',
+      reload() { calls.reload.push(true) },
       async getPlatformInfo() { return { os: 'linux', arch: 'x86-64' } },
     },
     storage: {
@@ -547,6 +548,19 @@ describe('tab operation recovery and watchdogs', () => {
       assert.equal(idleAgain.released, 0)
       assert.equal(idleAgain.aborted, 0)
       assert.equal(idleAgain.debuggerDetached, false)
+    } finally {
+      await harness.cleanup()
+    }
+  })
+
+  it('restartExtension is an allowed recovery command and schedules runtime.reload', async () => {
+    const harness = await createHarness()
+    try {
+      const result = await harness.api.runRecoveryCommand('browser.restartExtension', {})
+      assert.equal(result.ok, true)
+      assert.equal(result.reloading, true)
+      assert.equal(result.reloadDelayMs, 750)
+      await waitFor(() => harness.calls.reload.length === 1, 'runtime.reload call', 2000)
     } finally {
       await harness.cleanup()
     }

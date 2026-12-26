@@ -16,7 +16,17 @@ const recoveryPendingCount = document.querySelector('#recovery-pending')
 const recoveryTotalCount = document.querySelector('#recovery-total')
 const recoveryRetryButton = document.querySelector('#recovery-retry')
 const recoveryResetButton = document.querySelector('#recovery-reset')
+const recoveryRestartButton = document.querySelector('#recovery-restart')
 const recoveryFeedback = document.querySelector('#recovery-feedback')
+
+recoveryRestartButton.addEventListener('click', () => {
+  try {
+    setRecoveryFeedback('Restarting extension...', 'info')
+    chrome.runtime.reload()
+  } catch (error) {
+    setRecoveryFeedback('Restart failed: ' + errorMessage(error) + '. Open chrome://extensions and click Reload.', 'error')
+  }
+})
 
 function sendMessage(message) {
   return new Promise((resolve, reject) => {
