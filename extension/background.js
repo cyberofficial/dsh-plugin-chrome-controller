@@ -722,7 +722,9 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
 })
 
 const KEYS = {
-  Enter: { key: 'Enter', code: 'Enter', virtualKey: 13 },
+  // Rich text editors such as Google Sheets need Enter's generated character
+  // on the translated keyDown path to recognize the commit key.
+  Enter: { key: 'Enter', code: 'Enter', virtualKey: 13, text: '\r' },
   Tab: { key: 'Tab', code: 'Tab', virtualKey: 9 },
   Escape: { key: 'Escape', code: 'Escape', virtualKey: 27 },
   Backspace: { key: 'Backspace', code: 'Backspace', virtualKey: 8 },
