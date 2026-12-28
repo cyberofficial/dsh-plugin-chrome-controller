@@ -2350,6 +2350,7 @@ async function restartExtensionRuntime(reason = 'host') {
     await chrome.storage?.local?.set?.({
         [EXTENSION_RESTART_WANTED_KEY]: true,
         [LAST_RESTART_KEY]: { at: Date.now(), reason: restartReason },
+        [RECONNECT_WANTED_KEY]: true,
       })
   } catch {}
   startReliabilityTimer(() => {
@@ -2433,9 +2434,9 @@ async function checkIdleWatchdog() {
     if (settings.idleRestartEnabled !== true) return
     if (settings.autoConnect !== true) return
     if (!PAIRING_CODE_PATTERN.test(settings.pairingCode)) return
-    // Paired + auto-connect, but neither connected nor trying to reconnect means
-    // the user explicitly disconnected for this session.
-    if (activeSession === undefined && reconnectWanted !== true) return
+    // No live session/token: a full reload cannot repair a refused/restarted host and would
+    // reset reconnect backoff; the reconnect alarm + re-pair path owns recovery. Explicit Disconnect also lands here.
+    if (activeSession === undefined) { recordDiagnostic('idle-watchdog-hold', { detail: 'disconnected; reconnect owns recovery' }); return }
 
     // Do not reload while a command is actively queued or running. Pending results
     // are durable in the outbox and survive the reload; an unreadable ledger fails

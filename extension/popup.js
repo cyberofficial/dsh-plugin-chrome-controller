@@ -119,6 +119,10 @@ function renderNextRestart() {
     recoveryNextRestart.textContent = 'Waiting for ' + (Number(w.activeOperations) || 0) + ' active operation(s)'
     return
   }
+  if (w.connected !== true) {
+    recoveryNextRestart.textContent = 'Reconnecting...'
+    return
+  }
   const deadline = (Number(w.lastCommandAt) || Date.now()) + (Number(w.minutes) || 2) * 60000
   const remaining = deadline - Date.now()
   if (remaining <= 0) {
@@ -129,7 +133,7 @@ function renderNextRestart() {
 }
 
 if (typeof setInterval === 'function') {
-  try { setInterval(() => { try { renderNextRestart() } catch {} }, 1000) } catch {}
+  let idleTickCount = 0; try { setInterval(() => { try { renderNextRestart(); idleTickCount += 1; if (idleTickCount % 3 === 0 && !recoveryBusy) { void refreshStatus(); void refreshRecovery() } } catch {} }, 1000) } catch {}
 }
 
 function renderRecoveryState(state) {
