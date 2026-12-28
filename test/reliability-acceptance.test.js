@@ -2179,11 +2179,14 @@ describe('extension manifest CSP for the WebSocket transport', () => {
     assert.ok(objectSources.includes("'none'"), 'object-src stays none')
 
     const connectSources = directives.get('connect-src') ?? []
+      for (const invalid of ['http://[::1]:*', 'https://[::1]:*', 'ws://[::1]:*', 'wss://[::1]:*']) {
+        assert.ok(!connectSources.includes(invalid), 'connect-src omits Chrome-invalid bracketed IPv6 source ' + invalid)
+      }
     assert.ok(connectSources.includes("'self'"), 'connect-src keeps self')
     for (const required of [
       'http://127.0.0.1:*', 'https://127.0.0.1:*', 'ws://127.0.0.1:*', 'wss://127.0.0.1:*',
       'http://localhost:*', 'https://localhost:*', 'ws://localhost:*', 'wss://localhost:*',
-      'http://[::1]:*', 'https://[::1]:*', 'ws://[::1]:*', 'wss://[::1]:*',
+      
       'https:', 'wss:',
     ]) {
       assert.ok(connectSources.includes(required), 'connect-src includes ' + required + ' in: ' + policy)
@@ -2192,8 +2195,8 @@ describe('extension manifest CSP for the WebSocket transport', () => {
     const plaintextWsSources = connectSources.filter(source => source.toLowerCase().startsWith('ws://'))
     assert.deepEqual(
       [...plaintextWsSources].sort(),
-      ['ws://127.0.0.1:*', 'ws://localhost:*', 'ws://[::1]:*'].sort(),
-      'plaintext ws is loopback-only (127.0.0.1, localhost, [::1])',
+      ['ws://127.0.0.1:*', 'ws://localhost:*'].sort(),
+      'plaintext ws is loopback-only (127.0.0.1, localhost); bracketed IPv6 is not a valid CSP host-source',
     )
     assert.ok(!connectSources.includes('ws:'), 'no blanket ws: source')
     assert.ok(!connectSources.includes('http:'), 'no blanket http: source')
@@ -2203,10 +2206,20 @@ describe('extension manifest CSP for the WebSocket transport', () => {
     // The actual socket URLs the extension client builds for supported origins must be allowed.
     const { extensionSocketUrl } = await importModule('../extension/extension-socket-client.js')
     const { normalizeDshOrigin, DEFAULT_DSH_ORIGIN } = await importModule('../extension/origin.js')
+      // Cleartext IPv6 literal loopback is accepted by origin normalization and builds a
+      // ws://[::1] URL, but Chrome cannot grant it in extension_pages CSP: the bracketed
+      // host-source is invalid and ignored. Use http://localhost (localhost resolves to ::1).
+      assert.equal(normalizeDshOrigin('http://[::1]:3080'), 'http://[::1]:3080', 'origin normalization still accepts IPv6 loopback')
+      assert.equal(extensionSocketUrl('http://[::1]:3080'), 'ws://[::1]:3080/dsh-browser-extension/socket')
+      assert.equal(cspAllowsUrl(connectSources, 'ws://[::1]:3080/dsh-browser-extension/socket'), false, 'cleartext bracketed IPv6 ws is not CSP-grantable; use ws://localhost')
+      assert.equal(cspAllowsUrl(connectSources, 'http://[::1]:3080/dsh-browser-extension/poll'), false, 'cleartext bracketed IPv6 http is not CSP-grantable; use http://localhost')
+      // Secure IPv6 is allowed by the broad scheme sources.
+      assert.equal(cspAllowsUrl(connectSources, 'wss://[::1]:3443/dsh-browser-extension/socket'), true, 'wss: scheme source allows secure IPv6 WebSocket')
+      assert.equal(cspAllowsUrl(connectSources, 'https://[::1]:3443/dsh-browser-extension/poll'), true, 'https: scheme source allows secure IPv6 HTTP')
     const origins = [
       DEFAULT_DSH_ORIGIN,
       'http://localhost:3080',
-      'http://[::1]:3080',
+      
       'https://dsh.example.ts.net',
       'https://127.0.0.1:3443',
       'https://localhost:3443',
@@ -2229,7 +2242,7 @@ describe('extension manifest CSP for the WebSocket transport', () => {
     for (const socketUrl of [
       'ws://127.0.0.1:3080/dsh-browser-extension/socket',
       'ws://localhost:3080/dsh-browser-extension/socket',
-      'ws://[::1]:3080/dsh-browser-extension/socket',
+      
       'wss://dsh.example.ts.net/dsh-browser-extension/socket',
       'wss://[::1]:3443/dsh-browser-extension/socket',
     ]) {
