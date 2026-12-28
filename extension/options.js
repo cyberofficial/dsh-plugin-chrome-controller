@@ -18,6 +18,14 @@ const CLIPBOARD_SETTINGS_KEY = 'dshBrowserClipboardSettings'
 const UNSAFE_DOWNLOADS_SETTINGS_KEY = 'dshBrowserUnsafeDownloadsSettings'
 const PAIRING_SETTINGS_PATH = '/api/dsh-browser-extension/pairing'
 const PAIRING_CODE_PATTERN = /^[A-Za-z0-9_-]{24}$/u
+const DEFAULT_IDLE_RESTART_MINUTES = 2
+const MIN_IDLE_RESTART_MINUTES = 2
+const MAX_IDLE_RESTART_MINUTES = 10
+function normalizeIdleRestartMinutes(value) {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return DEFAULT_IDLE_RESTART_MINUTES
+  return Math.min(MAX_IDLE_RESTART_MINUTES, Math.max(MIN_IDLE_RESTART_MINUTES, Math.round(n)))
+}
 const TYPE_FAST_UNREADABLE_MESSAGE = 'Could not load the fast typing setting. Reload this page before changing it.'
 
 const DEFAULTS = {
@@ -182,6 +190,8 @@ const originInput = document.querySelector('#dsh-origin')
 const pairingCodeInput = document.querySelector('#dsh-pairing-code')
 const pairingPageNode = document.querySelector('#pairing-page-url')
 const autoConnectInput = document.querySelector('#dsh-autoconnect')
+const idleRestartEnabledInput = document.querySelector('#idle-restart-enabled')
+const idleRestartMinutesInput = document.querySelector('#idle-restart-minutes')
 const connectionStatusNode = document.querySelector('#connection-status')
 const domainFilterForm = document.querySelector('#domain-filter-form')
 const domainFilterMode = document.querySelector('#domain-filter-mode')
@@ -854,10 +864,15 @@ async function initialize() {
     savedPairingCode = typeof code === 'string' ? code : ''
     pairingCodeInput.placeholder = savedPairingCode === '' ? 'Paste the code from DSH Web' : 'Saved code (leave blank to keep)'
     autoConnectInput.checked = connection?.[CONNECTION_SETTINGS_KEY]?.autoConnect !== false
+    const connectionSettings = connection?.[CONNECTION_SETTINGS_KEY]
+    idleRestartEnabledInput.checked = connectionSettings?.idleRestartEnabled !== false
+    idleRestartMinutesInput.value = String(normalizeIdleRestartMinutes(connectionSettings?.idleRestartMinutes))
   } catch {
     originInput.value = DEFAULT_DSH_ORIGIN
     savedPairingCode = ''
     autoConnectInput.checked = true
+    idleRestartEnabledInput.checked = true
+    idleRestartMinutesInput.value = String(DEFAULT_IDLE_RESTART_MINUTES)
   }
   try {
     const stored = (await chrome.storage.local.get(DOMAIN_FILTER_KEY))[DOMAIN_FILTER_KEY]
@@ -1181,7 +1196,10 @@ connectionForm.addEventListener('submit', async event => {
   pairingCodeInput.setCustomValidity('')
   try {
     await chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' })
-    await chrome.storage.local.set({ [CONNECTION_SETTINGS_KEY]: { origin, pairingCode, autoConnect: autoConnectInput.checked } })
+    const idleRestartEnabled = idleRestartEnabledInput.checked
+    const idleRestartMinutes = normalizeIdleRestartMinutes(idleRestartMinutesInput.value)
+    idleRestartMinutesInput.value = String(idleRestartMinutes)
+    await chrome.storage.local.set({ [CONNECTION_SETTINGS_KEY]: { origin, pairingCode, autoConnect: autoConnectInput.checked, idleRestartEnabled, idleRestartMinutes } })
     savedPairingCode = pairingCode
     pairingCodeInput.value = ''
     pairingCodeInput.placeholder = pairingCode === '' ? 'Paste the code from DSH Web' : 'Saved code (leave blank to keep)'

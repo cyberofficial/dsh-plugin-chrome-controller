@@ -18,10 +18,14 @@ const recoveryRetryButton = document.querySelector('#recovery-retry')
 const recoveryResetButton = document.querySelector('#recovery-reset')
 const recoveryRestartButton = document.querySelector('#recovery-restart')
 const recoveryFeedback = document.querySelector('#recovery-feedback')
+const recoveryLastRestartAt = document.querySelector('#recovery-last-restart-at')
+const recoveryNextRestart = document.querySelector('#recovery-next-restart')
+const LAST_RESTART_KEY = 'dshBrowserLastRestart'
 
 recoveryRestartButton.addEventListener('click', () => {
   try {
     setRecoveryFeedback('Restarting extension...', 'info')
+    try { chrome.storage?.local?.set?.({ [LAST_RESTART_KEY]: { at: Date.now(), reason: 'manual' } })?.catch?.(() => {}) } catch {}
     chrome.runtime.reload()
   } catch (error) {
     setRecoveryFeedback('Restart failed: ' + errorMessage(error) + '. Open chrome://extensions and click Reload.', 'error')
@@ -67,6 +71,7 @@ let activeTabId
 let recoveryBusy = false
 let recoveryAvailable = false
 let currentConnection = { connected: false, transport: undefined }
+let watchdogState = null
 
 function countValue(value) {
   if (Number.isInteger(value)) return value
@@ -92,6 +97,41 @@ function clearRecoveryCounts() {
   recoveryTotalCount.textContent = '—'
 }
 
+function formatIdleCountdown(remainingMs) {
+  const totalSeconds = Math.max(0, Math.ceil(remainingMs / 1000))
+  const minutes = Math.floor(totalSeconds / 60)
+  const seconds = totalSeconds % 60
+  return minutes + ':' + String(seconds).padStart(2, '0')
+}
+
+function renderNextRestart() {
+  if (!recoveryNextRestart) return
+  const w = watchdogState
+  if (!w || w.enabled === false) {
+    recoveryNextRestart.textContent = 'Off'
+    return
+  }
+  if (w.armed !== true) {
+    recoveryNextRestart.textContent = 'Paused'
+    return
+  }
+  if (w.busy === true) {
+    recoveryNextRestart.textContent = 'Waiting for ' + (Number(w.activeOperations) || 0) + ' active operation(s)'
+    return
+  }
+  const deadline = (Number(w.lastCommandAt) || Date.now()) + (Number(w.minutes) || 2) * 60000
+  const remaining = deadline - Date.now()
+  if (remaining <= 0) {
+    recoveryNextRestart.textContent = 'Restarting...'
+    return
+  }
+  recoveryNextRestart.textContent = formatIdleCountdown(remaining)
+}
+
+if (typeof setInterval === 'function') {
+  try { setInterval(() => { try { renderNextRestart() } catch {} }, 1000) } catch {}
+}
+
 function renderRecoveryState(state) {
   const connected = state?.connected === true
   const active = Array.isArray(state?.active) ? state.active : []
@@ -102,6 +142,8 @@ function renderRecoveryState(state) {
   recoveryActiveCount.textContent = String(active.length)
   recoveryPendingCount.textContent = String(pending.length)
   recoveryTotalCount.textContent = String(total ?? active.length + pending.length)
+  watchdogState = state?.idleWatchdog ?? null
+  renderNextRestart()
 }
 
 function updateRecoveryButtons() {
@@ -170,10 +212,33 @@ async function refreshStatus() {
   }
 }
 
+function formatLastRestart(value) {
+  const at = value && typeof value === 'object' ? value.at : value
+  if (typeof at !== 'number' || !Number.isFinite(at)) return 'No recorded restart'
+  const when = new Date(at)
+  if (Number.isNaN(when.getTime())) return 'No recorded restart'
+  const reason = value && typeof value === 'object' ? value.reason : undefined
+  const reasonLabel = reason === 'idle-watchdog' ? 'automatic idle restart'
+    : reason === 'manual' ? 'manual restart'
+    : reason === 'host' ? 'requested from DSH' : undefined
+  return when.toLocaleString() + (reasonLabel ? ' (' + reasonLabel + ')' : '')
+}
+
+async function refreshLastRestart() {
+  if (!recoveryLastRestartAt) return
+  try {
+    const stored = await chrome.storage?.local?.get?.(LAST_RESTART_KEY)
+    recoveryLastRestartAt.textContent = formatLastRestart(stored?.[LAST_RESTART_KEY])
+  } catch {
+    recoveryLastRestartAt.textContent = 'No recorded restart'
+  }
+}
+
 async function refreshAll() {
   await refreshStatus()
   await refreshRecovery()
   await refreshActiveTab()
+  void refreshLastRestart()
 }
 
 async function initializeRecovery() {

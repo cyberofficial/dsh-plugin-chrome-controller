@@ -402,6 +402,7 @@ textarea {
   font-variant-numeric: tabular-nums;
 }
 
+.recovery-last-restart, .recovery-next-restart { margin: 8px 0 0; font-size: 12px; opacity: 0.85; }
 .recovery-actions {
   display: flex;
   flex-wrap: wrap;

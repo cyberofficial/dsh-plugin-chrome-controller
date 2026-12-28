@@ -490,6 +490,12 @@ const RECOVERY_COMMAND_METHODS = new Set([
 const EXTENSION_RESTART_WANTED_KEY = 'dshBrowserExtensionRestartWanted'
 const EXTENSION_RELOAD_DELAY_MS = 750
 let extensionReloadScheduled = false
+const LAST_RESTART_KEY = 'dshBrowserLastRestart'
+const IDLE_WATCHDOG_ALARM = 'dsh-browser-idle-watchdog'
+const IDLE_WATCHDOG_ALARM_PERIOD_MINUTES = 0.5
+const DEFAULT_IDLE_RESTART_MINUTES = 2
+const MIN_IDLE_RESTART_MINUTES = 2
+const MAX_IDLE_RESTART_MINUTES = 10
 const STARTUP_INTERRUPTED_MESSAGE = 'The Chrome extension service worker restarted before this operation finished; the action may still have completed. Call dsh_browser_operation with action "status" and this operationId before retrying.'
 const RESET_INTERRUPTED_MESSAGE = 'The Chrome browser operation was interrupted because the tab was reset; the action may still have completed. Call dsh_browser_operation with action "status" before retrying.'
 const TAB_CLOSED_INTERRUPTED_MESSAGE = 'The Chrome browser operation was interrupted because the tab was closed.'
@@ -2333,14 +2339,18 @@ function isTrackedOperationRecord(record) {
   return isRecord(record) && typeof record.id === 'string' && !isRecoveryCommand(record.method)
 }
 
-async function restartExtensionRuntime() {
+async function restartExtensionRuntime(reason = 'host') {
   if (extensionReloadScheduled) {
     return { ok: true, reloading: true, duplicate: true, reloadDelayMs: EXTENSION_RELOAD_DELAY_MS }
   }
   extensionReloadScheduled = true
-  recordDiagnostic('runtime-reload-requested', { detail: 'host' })
+  const restartReason = typeof reason === 'string' && reason !== '' ? reason : 'host'
+  recordDiagnostic('runtime-reload-requested', { detail: restartReason })
   try {
-    await chrome.storage?.local?.set?.({ [EXTENSION_RESTART_WANTED_KEY]: true })
+    await chrome.storage?.local?.set?.({
+        [EXTENSION_RESTART_WANTED_KEY]: true,
+        [LAST_RESTART_KEY]: { at: Date.now(), reason: restartReason },
+      })
   } catch {}
   startReliabilityTimer(() => {
     try {
@@ -2368,6 +2378,92 @@ async function consumeExtensionRestartWanted() {
     if (activeSession === undefined && reconnectWanted !== true) startConfiguredConnection()
   } catch (error) {
     recordDiagnostic('startup-error', { detail: 'restart-wanted: ' + safeErrorText(error) })
+  }
+}
+
+let lastCommandAt = Date.now()
+let idleWatchdogChecking = false
+
+function normalizeIdleRestartMinutes(value) {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return DEFAULT_IDLE_RESTART_MINUTES
+  return Math.min(MAX_IDLE_RESTART_MINUTES, Math.max(MIN_IDLE_RESTART_MINUTES, Math.round(n)))
+}
+
+async function idleWatchdogSnapshot(activeCount = 0) {
+  const settings = await readConnectionSettings().catch(() => undefined)
+  if (settings === undefined) {
+    return { enabled: false, armed: false, busy: activeCount > 0, activeOperations: activeCount, minutes: DEFAULT_IDLE_RESTART_MINUTES, lastCommandAt }
+  }
+  const enabled = settings.idleRestartEnabled === true
+  const paired = PAIRING_CODE_PATTERN.test(settings.pairingCode)
+  const armed = enabled && settings.autoConnect === true && paired &&
+    (activeSession !== undefined || reconnectWanted === true)
+  return {
+    enabled,
+    armed,
+    busy: activeCount > 0,
+    activeOperations: activeCount,
+    minutes: settings.idleRestartMinutes,
+    lastCommandAt,
+    connected: activeSession !== undefined,
+  }
+}
+
+function noteCommandActivity() {
+  lastCommandAt = Date.now()
+}
+
+async function ensureIdleWatchdogAlarm() {
+  try {
+    if (await chrome.alarms.get(IDLE_WATCHDOG_ALARM) === undefined) {
+      await chrome.alarms.create(IDLE_WATCHDOG_ALARM, { periodInMinutes: IDLE_WATCHDOG_ALARM_PERIOD_MINUTES })
+    }
+  } catch {
+    // Best effort: the reconnect/keepalive/outbox alarms still cover recovery.
+  }
+}
+
+async function checkIdleWatchdog() {
+  if (idleWatchdogChecking) return
+  idleWatchdogChecking = true
+  try {
+    const settings = await readConnectionSettings().catch(() => undefined)
+    if (settings === undefined) return
+    if (settings.idleRestartEnabled !== true) return
+    if (settings.autoConnect !== true) return
+    if (!PAIRING_CODE_PATTERN.test(settings.pairingCode)) return
+    // Paired + auto-connect, but neither connected nor trying to reconnect means
+    // the user explicitly disconnected for this session.
+    if (activeSession === undefined && reconnectWanted !== true) return
+
+    // Do not reload while a command is actively queued or running. Pending results
+    // are durable in the outbox and survive the reload; an unreadable ledger fails
+    // closed rather than risking an interrupted operation.
+    let activeOperations = 0
+    try {
+      const summary = await operationStatusSummary()
+      activeOperations = Number(summary?.operations?.active) || 0
+    } catch {
+      activeOperations = 1
+    }
+    if (activeOperations > 0) {
+      lastCommandAt = Date.now()
+      return
+    }
+
+    const thresholdMs = settings.idleRestartMinutes * 60_000
+    const idleMs = Date.now() - lastCommandAt
+    if (idleMs < thresholdMs) return
+
+    recordDiagnostic('idle-watchdog-restart', {
+      detail: 'no command for ' + Math.round(idleMs / 1000) + 's (threshold ' + settings.idleRestartMinutes + 'm)',
+    })
+    await restartExtensionRuntime('idle-watchdog')
+  } catch (error) {
+    recordDiagnostic('idle-watchdog-error', { detail: safeErrorText(error) })
+  } finally {
+    idleWatchdogChecking = false
   }
 }
 
@@ -2473,6 +2569,7 @@ async function recoveryStateSnapshot() {
     active,
     pendingDelivery,
     totalStored: records.length,
+    idleWatchdog: await idleWatchdogSnapshot(active.length),
   }
 }
 
@@ -3378,6 +3475,7 @@ async function markBrowserOperationInterrupted(ledger, id, method, error) {
 
 async function receiveBrowserCommand(session, command, options = {}) {
   const transport = options.transport === 'websocket' ? 'websocket' : 'poll'
+  noteCommandActivity()
   // Ack on receipt: over WS immediately, or in the next poll body.
   if (isRecord(command) && typeof command.id === 'string') acknowledgeIncomingCommand(command.id, transport)
   if (!isRecord(command) || typeof command.id !== 'string' || typeof command.method !== 'string'
@@ -3648,6 +3746,8 @@ async function readConnectionSettings() {
     origin,
     pairingCode: typeof settings?.pairingCode === 'string' ? settings.pairingCode.trim() : '',
     autoConnect: settings?.autoConnect !== false,
+    idleRestartEnabled: settings?.idleRestartEnabled !== false,
+    idleRestartMinutes: normalizeIdleRestartMinutes(settings?.idleRestartMinutes),
   }
 }
 
@@ -17847,6 +17947,7 @@ void (async () => {
   // storage failure while expiring must not leave the alarm missing.
   await expireCaptureCleanups().catch(() => {})
   await ensureCaptureCleanupAlarm().catch(() => {})
+  await ensureIdleWatchdogAlarm().catch(() => {})
 })()
 // On Chrome versions that expose this event, it also covers re-enabling an extension.
 chrome.runtime.onExtensionLoaded?.addListener(startConfiguredConnection)
@@ -17862,6 +17963,10 @@ chrome.alarms.onAlarm.addListener(alarm => {
   }
   if (alarm.name === RECONNECT_ALARM) {
     void restoreSession().then(() => attemptAutoReconnect()).catch(() => {})
+    return
+  }
+  if (alarm.name === IDLE_WATCHDOG_ALARM) {
+    void checkIdleWatchdog().catch(() => {})
     return
   }
   if (alarm.name !== KEEPALIVE_ALARM) return

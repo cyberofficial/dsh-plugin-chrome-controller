@@ -49,6 +49,14 @@
                 <p>In DSH Web, open Settings, then Chrome browser. After rotating the code there, paste the replacement here. The setup page is <code id="pairing-page-url"></code>.</p>
               </details>
               <label class="check"><input id="dsh-autoconnect" type="checkbox"> Connect automatically when Chrome starts, when the extension reloads, and after interruptions</label>
+              <label class="check"><input id="idle-restart-enabled" type="checkbox" checked> Automatically restart the extension when no commands arrive</label>
+              <div class="settings-grid">
+                <div class="setting">
+                  <label for="idle-restart-minutes">Idle restart time, in minutes (2-10)</label>
+                  <input id="idle-restart-minutes" type="number" inputmode="numeric" min="2" max="10" step="1" value="2" aria-describedby="idle-restart-help">
+                  <p id="idle-restart-help">Watchdog for a stuck command connection. When no browser command arrives for this long, the extension reloads itself to reconnect. It does not restart while a command is running, and an explicit Disconnect is respected. The popup Recovery panel shows the last restart time and cause.</p>
+                </div>
+              </div>
               <div class="actions">
                 <button type="submit" class="primary">Save connection</button>
                 <p id="connection-status" class="status" role="status" aria-live="polite"></p>
