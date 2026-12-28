@@ -119,10 +119,7 @@ function renderNextRestart() {
     recoveryNextRestart.textContent = 'Waiting for ' + (Number(w.activeOperations) || 0) + ' active operation(s)'
     return
   }
-  if (w.connected !== true) {
-    recoveryNextRestart.textContent = 'Reconnecting...'
-    return
-  }
+  
   const deadline = (Number(w.lastCommandAt) || Date.now()) + (Number(w.minutes) || 2) * 60000
   const remaining = deadline - Date.now()
   if (remaining <= 0) {

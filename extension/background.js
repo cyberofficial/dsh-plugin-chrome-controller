@@ -2434,9 +2434,9 @@ async function checkIdleWatchdog() {
     if (settings.idleRestartEnabled !== true) return
     if (settings.autoConnect !== true) return
     if (!PAIRING_CODE_PATTERN.test(settings.pairingCode)) return
-    // No live session/token: a full reload cannot repair a refused/restarted host and would
-    // reset reconnect backoff; the reconnect alarm + re-pair path owns recovery. Explicit Disconnect also lands here.
-    if (activeSession === undefined) { recordDiagnostic('idle-watchdog-hold', { detail: 'disconnected; reconnect owns recovery' }); return }
+    // Explicit Disconnect: no session and no reconnect intent (autoConnect off / unpaired filtered above).
+    // When reconnect is wanted but the host/plugin is down, do not hold: the idle timer still restarts on schedule.
+    if (activeSession === undefined && reconnectWanted !== true) return
 
     // Do not reload while a command is actively queued or running. Pending results
     // are durable in the outbox and survive the reload; an unreadable ledger fails
