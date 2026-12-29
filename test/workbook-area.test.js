@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { describe, it } from 'node:test'
-import { applyPlugin, dispose, pairAndAnswer } from './helpers/plugin-harness.js'
+import { applyPlugin, call, dispose, pairAndAnswer, PAIRING_KEY } from './helpers/plugin-harness.js'
 import {
   DEFAULT_WORKBOOK_AREA_CELLS, LARGE_WORKBOOK_AREA_CELL_THRESHOLD, MAX_WORKBOOK_AREA_COLUMNS,
   MAX_WORKBOOK_AREA_ROWS, MAX_WORKBOOK_AREA_SETTING_CELLS, formatWorkbookAreaScanEstimate,
@@ -34,7 +34,7 @@ function extractAreaFunction(name) {
   while ((match = re.exec(source)) !== null) {
     if (match[2] === name) return match[0]
   }
-  assert.fail(name + ' is present in background.js')
+  assert.fail('Missing workbook area function in background.js: ' + name)
 }
 
 function backgroundConstant(name) {
@@ -108,27 +108,6 @@ function skillAreaRow() {
   return line
 }
 
-const AREA_PARAM_NAMES = [
-  'runInFrame',
-  'pressKey',
-  'delay',
-  'frameWorkbookNavigationPayload',
-  'selectWorkbookCellWithRetry',
-  'KEYS',
-  'EXCEL_GRID_KEYBOARD_ID',
-  'DEFAULT_WORKBOOK_AREA_CELLS',
-  'LARGE_WORKBOOK_AREA_CELL_THRESHOLD',
-  'MAX_WORKBOOK_AREA_ROWS',
-  'MAX_WORKBOOK_AREA_COLUMNS',
-  'MAX_WORKBOOK_AREA_SETTING_CELLS',
-  'MAX_WORKBOOK_AREA_CELL_CHARS',
-  'formatWorkbookAreaScanEstimate',
-  'MAX_WORKBOOK_AREA_SCAN_MS',
-  'WORKBOOK_AREA_POLL_MS',
-  'WORKBOOK_AREA_CELL_TIMEOUT_MS',
-  'PAGE_ERROR_PREFIX',
-]
-
 const TAB_KEY = { key: 'Tab', code: 'Tab', virtualKey: 9 }
 const GRID_KEYBOARD_ID = backgroundStringConstant('EXCEL_GRID_KEYBOARD_ID')
 const SHEET = 'Sheet1'
@@ -166,6 +145,7 @@ function stateFor(address, formulaText, overrides) {
 function compileAreaHarness(stubs) {
   const overrides = stubs || {}
   const defaults = {
+    Date,
     runInFrame: async () => stateFor('A1', ''),
     pressKey: async () => {},
     delay: shortDelay,
@@ -185,12 +165,14 @@ function compileAreaHarness(stubs) {
     WORKBOOK_AREA_CELL_TIMEOUT_MS: 250,
     PAGE_ERROR_PREFIX: 'Page error: ',
   }
-  const has = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key)
-  const args = AREA_PARAM_NAMES.map(name => (has(overrides, name) ? overrides[name] : defaults[name]))
+  for (const name of Object.keys(overrides)) {
+    assert.ok(Object.hasOwn(defaults, name), 'Missing workbook area harness default: ' + name)
+  }
+  const params = { ...defaults, ...overrides }
   const body = AREA_FN_NAMES.map(extractAreaFunction).join('\n')
     + '\nreturn { ' + AREA_FN_NAMES.join(', ') + ' };'
-  const factory = new Function(...AREA_PARAM_NAMES, body)
-  return factory(...args)
+  const factory = new Function(...Object.keys(params), body)
+  return factory(...Object.values(params))
 }
 
 function makeHarness(options) {
@@ -326,20 +308,30 @@ function loadAreaDispatch(options) {
     'return dispatchBrowserOperation',
   ].join('\n')
   const delayStub = async ms => { calls.delays.push(ms) }
-  const dispatch = new Function(
-    'chrome', 'isRecord', 'requireWorkbookArea', 'resolveWorkbookFrame', 'sameExcelSheetName',
-    'selectWorkbookCellWithRetry', 'withDebugger', 'scanWorkbookAreaCells', 'renderWorkbookAreaTable',
-    'normalizeExcelAddress', 'PAGE_ERROR_PREFIX', 'readWorkbookSettings', 'workbookAreaScanBudget',
-    'delay', 'WORKBOOK_TAB_ACTIVATION_SETTLE_MS',
-    body,
-  )(
-    chrome, compiled.isRecord, compiled.requireWorkbookArea, resolveWorkbookFrame, compiled.sameExcelSheetName,
-    selectWorkbookCellWithRetry, withDebugger, scanWorkbookAreaCells, compiled.renderWorkbookAreaTable,
-    compiled.normalizeExcelAddress, 'Page error: ', readWorkbookSettings, compiled.workbookAreaScanBudget,
-    delayStub, 1_500,
-  )
+  const params = {
+    chrome, resolveWorkbookFrame, selectWorkbookCellWithRetry, withDebugger, scanWorkbookAreaCells,
+    readWorkbookSettings,
+    isRecord: compiled.isRecord,
+    requireWorkbookArea: compiled.requireWorkbookArea,
+    sameExcelSheetName: compiled.sameExcelSheetName,
+    renderWorkbookAreaTable: compiled.renderWorkbookAreaTable,
+    normalizeExcelAddress: compiled.normalizeExcelAddress,
+    workbookAreaScanBudget: compiled.workbookAreaScanBudget,
+    PAGE_ERROR_PREFIX: 'Page error: ',
+    delay: delayStub,
+    WORKBOOK_TAB_ACTIVATION_SETTLE_MS: 1_500,
+  }
+  for (const [name, value] of Object.entries(params)) {
+    assert.notEqual(value, undefined, 'Missing workbook area dispatch dependency: ' + name)
+  }
+  const dispatch = new Function(...Object.keys(params), body)(...Object.values(params))
   return { dispatch, calls, compiled }
 }
+
+it('names missing workbook area harness dependencies', () => {
+  assert.throws(() => compileAreaHarness({ missingStub: true }), /Missing workbook area harness default: missingStub/u)
+  assert.throws(() => extractAreaFunction('missingHelper'), /Missing workbook area function in background\.js: missingHelper/u)
+})
 
 describe('workbook area parsing and columns', () => {
   it('names and indexes columns including AA, AZ, BBZ, and XFD', () => {
@@ -590,12 +582,6 @@ describe('workbook area constants and documentation', () => {
     assert.doesNotMatch(bullet, /leaves the range selected/u)
     assert.match(bullet, /does not restore the original range selection/u)
   })
-
-  it('declares an unsupported-extension message for the area tool', () => {
-    assert.ok(toolAreaDefinition().includes(
-      "unsupportedMessage: 'The Chrome extension is out of date: it does not support workbook area scans. Reload the unpacked extension and try again.'",
-    ))
-  })
 })
 
 describe('workbook area Markdown table', () => {
@@ -701,6 +687,61 @@ describe('workbook area Markdown table', () => {
     assert.equal(rendered.table, ['| × | B |', '| --- | --- |', '| 2 | Solo |'].join('\n'))
     assert.deepEqual(rendered.values, [['Solo']])
   })
+})
+
+describe('workbook area guards', () => {
+  const { workbookAreaGuardReason } = compileAreaHarness()
+
+  for (const [phase, editReason, sheetReason] of [
+    ['before', 'A cell edit became active before the scan could start (edit guard)', 'The active sheet changed before the scan could start'],
+    // The real focus-grid payload returns an error for an edit before this guard runs.
+    ['restore', 'A cell edit became active while restoring grid focus', 'The active sheet changed before the scan could start'],
+    ['scan', 'A cell edit became active during the scan (edit guard)', 'The active sheet changed during the scan'],
+  ]) {
+    it('checks edits, sheet changes and Name Box focus in the ' + phase + ' phase', () => {
+      const guard = overrides => workbookAreaGuardReason(stateFor('A1', '', overrides), SHEET, phase)
+      assert.equal(guard({ editing: true, activeSheetName: 'Sheet2' }), editReason)
+      assert.equal(guard({ activeSheetName: 'Sheet2', focused: true }), sheetReason)
+      assert.equal(guard({ focused: true }), phase === 'scan' ? 'Focus moved back to the Name Box during the scan' : null)
+      assert.equal(guard({}), null)
+    })
+  }
+})
+
+describe('workbook area timeout reasons', () => {
+  const unavailable = stateFor('A1', null)
+  const offGrid = stateFor('A1', '', { activeElementId: 'elsewhere' })
+  const pollError = new Error('poll failed')
+
+  for (const [name, first, second, reason, budget] of [
+    ['budget before a poll error', unavailable, pollError, 'The area scan time budget was reached', 2],
+    ['poll error before a missing formula', unavailable, pollError, 'The workbook state could not be read: poll failed'],
+    ['missing formula before lost focus', unavailable, offGrid, 'The formula bar value was unavailable for A1'],
+    ['unstable value', stateFor('A1', 'a'), stateFor('A1', 'b'), 'The formula bar value did not stabilize for A1 within 2 ms'],
+    ['lost focus', offGrid, offGrid, 'Keyboard focus left the Excel grid during the scan'],
+    ['Name Box not ready', offGrid, stateFor('A1', '', { nameBoxReady: false }), 'The Name Box was not ready for A1 within 2 ms'],
+  ]) {
+    it('reports ' + name, async () => {
+      // Advance only on delay so each cell gets exactly two polls.
+      let now = 0
+      const { h, area } = makeHarness({
+        areaAddress: 'A1',
+        constants: {
+          Date: { now: () => now },
+          delay: async ms => { now += ms },
+          WORKBOOK_AREA_CELL_TIMEOUT_MS: 2,
+        },
+        onInspect: ({ inspectCount }) => {
+          if (inspectCount === 1) return stateFor('A1', '')
+          const sample = inspectCount === 2 ? first : second
+          if (sample instanceof Error) throw sample
+          return sample
+        },
+      })
+      const result = await h.scanWorkbookAreaCells({}, 7, 13, area, SHEET, undefined, budget)
+      assert.deepEqual(result.failedAt, { address: 'A1', reason })
+    })
+  }
 })
 
 describe('workbook area scan traversal', () => {
@@ -1146,8 +1187,32 @@ describe('dsh_browser_workbook_search_area', () => {
       const pending = tool.execute({ tabId: 7, address: 'A1:C3' }, exec())
       const command = await answer()
       assert.equal(command.method, 'page.workbookSearchArea')
+      assert.equal(command.timeoutMs, 120_000)
       assert.deepEqual(command.params, { tabId: 7, address: 'A1:C3' })
       assert.deepEqual(await pending, reply)
+    } finally {
+      await dispose(context)
+    }
+  })
+
+  it('reports reload guidance when an older extension rejects the area command', async () => {
+    const { context, tool } = await mount()
+    try {
+      const pairingCode = (await context.credentials.readRecord(PAIRING_KEY)).key
+      const { pairToken } = await call(context, 'authorize', { pairingCode })
+      const { sessionToken } = await call(context, 'connect', { pairToken })
+      const pending = tool.execute({ tabId: 7, address: 'A1:J10' }, exec())
+      const { commands: [command] } = await call(context, 'poll', { sessionToken })
+      const rejected = assert.rejects(pending, {
+        message: 'The Chrome extension is out of date: it does not support workbook area scans. Reload the unpacked extension and try again.',
+      })
+      await call(context, 'respond', {
+        sessionToken, id: command.id, ok: false,
+        error: { message: 'Unsupported Chrome browser operation: page.workbookSearchArea' },
+      })
+      await rejected
+      assert.equal(command.method, 'page.workbookSearchArea')
+      assert.equal(command.timeoutMs, 165_000)
     } finally {
       await dispose(context)
     }
@@ -1225,7 +1290,6 @@ describe('workbook area timeouts', () => {
     assert.equal(helpers.workbookAreaBridgeTimeout('A1:AA400'), 11_400_000)
     assert.equal(helpers.workbookAreaBridgeTimeout('A1:AMF1020'), 1_092_480_000)
     assert.equal(helpers.workbookAreaBridgeTimeout('A1:XFD1048576'), 1_100_000_000)
-    assert.match(toolAreaDefinition(), /bridgeTimeoutMs: workbookAreaBridgeTimeout\(args\.address\)/u)
   })
 })
 
